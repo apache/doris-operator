@@ -32,6 +32,8 @@ adminUser: {}
 runtimeConfigPersistence: null
 
 msSpec:
+  # Custom labels for MS Pods.
+  labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
@@ -65,6 +67,8 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # Custom labels for FE Pods.
+  labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
@@ -126,12 +130,14 @@ computeGroupNames:
 - test-cg1
 
 # Optional overrides keyed by compute group name. Omitted fields inherit from
-# computeSpec. Migration, security contexts and each scheduling field are
-# replaced in full when specified. Use nodeSelector: {}, affinity: {} or
-# tolerations: [] to clear the corresponding inherited scheduling rule.
+# computeSpec. Labels, migration, security contexts and each scheduling field are
+# replaced in full when specified. Use labels: {}, nodeSelector: {}, affinity: {} or
+# tolerations: [] to clear the corresponding inherited field.
 computeGroupOverrides: {}
 
 computeSpec:
+  # Custom labels for compute group Pods.
+  labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
