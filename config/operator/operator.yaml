@@ -361,6 +361,7 @@ spec:
             - /dorisoperator
           args:
             - --leader-elect
+            - --leader-election-id=e1370669.selectdb.com
           image: apache/doris:operator-latest
           # Always pulls the moving operator-latest tag again on every start. If you pin a release tag or a digest
           # instead, use IfNotPresent, so a restarted operator can start from the image on the node while the
