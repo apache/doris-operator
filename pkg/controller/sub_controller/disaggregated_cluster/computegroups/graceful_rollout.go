@@ -496,6 +496,13 @@ func (dcgs *DisaggregatedComputeGroupsController) handleDeletePod(
 		}
 	}
 
+	if ga.Type == dv1.GracefulActionScaleDown || ga.Type == dv1.GracefulActionDelete {
+		// Lower replicas before deleting the pod so the StatefulSet cannot recreate this ordinal.
+		if err := dcgs.updateStatefulSetReplicas(ctx, est, ga.CurrentOrdinal); err != nil {
+			return fmt.Errorf("failed to lower StatefulSet replicas to %d before deleting pod %s: %w", ga.CurrentOrdinal, ga.CurrentPod, err)
+		}
+	}
+
 	pod, err := dcgs.getPod(ctx, cluster.Namespace, ga.CurrentPod)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
@@ -535,19 +542,7 @@ func (dcgs *DisaggregatedComputeGroupsController) afterPodDeleted(
 		// Wait for replacement pod to become ready.
 		resetGracefulPhaseTimer(ga)
 		ga.Phase = dv1.GracefulPhaseWaitPodReady
-	case dv1.GracefulActionScaleDown:
-		// For scale down, update StatefulSet replicas after pod is deleted.
-		// This prevents StatefulSet from recreating the deleted pod.
-		newReplicas := ga.CurrentOrdinal // replicas = current ordinal (0-indexed)
-		if err := dcgs.updateStatefulSetReplicas(context.Background(), est, newReplicas); err != nil {
-			return err
-		}
-		dcgs.advanceToNextPod(ga)
-	case dv1.GracefulActionDelete:
-		newReplicas := ga.CurrentOrdinal
-		if err := dcgs.updateStatefulSetReplicas(context.Background(), est, newReplicas); err != nil {
-			return err
-		}
+	case dv1.GracefulActionScaleDown, dv1.GracefulActionDelete:
 		dcgs.advanceToNextPod(ga)
 	}
 	return nil
