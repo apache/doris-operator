@@ -50,6 +50,8 @@ dorisCluster:
   # password: dDBwLVNlY3JldA==
 
 feSpec:
+  securityContext: {}
+  containerSecurityContext: {}
   # annotations for fe pods and service
   annotations: {}
   replicas: 3
@@ -226,6 +228,10 @@ feSpec:
   serviceAccount: ""
 
 beSpec:
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  enableWorkloadGroup: false
   # annotations for be pods and service
   annotations: {}
   replicas: 3

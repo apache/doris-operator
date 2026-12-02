@@ -41,6 +41,14 @@ spec:
   authSecret: {{ .Values.dorisCluster.authSecretName }}
   {{- end }}
   feSpec:
+    {{- with .Values.feSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.feSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- if .Values.feSpec.annotations }}
     annotations:
     {{- toYaml .Values.feSpec.annotations | nindent 6 }}
@@ -137,6 +145,20 @@ spec:
     serviceAccount: {{ .Values.feSpec.serviceAccount }}
     {{- end }}
   beSpec:
+    {{- with .Values.beSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.beSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if hasKey .Values.beSpec "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ .Values.beSpec.skipDefaultSystemInit }}
+    {{- end }}
+    {{- if hasKey .Values.beSpec "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ .Values.beSpec.enableWorkloadGroup }}
+    {{- end }}
     {{- if .Values.beSpec.annotations }}
     annotations:
     {{- toYaml .Values.beSpec.annotations | nindent 6 }}

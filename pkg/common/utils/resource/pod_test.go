@@ -37,6 +37,57 @@ func Test_NewPodTemplateSpec(t *testing.T) {
 	}
 }
 
+func TestDefaultBEInitOverridesNonRootPod(t *testing.T) {
+	const image = "doris:nonroot"
+	nonRoot := &corev1.PodSecurityContext{
+		RunAsUser: pointer.Int64(10001), RunAsGroup: pointer.Int64(10001), RunAsNonRoot: pointer.Bool(true),
+	}
+	cluster := dcr.DeepCopy()
+	cluster.Spec.BeSpec.SecurityContext = nonRoot
+	cluster.Spec.BeSpec.Image = image
+	cluster.Spec.BeSpec.SystemInitialization = nil
+	common := &dv1.CommonSpec{Image: image, SecurityContext: nonRoot}
+	for _, skip := range []bool{false, true} {
+		cluster.Spec.BeSpec.SkipDefaultSystemInit = skip
+		integrated := NewPodTemplateSpec(cluster, nil, v1.Component_BE)
+		integrated.Spec.Containers = []corev1.Container{NewBaseMainContainer(cluster, nil, v1.Component_BE)}
+		integrated.Spec.Containers[0].Name = string(v1.Component_BE)
+		disaggregated := NewPodTemplateSpecWithCommonSpec(skip, common, dv1.DisaggregatedBE)
+		disaggregated.Spec.Containers = []corev1.Container{NewContainerWithCommonSpec(common)}
+		disaggregated.Spec.Containers[0].Name = DISAGGREGATED_BE_MAIN_CONTAINER_NAME
+		for _, pod := range []*corev1.PodTemplateSpec{&integrated, &disaggregated} {
+			UseNewDefaultInitContainerImage(pod)
+			if !reflect.DeepEqual(pod.Spec.SecurityContext, nonRoot) {
+				t.Fatal("default init changed Pod security context")
+			}
+			if skip {
+				if len(pod.Spec.InitContainers) != 0 {
+					t.Fatalf("skipDefaultSystemInit left init containers: %+v", pod.Spec.InitContainers)
+				}
+				continue
+			}
+			if len(pod.Spec.InitContainers) != 1 {
+				t.Fatalf("expected one default init container: %+v", pod.Spec.InitContainers)
+			}
+			init := pod.Spec.InitContainers[0]
+			want := &corev1.SecurityContext{
+				RunAsUser: pointer.Int64(0), RunAsGroup: pointer.Int64(0),
+				RunAsNonRoot: pointer.Bool(false), Privileged: pointer.Bool(true),
+			}
+			if init.Name != DefaultSystemInitContainerName || init.Image != image || !reflect.DeepEqual(init.SecurityContext, want) {
+				t.Fatalf("unexpected default init container: %+v (%+v)", init, init.SecurityContext)
+			}
+		}
+	}
+	var skipCheck bool
+	for _, env := range NewBaseMainContainer(cluster, nil, v1.Component_BE).Env {
+		skipCheck = skipCheck || env.Name == "SKIP_CHECK_ULIMIT" && env.Value == "true"
+	}
+	if !skipCheck {
+		t.Fatal("skipping system init must retain the startup-check opt-out")
+	}
+}
+
 func Test_NewContainerWithCommonSpec(t *testing.T) {
 	cs := &dv1.CommonSpec{
 		Replicas:                 pointer.Int32(1),

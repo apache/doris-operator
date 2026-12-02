@@ -29,6 +29,8 @@ adminUser: {}
 
 # describe the ms specification for deploying.
 msSpec:
+  securityContext: {}
+  containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
   fdb:
     # specify the fdb cluster deployed namespace.
@@ -57,6 +59,8 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  securityContext: {}
+  containerSecurityContext: {}
   # the electionNumber denotes the FE followers number.
   electionNumber: 3
   # the number of fe, the number contains the number of follower and observer.
@@ -109,6 +113,11 @@ computeGroupNames:
 
 # describe the compute group spec to deploy.
 computeSpec:
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  enableWorkloadGroup: false
+  env: []
   replicas: 2
   image:
     repository: apache/doris

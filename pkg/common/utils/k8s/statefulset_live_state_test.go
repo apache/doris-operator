@@ -38,7 +38,7 @@ func liveSTS() *appsv1.StatefulSet {
 }
 func TestApplyStatefulSetRepairsCachedHashDrift(t *testing.T) {
 	for _, key := range []string{v1.ComponentResourceHash, dv1.DisaggregatedSpecHashValueAnnotation} {
-		for _, field := range []string{"image", "replicas", "strategy", "env"} {
+		for _, field := range []string{"image", "replicas", "strategy", "env", "default-init"} {
 			t.Run(key+"/"+field, func(t *testing.T) {
 				old := liveSTS()
 				resource.StatefulsetDeepEqualWithKey(old, old.DeepCopy(), key, false)
@@ -52,6 +52,8 @@ func TestApplyStatefulSetRepairsCachedHashDrift(t *testing.T) {
 					old.Spec.UpdateStrategy.RollingUpdate = nil
 				case "env":
 					old.Spec.Template.Spec.Containers[0].Env[0].Value = "wrong"
+				case "default-init":
+					old.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: resource.DefaultSystemInitContainerName, Image: "doris:good"}}
 				}
 				c := fake.NewClientBuilder().WithObjects(old).Build()
 				eq := func(n, o *appsv1.StatefulSet) bool { return resource.StatefulsetDeepEqualWithKey(n, o, key, false) }
@@ -67,6 +69,9 @@ func TestApplyStatefulSetRepairsCachedHashDrift(t *testing.T) {
 				}
 				if !eq(liveSTS(), got) {
 					t.Fatal("not idempotent after repair")
+				}
+				if len(got.Spec.Template.Spec.InitContainers) != 0 {
+					t.Fatal("disabling default system init did not clear the live template")
 				}
 			})
 		}

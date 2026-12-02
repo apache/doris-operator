@@ -30,6 +30,14 @@ spec:
     password: {{ .Values.adminUser.password }}
   {{- end }}
   metaService:
+    {{- with .Values.msSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.msSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     image: {{ .Values.msSpec.image.repository }}:{{ .Values.msSpec.image.tag }}
     {{- if .Values.msSpec.imagePullSecrets }}
     imagePullSecrets:
@@ -55,6 +63,14 @@ spec:
     {{- toYaml .Values.msSpec.nodeSelector | nindent 6 }}
     {{- end }}
   feSpec:
+    {{- with .Values.feSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.feSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     replicas: {{ .Values.feSpec.replicas }}
     electionNumber: {{ include "fe.electionnumber" . }}
     image: {{ .Values.feSpec.image.repository }}:{{ .Values.feSpec.image.tag }}
@@ -80,6 +96,24 @@ spec:
   {{- $originalContext := . -}}
   {{- range $index, $cgName := .Values.computeGroupNames }}
   - uniqueId: {{ $cgName }}
+    {{- with $originalContext.Values.computeSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $originalContext.Values.computeSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if hasKey $originalContext.Values.computeSpec "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ $originalContext.Values.computeSpec.skipDefaultSystemInit }}
+    {{- end }}
+    {{- if hasKey $originalContext.Values.computeSpec "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ $originalContext.Values.computeSpec.enableWorkloadGroup }}
+    {{- end }}
+    {{- with $originalContext.Values.computeSpec.env }}
+    envVars:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     replicas: {{ $originalContext.Values.computeSpec.replicas }}
     image: {{ $originalContext.Values.computeSpec.image.repository }}:{{ $originalContext.Values.computeSpec.image.tag }}
     {{- if $originalContext.Values.computeSpec.imagePullSecrets }}
