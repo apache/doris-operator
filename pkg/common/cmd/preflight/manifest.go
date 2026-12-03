@@ -24,7 +24,6 @@ import (
 	"fmt"
 	"io"
 	"os"
-	"slices"
 	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -120,25 +119,17 @@ func getConfigMap(ctx context.Context, api client.Reader, maps map[client.Object
 }
 
 type component struct {
-	name, namespace         string
-	be, skip, workloadGroup bool
-	template                corev1.PodTemplateSpec
-	claims                  []corev1.PersistentVolumeClaim
+	name, namespace   string
+	be, workloadGroup bool
+	systemInit        resource.BESystemInitPolicy
+	template          corev1.PodTemplateSpec
+	claims            []corev1.PersistentVolumeClaim
 }
 
-func (c component) admissionPod(skip bool) *corev1.Pod {
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+func (c component) admissionPod() *corev1.Pod {
+	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "doris-preflight-", Namespace: c.namespace, Labels: c.template.Labels, Annotations: c.template.Annotations,
 	}, Spec: *c.template.Spec.DeepCopy()}
-	if skip {
-		pod.Spec.InitContainers = slices.DeleteFunc(pod.Spec.InitContainers, func(init corev1.Container) bool {
-			return init.Name == resource.DefaultSystemInitContainerName
-		})
-		if c.be {
-			pod.Spec.Containers[0].Env = append(pod.Spec.Containers[0].Env, corev1.EnvVar{Name: "SKIP_CHECK_ULIMIT", Value: "true"})
-		}
-	}
-	return pod
 }
 
 func buildComponents(ctx context.Context, api client.Reader, object *unstructured.Unstructured, maps map[client.ObjectKey]*corev1.ConfigMap) ([]component, *dv1.FDB, error) {
@@ -165,16 +156,15 @@ func buildComponents(ctx context.Context, api client.Reader, object *unstructure
 		kind                v1.ComponentType
 		name                string
 		base                *v1.BaseSpec
+		mode                *string
 		skip, workloadGroup bool
 	}
-	items := []integratedItem{{v1.Component_FE, "spec.feSpec", &cluster.Spec.FeSpec.BaseSpec, false, false}}
+	items := []integratedItem{{v1.Component_FE, "spec.feSpec", &cluster.Spec.FeSpec.BaseSpec, nil, false, false}}
 	if spec := cluster.Spec.BeSpec; spec != nil {
-		items = append(items, integratedItem{v1.Component_BE, "spec.beSpec", &spec.BaseSpec, spec.SkipDefaultSystemInit, spec.EnableWorkloadGroup})
-		spec.SkipDefaultSystemInit = false
+		items = append(items, integratedItem{v1.Component_BE, "spec.beSpec", &spec.BaseSpec, spec.SystemInitMode, spec.SkipDefaultSystemInit, spec.EnableWorkloadGroup})
 	}
 	if spec := cluster.Spec.CnSpec; spec != nil {
-		items = append(items, integratedItem{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.SkipDefaultSystemInit, false})
-		spec.SkipDefaultSystemInit = false
+		items = append(items, integratedItem{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.SystemInitMode, spec.SkipDefaultSystemInit, false})
 	}
 	for _, item := range items {
 		var configMaps []*corev1.ConfigMap
@@ -204,6 +194,14 @@ func buildComponents(ctx context.Context, api client.Reader, object *unstructure
 			main.SecurityContext.Privileged = ptr.To(true)
 		}
 		template.Spec.Containers = []corev1.Container{main}
+		var policy resource.BESystemInitPolicy
+		if item.kind != v1.Component_FE {
+			var err error
+			policy, err = resource.ApplyBESystemInit(&template.Spec, item.mode, item.skip, config)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", item.name, err)
+			}
+		}
 		if item.kind == v1.Component_BE {
 			resource.UseNewDefaultInitContainerImage(&template)
 		}
@@ -217,7 +215,7 @@ func buildComponents(ctx context.Context, api client.Reader, object *unstructure
 			claims = append(claims, corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: volume.Name}, Spec: volume.PersistentVolumeClaimSpec})
 		}
 		components = append(components, component{item.name, cluster.Namespace, item.kind != v1.Component_FE,
-			item.skip, item.workloadGroup, template, claims})
+			item.workloadGroup, policy, template, claims})
 	}
 	return components, nil, nil
 }
@@ -228,17 +226,18 @@ func disaggregatedComponents(ctx context.Context, api client.Reader, maps map[cl
 		kind                           dv1.DisaggregatedComponentType
 		key, containerName, configFile string
 		spec                           *dv1.CommonSpec
+		mode                           *string
 		skip, workloadGroup            bool
 	}
 	items := []item{
-		{dv1.DisaggregatedMS, "spec.metaService", resource.DISAGGREGATED_MS_MAIN_CONTAINER_NAME, resource.MS_RESOLVEKEY, &cluster.Spec.MetaService.CommonSpec, false, false},
-		{dv1.DisaggregatedFE, "spec.feSpec", resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME, resource.FE_RESOLVEKEY, &cluster.Spec.FeSpec.CommonSpec, false, false},
+		{dv1.DisaggregatedMS, "spec.metaService", resource.DISAGGREGATED_MS_MAIN_CONTAINER_NAME, resource.MS_RESOLVEKEY, &cluster.Spec.MetaService.CommonSpec, nil, false, false},
+		{dv1.DisaggregatedFE, "spec.feSpec", resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME, resource.FE_RESOLVEKEY, &cluster.Spec.FeSpec.CommonSpec, nil, false, false},
 	}
 	for i := range cluster.Spec.ComputeGroups {
 		group := &cluster.Spec.ComputeGroups[i]
 		items = append(items, item{dv1.DisaggregatedBE, fmt.Sprintf("spec.computeGroups[%s]", group.UniqueId),
 			resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME, resource.BE_RESOLVEKEY, &group.CommonSpec,
-			group.SkipDefaultSystemInit, group.EnableWorkloadGroup})
+			group.SystemInitMode, group.SkipDefaultSystemInit, group.EnableWorkloadGroup})
 	}
 	builder := sub.DisaggregatedSubDefaultController{}
 	for _, item := range items {
@@ -256,7 +255,7 @@ func disaggregatedComponents(ctx context.Context, api client.Reader, maps map[cl
 				}
 			}
 		}
-		template := resource.NewPodTemplateSpecWithCommonSpec(false, item.spec, item.kind)
+		template := resource.NewPodTemplateSpecWithCommonSpec(item.skip, item.spec, item.kind)
 		main := resource.NewContainerWithCommonSpec(item.spec)
 		main.Name = item.containerName
 		main.Env = item.spec.EnvVars
@@ -274,11 +273,17 @@ func disaggregatedComponents(ctx context.Context, api client.Reader, maps map[cl
 		main.VolumeMounts = append(main.VolumeMounts, mounts...)
 		main.VolumeMounts = append(main.VolumeMounts, configMounts...)
 		template.Spec.Containers = []corev1.Container{main}
+		var policy resource.BESystemInitPolicy
 		if item.kind == dv1.DisaggregatedBE {
+			var err error
+			policy, err = resource.ApplyBESystemInit(&template.Spec, item.mode, item.skip, config)
+			if err != nil {
+				return nil, nil, fmt.Errorf("%s: %w", item.key, err)
+			}
 			resource.UseNewDefaultInitContainerImage(&template)
 		}
 		components = append(components, component{item.key, cluster.Namespace, item.kind == dv1.DisaggregatedBE,
-			item.skip, item.workloadGroup, template, claims})
+			item.workloadGroup, policy, template, claims})
 	}
 	return components, &cluster.Spec.MetaService.FDB, nil
 }

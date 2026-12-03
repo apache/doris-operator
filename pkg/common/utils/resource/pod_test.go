@@ -18,6 +18,7 @@
 package resource
 
 import (
+	"os/exec"
 	"reflect"
 	"strings"
 	"testing"
@@ -85,6 +86,132 @@ func TestDefaultBEInitOverridesNonRootPod(t *testing.T) {
 	}
 	if !skipCheck {
 		t.Fatal("skipping system init must retain the startup-check opt-out")
+	}
+}
+
+func TestDefaultBEInitOnlyRaisesMapCountAndDisablesActiveSwap(t *testing.T) {
+	for _, tc := range []struct {
+		name, mapCount, activeSwap, want string
+	}{
+		{"low map count", "1999999", "", "sysctl -w vm.max_map_count=2000000\n"},
+		{"at minimum", "2000000", "", ""},
+		{"above minimum", "2000001", "", ""},
+		{"active swap", "2000000", "/swapfile", "swapoff -a\n"},
+		{"both conditions", "1999999", "/swapfile", "sysctl -w vm.max_map_count=2000000\nswapoff -a\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			init := constructBeDefaultInitContainer("doris:be")
+			// Replace host reads and writes while running the generated shell script.
+			script := `cat() { printf '%s\n' "$test_map_count"; }
+awk() { printf '%s\n' "$test_active_swap"; }
+sysctl() { printf 'sysctl %s\n' "$*"; }
+swapoff() { printf 'swapoff %s\n' "$*"; }
+`
+			cmd := exec.Command(init.Command[0], "-c", script+init.Args[1])
+			cmd.Env = append(cmd.Environ(), "test_map_count="+tc.mapCount, "test_active_swap="+tc.activeSwap)
+			got, err := cmd.CombinedOutput()
+			if err != nil || string(got) != tc.want {
+				t.Fatalf("got %q with %v, want %q", got, err, tc.want)
+			}
+		})
+	}
+}
+
+func TestBESystemInitPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		uid               int64
+		mode              *string
+		skip, defaultInit bool
+		checksSkipped     bool
+	}{
+		{name: "root legacy default", defaultInit: true},
+		{name: "non-root default", uid: 10001},
+		{name: "root operator", mode: pointer.String(SystemInitOperator), defaultInit: true},
+		{name: "non-root operator", uid: 10001, mode: pointer.String(SystemInitOperator), defaultInit: true},
+		{name: "root prepared", mode: pointer.String(SystemInitNodePrepared)},
+		{name: "non-root prepared", uid: 10001, mode: pointer.String(SystemInitNodePrepared)},
+		{name: "root legacy skip", skip: true, checksSkipped: true},
+		{name: "non-root legacy skip", uid: 10001, skip: true, checksSkipped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, env := range []string{"", "false", "true"} {
+				init := constructBeDefaultInitContainer("doris:be")
+				custom := corev1.Container{Name: "init"}
+				pod := corev1.PodSpec{
+					SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(tc.uid)},
+					InitContainers:  []corev1.Container{init, custom},
+					Containers:      []corev1.Container{{Name: "be"}},
+				}
+				if env != "" {
+					pod.Containers[0].Env = []corev1.EnvVar{{Name: skipBEStartupCheckEnv, Value: env}}
+				}
+				before := pod.DeepCopy()
+				policy, err := ApplyBESystemInit(&pod, tc.mode, tc.skip, nil)
+				wantConflict := env == "true" && !tc.skip && (tc.mode != nil || tc.uid != 0)
+				if wantConflict {
+					if err == nil || !reflect.DeepEqual(before, &pod) {
+						t.Fatalf("env=%q: conflict must leave the desired template intact, got %v", env, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("env=%q: %v", env, err)
+				}
+				wantInit := []corev1.Container{custom}
+				if tc.defaultInit {
+					wantInit = []corev1.Container{init, custom}
+				}
+				if !reflect.DeepEqual(pod.InitContainers, wantInit) || !reflect.DeepEqual(pod.SecurityContext, before.SecurityContext) {
+					t.Fatalf("env=%q: unexpected init or main identity: %+v", env, pod)
+				}
+				_, value, _ := beStartupCheckSetting(&pod.Containers[0], nil)
+				if (value == "true") != (tc.checksSkipped || env == "true") || policy.LegacySkip != tc.checksSkipped {
+					t.Fatalf("env=%q: unexpected startup checks, policy=%+v envs=%+v", env, policy, pod.Containers[0].Env)
+				}
+			}
+		})
+	}
+}
+
+func TestBESystemInitChecksEffectiveIdentityAndConfig(t *testing.T) {
+	prepared := pointer.String(SystemInitNodePrepared)
+	operator := pointer.String(SystemInitOperator)
+	for _, tc := range []struct {
+		name, config, wantError string
+		mode                    *string
+		skip, unverified        bool
+		main                    *corev1.SecurityContext
+	}{
+		{name: "operator conflict", mode: operator, skip: true, wantError: "skipDefaultSystemInit"},
+		{name: "prepared conflict", mode: prepared, skip: true, wantError: "skipDefaultSystemInit"},
+		{name: "empty mode", mode: pointer.String(""), wantError: "invalid systemInitMode"},
+		{name: "unknown mode", mode: pointer.String("other"), wantError: "invalid systemInitMode"},
+		{name: "be.conf opts out", mode: prepared, config: "SKIP_CHECK_ULIMIT = 'true'\n", wantError: "be.conf"},
+		{name: "be.conf opts out with inline comment", mode: prepared, config: "SKIP_CHECK_ULIMIT = true # skip startup checks\n", wantError: "be.conf"},
+		{name: "lowercase property", mode: prepared, config: "skip_check_ulimit = true\n"},
+		{name: "unresolved shell value", mode: prepared, config: "SKIP_CHECK_ULIMIT=$USER_CHOICE\n", unverified: true},
+		{name: "container root overrides Pod UID", main: &corev1.SecurityContext{RunAsUser: pointer.Int64(0)}, wantError: "runAsUser: 0"},
+		{name: "container non-root requirement overrides Pod", main: &corev1.SecurityContext{RunAsUser: pointer.Int64(0), RunAsNonRoot: pointer.Bool(false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := corev1.PodSpec{
+				SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(10001), RunAsNonRoot: pointer.Bool(true)},
+				Containers:      []corev1.Container{{Name: "be", SecurityContext: tc.main}},
+			}
+			config, err := ParseDorisConfig([]byte(tc.config), DEFAULT_ROOT_PATH+"/be", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := ApplyBESystemInit(&pod, tc.mode, tc.skip, config)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want error containing %q, got %v", tc.wantError, err)
+				}
+			} else if err != nil || policy.StartupCheckUnverified != tc.unverified {
+				t.Fatalf("unexpected policy %+v, error %v", policy, err)
+			}
+		})
 	}
 }
 

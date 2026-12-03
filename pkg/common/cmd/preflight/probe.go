@@ -43,7 +43,7 @@ type probeRunner struct {
 }
 
 func (r *report) checkComponent(ctx context.Context, probes probeRunner, c component, live, preferAutomatic, oldOperator bool, contact string) {
-	selected := c.admissionPod(c.skip)
+	selected := c.admissionPod()
 	check := c.name + " Pod admission"
 	admitted := probes.api.Create(ctx, selected, client.DryRunAll)
 	if admitted != nil {
@@ -52,36 +52,39 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 		r.add(passed, check, "representative Pod accepted by the API server")
 	}
 	uid, gid := runtimeIDs(c.template.Spec)
-	if uid == 0 || gid == 0 {
-		r.add(blocked, c.name, "the non-root image needs a nonzero main-container UID and GID")
+	if !c.be && uid == 0 {
+		r.add(blocked, c.name, "the non-root image needs a nonzero main-container UID")
 	}
 	mainSecurity := c.template.Spec.Containers[0].SecurityContext
 	privilegedMain := mainSecurity != nil && ptr.Deref(mainSecurity.Privileged, false)
-	if c.workloadGroup {
+	if uid != 0 && c.workloadGroup {
 		r.add(blocked, c.name, "set enableWorkloadGroup: false for the non-privileged main container")
-	} else if privilegedMain {
+	} else if uid != 0 && privilegedMain {
 		r.add(blocked, c.name, "set containerSecurityContext.privileged: false for the non-privileged main container")
 	}
 
-	useAutomatic := c.be && !c.skip && preferAutomatic && !oldOperator && admitted == nil
+	automatic := c.systemInit.Mode == resource.SystemInitOperator
+	useAutomatic := automatic && preferAutomatic && !oldOperator && admitted == nil
 	if c.be {
-		switch {
-		case oldOperator && !c.skip:
-			r.add(blocked, c.name+" default-init", "installed Operator uses the image UID for default-init; upgrade the Operator or use skipDefaultSystemInit: true on prepared nodes")
-		case !preferAutomatic && !c.skip:
-			r.add(blocked, c.name+" default-init", "the manifest enables a privileged init container that you declined")
+		if c.systemInit.IdentityUnspecified {
+			r.add(pending, c.name+" initialization", "no main-container UID was specified; the Operator uses the legacy default-init path. Set systemInitMode explicitly to choose a policy independent of the image UID")
+		}
+		if c.systemInit.StartupCheckUnverified {
+			r.add(pending, c.name+" startup checks", "verify the effective SKIP_CHECK_ULIMIT in the BE container")
 		}
 		switch {
-		case useAutomatic:
-			r.add(advice, c.name+" initialization", "keep skipDefaultSystemInit: false; root default-init will prepare the node and BE will check it")
-		case c.skip && admitted == nil:
-			r.add(advice, c.name+" initialization", "keep skipDefaultSystemInit: true only after verifying every target node; BE startup checks are skipped in this mode")
-		case !c.skip:
-			if err := probes.api.Create(ctx, c.admissionPod(true), client.DryRunAll); err == nil {
-				r.add(advice, c.name+" initialization", "use skipDefaultSystemInit: true once every target node is prepared and verified")
-			} else {
-				r.add(blocked, c.name+" without default-init", "%v", err)
-			}
+		case c.systemInit.LegacySkip:
+			r.add(advice, c.name+" initialization", "skipDefaultSystemInit: true opts out of BE startup checks; verify every target node")
+		case oldOperator && c.systemInit.RequiresNewOperator:
+			r.add(blocked, c.name+" initialization", "upgrade the installed Operator for systemInitMode and the root default-init override")
+		case automatic && !preferAutomatic:
+			r.add(blocked, c.name+" initialization", "the manifest enables a privileged init container; prepare the nodes and use systemInitMode: NodePrepared")
+		case automatic && admitted != nil:
+			r.add(advice, c.name+" initialization", "if the namespace disallows the privileged init, prepare the nodes and recheck with systemInitMode: NodePrepared")
+		case automatic:
+			r.add(advice, c.name+" initialization", "Operator mode uses a privileged root default-init and leaves BE startup checks to the container")
+		default:
+			r.add(advice, c.name+" initialization", "NodePrepared mode uses administrator-prepared nodes and keeps BE startup checks enabled")
 		}
 	}
 	if c.be && !live {
@@ -95,7 +98,7 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 			r.add(pending, c.name+" external volume", "verify the target user can access existing claim %s", volume.PersistentVolumeClaim.ClaimName)
 		}
 	}
-	if !live || uid == 0 || gid == 0 || privilegedMain || c.template.Spec.Containers[0].Image == "" {
+	if !live || (!c.be && uid == 0) || (uid != 0 && privilegedMain) || c.template.Spec.Containers[0].Image == "" {
 		return
 	}
 	if c.be {
@@ -126,12 +129,21 @@ func hasClaimTemplate(claims []corev1.PersistentVolumeClaim, name string) bool {
 }
 
 func runtimeIDs(pod corev1.PodSpec) (int64, int64) {
-	uid, gid := int64(10001), int64(10001)
+	uid, gid := configuredRuntimeIDs(pod)
+	return ptr.Deref(uid, 10001), ptr.Deref(gid, 10001)
+}
+
+func configuredRuntimeIDs(pod corev1.PodSpec) (uid, gid *int64) {
 	if sc := pod.SecurityContext; sc != nil {
-		uid, gid = ptr.Deref(sc.RunAsUser, uid), ptr.Deref(sc.RunAsGroup, gid)
+		uid, gid = sc.RunAsUser, sc.RunAsGroup
 	}
 	if sc := pod.Containers[0].SecurityContext; sc != nil {
-		uid, gid = ptr.Deref(sc.RunAsUser, uid), ptr.Deref(sc.RunAsGroup, gid)
+		if sc.RunAsUser != nil {
+			uid = sc.RunAsUser
+		}
+		if sc.RunAsGroup != nil {
+			gid = sc.RunAsGroup
+		}
 	}
 	return uid, gid
 }
@@ -196,23 +208,31 @@ func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component
 			r.add(pending, check, "%v", err)
 			continue
 		}
-		uid, gid := runtimeIDs(c.template.Spec)
-		nofile, _ := strconv.ParseInt(actual.nofile, 10, 64)
-		switch {
-		case actual.uid != uid || actual.gid != gid:
-			r.add(blocked, check, "the image ran as %d:%d, expected %d:%d", actual.uid, actual.gid, uid, gid)
-		case actual.swap || actual.nofile != "unlimited" && nofile < resource.MinBEOpenFiles:
-			r.add(blocked, check, "vm.max_map_count=%d, nofile=%s, swap active=%t; ask %s to disable swap and set BE nofile >= %d", actual.mapCount, actual.nofile, actual.swap, contact, resource.MinBEOpenFiles)
-		case actual.mapCount < resource.MinBEMapCount && !automatic:
-			r.add(blocked, check, "vm.max_map_count=%d, requires at least %d; ask %s to prepare this node", actual.mapCount, resource.MinBEMapCount, contact)
-		case actual.mapCount < resource.MinBEMapCount:
-			r.add(advice, check, "vm.max_map_count=%d; root default-init needs to raise it to %d before BE starts", actual.mapCount, resource.MinBEMapCount)
-		default:
-			r.add(passed, check, "uid:gid=%d:%d vm.max_map_count=%d nofile=%s swap=off", actual.uid, actual.gid, actual.mapCount, actual.nofile)
-		}
+		r.checkBENodeSettings(c, check, actual, automatic, contact)
 	}
 	if eligible == 0 {
 		r.add(pending, c.name+" BE nodes", "no Ready schedulable nodes matched the Pod's node selection and tolerations")
+	}
+}
+
+func (r *report) checkBENodeSettings(c component, check string, actual nodeSettings, automatic bool, contact string) {
+	uid, gid := configuredRuntimeIDs(c.template.Spec)
+	wantUID, wantGID := ptr.Deref(uid, actual.uid), ptr.Deref(gid, actual.gid)
+	// The 4.1.5 Bash startup check rejects "unlimited" as well as low numeric limits.
+	nofile, err := strconv.ParseInt(actual.nofile, 10, 64)
+	switch {
+	case actual.uid != wantUID || actual.gid != wantGID:
+		r.add(blocked, check, "the image ran as %d:%d, expected %d:%d", actual.uid, actual.gid, wantUID, wantGID)
+	case err != nil || nofile < resource.MinBEOpenFiles:
+		r.add(blocked, check, "BE soft nofile=%s; ask %s to set a numeric limit of at least %d", actual.nofile, contact, resource.MinBEOpenFiles)
+	case !automatic && (actual.swap || actual.mapCount < resource.MinBEMapCount):
+		r.add(blocked, check, "vm.max_map_count=%d, swap active=%t; ask %s to set map count to at least %d and disable swap", actual.mapCount, actual.swap, contact, resource.MinBEMapCount)
+	case actual.swap:
+		r.add(pending, check, "swap is active; verify default-init can disable it or ask %s to prepare the node", contact)
+	case actual.mapCount < resource.MinBEMapCount:
+		r.add(advice, check, "vm.max_map_count=%d; root default-init needs to raise it to %d before BE starts", actual.mapCount, resource.MinBEMapCount)
+	default:
+		r.add(passed, check, "uid:gid=%d:%d vm.max_map_count=%d nofile=%s swap=off", actual.uid, actual.gid, actual.mapCount, actual.nofile)
 	}
 }
 

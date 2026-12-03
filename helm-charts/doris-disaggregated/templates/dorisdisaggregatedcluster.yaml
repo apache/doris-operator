@@ -107,6 +107,9 @@ spec:
     {{- if hasKey $originalContext.Values.computeSpec "skipDefaultSystemInit" }}
     skipDefaultSystemInit: {{ $originalContext.Values.computeSpec.skipDefaultSystemInit }}
     {{- end }}
+    {{- if and (hasKey $originalContext.Values.computeSpec "systemInitMode") (ne $originalContext.Values.computeSpec.systemInitMode nil) }}
+    systemInitMode: {{ $originalContext.Values.computeSpec.systemInitMode | quote }}
+    {{- end }}
     {{- if hasKey $originalContext.Values.computeSpec "enableWorkloadGroup" }}
     enableWorkloadGroup: {{ $originalContext.Values.computeSpec.enableWorkloadGroup }}
     {{- end }}

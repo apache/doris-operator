@@ -19,6 +19,7 @@ package be
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -29,6 +30,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -100,5 +102,58 @@ func TestBEStatefulSetCreatesMissingResource(t *testing.T) {
 	}
 	if *got.Spec.Replicas != 20 {
 		t.Fatal("wrong replica count")
+	}
+}
+
+func TestBERemovesDefaultInitWhenNodesArePrepared(t *testing.T) {
+	ctx := context.Background()
+	dcr := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test", UID: "doris"}, Spec: dorisv1.DorisClusterSpec{
+		FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:fe"}},
+		BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:be",
+			SystemInitialization: &dorisv1.SystemInitialization{InitImage: "doris:custom"}}},
+	}}
+	endpoints := &corev1.Endpoints{
+		ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE), Namespace: dcr.Namespace},
+		Subsets:    []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "192.0.2.1"}}}},
+	}
+	api := fake.NewClientBuilder().WithObjects(endpoints).Build()
+	controller := New(api, record.NewFakeRecorder(10))
+	key := types.NamespacedName{Name: dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_BE), Namespace: dcr.Namespace}
+	if err := controller.Sync(ctx, dcr); err != nil {
+		t.Fatal(err)
+	}
+	var old appsv1.StatefulSet
+	if err := api.Get(ctx, key, &old); err != nil {
+		t.Fatal(err)
+	}
+	if inits := old.Spec.Template.Spec.InitContainers; len(inits) != 2 || inits[0].Name != resource.DefaultSystemInitContainerName {
+		t.Fatalf("expected legacy default plus custom init, got %+v", inits)
+	}
+	dcr.Spec.BeSpec.SystemInitMode = ptr.To(resource.SystemInitNodePrepared)
+	dcr.Spec.BeSpec.SkipDefaultSystemInit = true
+	if err := controller.Sync(ctx, dcr); err == nil || !strings.Contains(err.Error(), "skipDefaultSystemInit") {
+		t.Fatalf("expected a configuration conflict, got %v", err)
+	}
+	var live appsv1.StatefulSet
+	if err := api.Get(ctx, key, &live); err != nil {
+		t.Fatal(err)
+	}
+	if live.ResourceVersion != old.ResourceVersion {
+		t.Fatal("conflict changed the StatefulSet")
+	}
+	dcr.Spec.BeSpec.SkipDefaultSystemInit = false
+	if err := controller.Sync(ctx, dcr); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Get(ctx, key, &live); err != nil {
+		t.Fatal(err)
+	}
+	if inits := live.Spec.Template.Spec.InitContainers; len(inits) != 1 || inits[0].Name != "init" {
+		t.Fatalf("expected only the custom init, got %+v", inits)
+	}
+	for _, env := range live.Spec.Template.Spec.Containers[0].Env {
+		if env.Name == "SKIP_CHECK_ULIMIT" {
+			t.Fatal("NodePrepared disabled BE startup checks")
+		}
 	}
 }

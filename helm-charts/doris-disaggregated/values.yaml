@@ -116,6 +116,7 @@ computeSpec:
   securityContext: {}
   containerSecurityContext: {}
   skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
   enableWorkloadGroup: false
   env: []
   replicas: 2

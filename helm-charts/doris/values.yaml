@@ -231,6 +231,7 @@ beSpec:
   securityContext: {}
   containerSecurityContext: {}
   skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
   enableWorkloadGroup: false
   # annotations for be pods and service
   annotations: {}
@@ -407,6 +408,8 @@ beSpec:
   serviceAccount: ""
 
 cnSpec:
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
+  # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
   # annotations for cn pods and service
   annotations: {}
   replicas: 3

@@ -231,7 +231,9 @@ func checkOperator(ctx context.Context, api client.Client, namespace string, res
 				continue
 			}
 			found = true
-			if strings.HasSuffix(repository, ":26.0.1") || strings.HasSuffix(repository, ":26.0.0") {
+			_, tag, _ := strings.Cut(repository, ":")
+			switch strings.TrimPrefix(tag, "operator-") {
+			case "26.0.0", "26.0.1":
 				old = true
 			}
 			results.add(advice, "operator", "%s/%s uses %s; use a release that includes the root default-init override", namespace, deployment.Name, container.Image)

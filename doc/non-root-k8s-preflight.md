@@ -31,12 +31,14 @@ For Helm, render the final manifests with the installation values first and pass
 
 ## Choose how to prepare BE nodes
 
-- `skipDefaultSystemInit: false` is the default. The Operator's `default-init` runs as UID and GID 0 in a privileged init container. BE runs as the non-root image user and checks the actual node settings. This mode requires a namespace that permits privileged init containers.
-- `skipDefaultSystemInit: true` removes `default-init` and sets `SKIP_CHECK_ULIMIT=true` for BE. Prepare all eligible BE nodes first. Set `vm.max_map_count` to at least 2000000, disable swap and arrange a BE container soft file-descriptor limit of at least 60000.
+- `systemInitMode: Operator` uses a privileged `default-init` with UID and GID 0. It raises low `vm.max_map_count` values and disables active swap that it can reach. BE still checks node settings and its own file-descriptor limit.
+- `systemInitMode: NodePrepared` uses nodes configured by the administrator and keeps BE's startup checks enabled. For all eligible nodes, set `vm.max_map_count` to at least 2000000, disable swap and give the BE container a numeric soft file-descriptor limit of at least 60000 for the 4.1.5 startup script.
+- Omitting `systemInitMode` selects `NodePrepared` when the security context sets a nonzero UID or requires `runAsNonRoot: true`. The legacy default init applies to root and unspecified identities. Set the mode explicitly to choose a policy when the image supplies the UID.
+- Omitting `systemInitMode` and setting `skipDefaultSystemInit: true` retains the historical behavior. The Operator removes `default-init` and injects `SKIP_CHECK_ULIMIT=true`. The legacy flag conflicts with either explicit mode.
 
 Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. Set `enableWorkloadGroup: false` for a non-privileged BE main container using the current cgroup implementation.
 
-The integrated chart reads the security contexts from `feSpec` and `beSpec` and the initialization flags from `beSpec`. The disaggregated chart uses `msSpec`, `feSpec` and `computeSpec`. The flags in `computeSpec` apply to every rendered compute group. In a direct `DorisDisaggregatedCluster` manifest, configure the flags per `spec.computeGroups[]` entry.
+The integrated chart reads the security contexts from `feSpec` and `beSpec` and the initialization flags from `beSpec` and `cnSpec`. The disaggregated chart uses `msSpec`, `feSpec` and `computeSpec`. The flags in `computeSpec` apply to every rendered compute group. In a direct `DorisDisaggregatedCluster` manifest, configure the flags per `spec.computeGroups[]` entry.
 
 ## Interpret the output
 
@@ -50,4 +52,4 @@ With `--probe`, temporary Pods read node settings and verify the image UID/GID. 
 
 Inventory the PVCs and their mount paths before upgrading. Verify existing files with the new process UID/GID, including FE logs and metadata, and arrange a storage-side permission migration when `fsGroup` cannot provide access. Preflight uses disposable claims and reports the manual check for existing data. Keep the same PVCs across the rollout and verify old data and new writes.
 
-When switching an existing BE to `skipDefaultSystemInit: true`, confirm the StatefulSet template no longer contains `default-init` before checking the replacement Pod. Upgrade the Operator first if it still uses the old StatefulSet merge behavior.
+When switching an existing BE to `systemInitMode: NodePrepared` or the historical skip flag, confirm the StatefulSet template has removed `default-init` before checking the replacement Pod. Upgrade the Operator first if it still uses the old StatefulSet merge behavior.

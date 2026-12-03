@@ -19,6 +19,8 @@ package be
 
 import (
 	"context"
+	"fmt"
+
 	"github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -101,6 +103,9 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	}
 
 	st := be.buildBEStatefulSet(dcr, config)
+	if _, err := resource.ApplyBESystemInit(&st.Spec.Template.Spec, beSpec.SystemInitMode, beSpec.SkipDefaultSystemInit, config); err != nil {
+		return fmt.Errorf("spec.beSpec: %w", err)
+	}
 	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {
 		return err
 	}

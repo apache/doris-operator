@@ -24,9 +24,11 @@ import (
 	"testing"
 
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestPreflightRenderIntegratedAndDisaggregatedInit(t *testing.T) {
@@ -89,19 +91,10 @@ spec:
 				t.Fatalf("got %d components", len(components))
 			}
 			be := components[len(components)-1]
-			if !be.skip || len(be.claims) == 0 {
+			if !be.systemInit.LegacySkip || len(be.claims) == 0 {
 				t.Fatal("lost configured skip or persistent volume")
 			}
-			withInit := be.admissionPod(false)
-			if len(withInit.Spec.InitContainers) != 1 {
-				t.Fatalf("got %d init containers", len(withInit.Spec.InitContainers))
-			}
-			init := withInit.Spec.InitContainers[0]
-			if init.Name != resource.DefaultSystemInitContainerName || init.Image != "doris:be" ||
-				ptr.Deref(init.SecurityContext.RunAsUser, int64(-1)) != 0 || !ptr.Deref(init.SecurityContext.Privileged, false) {
-				t.Fatalf("unexpected init configuration: %+v", init)
-			}
-			withoutInit := be.admissionPod(true)
+			withoutInit := be.admissionPod()
 			if len(withoutInit.Spec.InitContainers) != 0 || *withoutInit.Spec.SecurityContext.RunAsUser != 10001 {
 				t.Fatal("manual mode changed the main identity or left the default init")
 			}
@@ -116,7 +109,82 @@ spec:
 				ptr.Deref(probe.Spec.AutomountServiceAccountToken, true) {
 				t.Fatalf("probe inherited unnecessary cluster access: %+v", probe.Spec)
 			}
+			for _, mode := range []string{resource.SystemInitOperator, resource.SystemInitNodePrepared} {
+				input := strings.Replace(tc.yaml, "skipDefaultSystemInit: true", "systemInitMode: "+mode, 1)
+				m, err := decodeManifest(strings.NewReader(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				components, _, err := buildComponents(context.Background(), nil, m.object, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				be := components[len(components)-1]
+				spec := be.admissionPod().Spec
+				if be.systemInit.Mode != mode || be.systemInit.LegacySkip {
+					t.Fatalf("unexpected system init policy: %+v", be.systemInit)
+				}
+				for _, env := range spec.Containers[0].Env {
+					if env.Name == "SKIP_CHECK_ULIMIT" {
+						t.Fatal("explicit system init mode disabled startup checks")
+					}
+				}
+				if mode == resource.SystemInitNodePrepared {
+					if len(spec.InitContainers) != 0 {
+						t.Fatal("NodePrepared injected an init container")
+					}
+					continue
+				}
+				if len(spec.InitContainers) != 1 {
+					t.Fatalf("got %d init containers", len(spec.InitContainers))
+				}
+				init := spec.InitContainers[0]
+				if init.Name != resource.DefaultSystemInitContainerName || init.Image != "doris:be" ||
+					ptr.Deref(init.SecurityContext.RunAsUser, int64(-1)) != 0 ||
+					ptr.Deref(init.SecurityContext.RunAsGroup, int64(-1)) != 0 ||
+					!ptr.Deref(init.SecurityContext.Privileged, false) {
+					t.Fatalf("unexpected init configuration: %+v", init)
+				}
+			}
 		})
+	}
+}
+
+func TestPreflightBENofile(t *testing.T) {
+	for _, tc := range []struct {
+		limit string
+		ok    bool
+	}{{"59999", false}, {"60000", true}, {"1048576", true}, {"unlimited", false}} {
+		t.Run(tc.limit, func(t *testing.T) {
+			var results report
+			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "be"}}}
+			c := component{template: corev1.PodTemplateSpec{Spec: spec}}
+			settings := nodeSettings{uid: 10001, gid: 0, mapCount: resource.MinBEMapCount, nofile: tc.limit}
+			results.checkBENodeSettings(c, "be node", settings, false, "admin")
+			want := blocked
+			if tc.ok {
+				want = passed
+			}
+			if len(results) != 1 || results[0].Status != want || !strings.Contains(results[0].Message, "nofile="+tc.limit) {
+				t.Fatalf("unexpected result: %+v", results)
+			}
+		})
+	}
+}
+
+func TestPreflightRecognizesReleasedOperatorTag(t *testing.T) {
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "doris-operator", Namespace: "test"},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "operator", Image: "registry.example:5000/apache/doris:operator-26.0.1"},
+			}},
+		}},
+	}
+	var results report
+	api := fake.NewClientBuilder().WithObjects(deployment).Build()
+	if !checkOperator(context.Background(), api, "test", &results) {
+		t.Fatalf("release tag was not identified: %+v", results)
 	}
 }
 

@@ -156,6 +156,9 @@ spec:
     {{- if hasKey .Values.beSpec "skipDefaultSystemInit" }}
     skipDefaultSystemInit: {{ .Values.beSpec.skipDefaultSystemInit }}
     {{- end }}
+    {{- if and (hasKey .Values.beSpec "systemInitMode") (ne .Values.beSpec.systemInitMode nil) }}
+    systemInitMode: {{ .Values.beSpec.systemInitMode | quote }}
+    {{- end }}
     {{- if hasKey .Values.beSpec "enableWorkloadGroup" }}
     enableWorkloadGroup: {{ .Values.beSpec.enableWorkloadGroup }}
     {{- end }}
@@ -253,6 +256,12 @@ spec:
     {{- end }}
   {{- if .Values.dorisCluster.enabledCn }}
   cnSpec:
+    {{- if hasKey .Values.cnSpec "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ .Values.cnSpec.skipDefaultSystemInit }}
+    {{- end }}
+    {{- if and (hasKey .Values.cnSpec "systemInitMode") (ne .Values.cnSpec.systemInitMode nil) }}
+    systemInitMode: {{ .Values.cnSpec.systemInitMode | quote }}
+    {{- end }}
     {{- if .Values.cnSpec.annotations }}
     annotations:
     {{- toYaml .Values.cnSpec.annotations | nindent 6 }}
