@@ -35,9 +35,11 @@ jobs:
         uses: azure/setup-helm@v3
       - name: package and index
         run: |
+          make helm VERSION="${GITHUB_REF_NAME#v}"
           cd helm-charts
           helm package doris -d package
           helm package doris-operator -d package
+          helm package doris-disaggregated -d package
           helm repo index ./package --url  https://charts.selectdb.com  --merge  ./index.yaml
       - name: install ossutil
         uses:  manyuanrong/setup-ossutil@v2.0

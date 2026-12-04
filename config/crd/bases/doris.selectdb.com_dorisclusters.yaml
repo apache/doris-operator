@@ -2092,15 +2092,21 @@ spec:
                     type: string
                   skipDefaultSystemInit:
                     description: |-
-                      SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-                      Default value is 'false'.
-                      Default System Init means that the container must be started in privileged mode.
-                      Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+                      SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+                      It must be false or omitted when SystemInitMode is set.
                     type: boolean
                   startTimeout:
                     description: pod start timeout, unit is second
                     format: int32
                     type: integer
+                  systemInitMode:
+                    description: |-
+                      SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+                      Both explicit modes keep the BE startup checks enabled.
+                    enum:
+                    - Operator
+                    - NodePrepared
+                    type: string
                   systemInitialization:
                     description: SystemInitialization for fe, be and cn setting system
                       parameters.
@@ -6970,11 +6976,22 @@ spec:
                     description: serviceAccount for cn access cloud service.
                     type: string
                   skipDefaultSystemInit:
+                    description: |-
+                      SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+                      It must be false or omitted when SystemInitMode is set.
                     type: boolean
                   startTimeout:
                     description: pod start timeout, unit is second
                     format: int32
                     type: integer
+                  systemInitMode:
+                    description: |-
+                      SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+                      Both explicit modes keep the BE startup checks enabled.
+                    enum:
+                    - Operator
+                    - NodePrepared
+                    type: string
                   systemInitialization:
                     description: SystemInitialization for fe, be and cn setting system
                       parameters.

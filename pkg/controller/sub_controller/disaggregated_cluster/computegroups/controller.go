@@ -154,6 +154,9 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	}
 	cvs := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.BE_RESOLVEKEY, cg.CommonSpec.ConfigMaps)
 	st := dcgs.NewStatefulset(ddc, cg, cvs)
+	if _, err := resource.ApplyBESystemInit(&st.Spec.Template.Spec, cg.SystemInitMode, cg.SkipDefaultSystemInit, cvs); err != nil {
+		return nil, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err)
+	}
 	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {
 		return nil, err
 	}
