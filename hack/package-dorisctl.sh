@@ -42,7 +42,14 @@ for platform in linux-amd64 linux-arm64 darwin-amd64 darwin-arm64; do
     go build -trimpath -ldflags="-s -w -X main.VERSION=$version -X main.COMMIT=$commit" -o "$stage/$name/dorisctl" ./cmd/dorisctl
   cp LICENSE NOTICE "$stage/$name/"
   tar -C "$stage" -czf "$stage/$name.tar.gz" "$name"
-  (cd "$stage" && shasum -a 512 "$name.tar.gz" > "$name.tar.gz.sha512")
+  (
+    cd "$stage"
+    if command -v sha512sum >/dev/null 2>&1; then
+      sha512sum "$name.tar.gz" > "$name.tar.gz.sha512"
+    else
+      shasum -a 512 "$name.tar.gz" > "$name.tar.gz.sha512"
+    fi
+  )
   mv "$stage/$name.tar.gz" "$stage/$name.tar.gz.sha512" "$output/"
   printf '%s\n' "$output/$name.tar.gz"
 done

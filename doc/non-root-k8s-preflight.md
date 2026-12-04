@@ -53,3 +53,12 @@ With `--probe`, temporary Pods read node settings and verify the image UID/GID. 
 Inventory the PVCs and their mount paths before upgrading. Verify existing files with the new process UID/GID, including FE logs and metadata, and arrange a storage-side permission migration when `fsGroup` cannot provide access. Preflight uses disposable claims and reports the manual check for existing data. Keep the same PVCs across the rollout and verify old data and new writes.
 
 When switching an existing BE to `systemInitMode: NodePrepared` or the historical skip flag, confirm the StatefulSet template has removed `default-init` before checking the replacement Pod. Upgrade the Operator first if it still uses the old StatefulSet merge behavior.
+
+
+## Standalone CLI archives
+
+Run `make release-cli VERSION=<version>` from the candidate Git checkout.
+It builds Linux and macOS archives for amd64 and arm64 and writes SHA-512
+checksums under `bin/release-cli`. Each archive includes `dorisctl`,
+`LICENSE`, and `NOTICE`. Verify the checksum, then run `dorisctl --version`
+to compare the CLI version and Git commit with the candidate you are testing.
