@@ -215,7 +215,7 @@ func parseNodeSettings(log string) (nodeSettings, error) {
 func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component, automatic bool, contact string) {
 	var nodes corev1.NodeList
 	if err := probes.api.List(ctx, &nodes); err != nil {
-		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes: %v", err)
+		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes (%s)", apiReason(err))
 		return
 	}
 	eligible := 0

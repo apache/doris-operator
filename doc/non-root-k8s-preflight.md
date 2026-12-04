@@ -38,18 +38,58 @@ For Helm, render the final manifests with the installation values first and pass
 
 Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. Set `enableWorkloadGroup: false` for a non-privileged BE main container using the current cgroup implementation.
 
-The integrated chart reads the security contexts from `feSpec` and `beSpec` and the initialization flags from `beSpec` and `cnSpec`. The disaggregated chart uses `msSpec`, `feSpec` and `computeSpec`. The flags in `computeSpec` apply to every rendered compute group. In a direct `DorisDisaggregatedCluster` manifest, configure the flags per `spec.computeGroups[]` entry.
+The integrated chart exposes these settings under `feSpec`, `beSpec`, and
+`cnSpec`. The disaggregated chart uses `msSpec`, `feSpec`, and
+`computeSpec`. Set per-group overrides under
+`computeGroupOverrides.<uniqueId>`. Migration and security-context objects
+replace those objects for that group. The optional top-level
+`enablePrivilegedHelper` and `runtimeConfigPersistence` values pass through
+to the cluster spec.
 
 ## Interpret the output
 
-The default check asks the API server to dry-run the cluster object and representative Pod templates. It does not persist resources. The API permissions and policy exceptions are evaluated for the requesting identity. The Operator release and the real workloads should be checked if controller-created Pods use different policies.
+Preflight dry-runs the CR and renders the StatefulSet templates through the
+same builder as the Operator. It resolves the component UID/GID, node mode,
+startup checks, Workload Group helper, and volume migration policy before
+dry-running the representative Pods. The initializers, identity sources,
+PVC UIDs, ordinals, and available progress are included in JSON output.
+The reads and dry-run admission use the CLI user's Kubernetes permissions.
+Confirm the deployed Operator and its service account separately if
+namespace policies differ.
 
-With `--probe`, temporary Pods read node settings and verify the image UID/GID. Fresh dynamic filesystem PVCs from StorageClasses with reclaim policy `Delete` are tested by writing, mounting the same disposable claim on another temporary Pod, and appending. The request size is at most 1 GiB. This can be subject to a provisioner's minimum volume size. The command cleans up its own Pods and PVCs. For a disaggregated cluster, it tests FoundationDB coordinator TCP reachability and can test an object-storage endpoint supplied via `--storage-endpoint`. These network probes use temporary Pod labels. Verify application credentials, NetworkPolicies and Storage Vault read/write permissions separately.
+Use `--probe` when the image supplies the UID/GID. The CLI uses disposable
+Pods for identity and node settings. It preserves CPU and memory requests
+and limits on probes. For dynamically provisioned filesystem probes, it
+uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
+checks a write, remount, and append. Storage-specific claim annotations
+require separate evidence. Timeout or cancellation triggers cleanup of the
+original temporary Pod or PVC. The report identifies cleanup failures.
 
-`PASS` records a verified check, `BLOCKED` reports a confirmed issue with the selected configuration, and `PENDING` identifies a check that needs live evidence or administrator input. `-o json` emits structured findings. A blocked check returns a nonzero exit code. Use `--require-verified` in automation to also stop on pending checks.
+Disaggregated network probes check FoundationDB coordinators and, with
+`--storage-endpoint`, an object store's TCP endpoint. Check application
+credentials, NetworkPolicies, and Storage Vault read/write separately.
+The helper's native sidecar and Pod security are checked at API admission.
+The target node still has to provide Linux cgroup v2 and the supported
+containerd systemd layout.
+
+`PASS` records verified evidence, `BLOCKED` reports a confirmed issue,
+and `PENDING` identifies missing evidence. `-o json` emits structured
+results. An unknown Operator tag or digest, unresolved image identity,
+or unverified existing PVC contents can leave a check pending. Use
+`--require-verified` to return a nonzero exit status for pending results
+as well as blockers.
 
 ## Existing clusters
 
 Inventory the PVCs and their mount paths before upgrading. Verify existing files with the new process UID/GID, including FE logs and metadata, and arrange a storage-side permission migration when `fsGroup` cannot provide access. Preflight uses disposable claims and reports the manual check for existing data. Keep the same PVCs across the rollout and verify old data and new writes.
 
 When switching an existing BE to `systemInitMode: NodePrepared` or the historical skip flag, confirm the StatefulSet template has removed `default-init` before checking the replacement Pod. Upgrade the Operator first if it still uses the old StatefulSet merge behavior.
+
+
+## Standalone CLI archives
+
+Run `make release-cli VERSION=<version>` from the candidate Git checkout.
+It builds Linux and macOS archives for amd64 and arm64 and writes SHA-512
+checksums under `bin/release-cli`. Each archive includes `dorisctl`,
+`LICENSE`, and `NOTICE`. Verify the checksum, then run `dorisctl --version`
+to compare the CLI version and Git commit with the candidate you are testing.

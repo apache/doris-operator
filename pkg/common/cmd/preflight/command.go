@@ -160,9 +160,18 @@ func (opts options) run(cmd *cobra.Command) error {
 	}
 	ctx := cmd.Context()
 	var results report
+	operatorNamespace := opts.operatorNamespace
+	if operatorNamespace == "" {
+		operatorNamespace = namespace
+	}
+	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
 	_, err = dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
-		results.add(blocked, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
+		status := blocked
+		if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
+			status = pending
+		}
+		results.add(status, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	} else {
 		results.add(passed, "cluster manifest", "%s %s/%s accepted by the API server", manifest.object.GetKind(), namespace, manifest.object.GetName())
@@ -175,11 +184,6 @@ func (opts options) run(cmd *cobra.Command) error {
 		results.renderFailure("cluster configuration", err)
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	}
-	operatorNamespace := opts.operatorNamespace
-	if operatorNamespace == "" {
-		operatorNamespace = namespace
-	}
-	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
 	for _, component := range components {
 		if ctx.Err() != nil {
 			break

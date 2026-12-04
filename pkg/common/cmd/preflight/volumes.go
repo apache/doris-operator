@@ -33,6 +33,7 @@ import (
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -136,13 +137,13 @@ func resolveStorageClass(ctx context.Context, api client.Reader, name *string) (
 		}
 		var class storagev1.StorageClass
 		if err := api.Get(ctx, client.ObjectKey{Name: *name}, &class); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read StorageClass API (%s)", apiReason(err))
 		}
 		return &class, nil
 	}
 	var classes storagev1.StorageClassList
 	if err := api.List(ctx, &classes); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read StorageClass API (%s)", apiReason(err))
 	}
 	var chosen *storagev1.StorageClass
 	for i := range classes.Items {
@@ -200,13 +201,13 @@ func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms compon
 
 func normalizedEndpoint(value string) (string, error) {
 	if !strings.Contains(value, "://") {
-		if host, port, err := net.SplitHostPort(value); err == nil && host != "" && validPort(port) {
+		if host, port, err := net.SplitHostPort(value); err == nil && validProbeHost(host) && validPort(port) {
 			return value, nil
 		}
 		return "", fmt.Errorf("expected an HTTP(S) URL or host:port")
 	}
 	u, err := url.Parse(value)
-	if err != nil || u.Hostname() == "" || u.Scheme != "https" && u.Scheme != "http" {
+	if err != nil || !validProbeHost(u.Hostname()) || u.Scheme != "https" && u.Scheme != "http" {
 		return "", fmt.Errorf("expected an HTTP(S) URL or host:port")
 	}
 	port := u.Port()
@@ -222,6 +223,10 @@ func normalizedEndpoint(value string) (string, error) {
 	return net.JoinHostPort(u.Hostname(), port), nil
 }
 
+func validProbeHost(host string) bool {
+	return net.ParseIP(host) != nil || len(validation.IsDNS1123Subdomain(strings.ToLower(strings.TrimSuffix(host, ".")))) == 0
+}
+
 func validPort(value string) bool {
 	port, err := strconv.ParseUint(value, 10, 16)
 	return err == nil && port > 0
@@ -229,7 +234,7 @@ func validPort(value string) bool {
 
 func (r *report) checkEndpoint(ctx context.Context, p probeRunner, ms component, check, endpoint string, live bool) {
 	host, port, err := net.SplitHostPort(endpoint)
-	if err != nil || host == "" || !validPort(port) {
+	if err != nil || !validProbeHost(host) || !validPort(port) {
 		r.add(blocked, check, "invalid dependency host:port")
 		return
 	}
