@@ -19,6 +19,7 @@ package preflight
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/url"
@@ -26,6 +27,8 @@ import (
 	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	operatorresource "github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -41,7 +44,7 @@ func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, te
 	spec := template.Spec
 	if spec.VolumeName != "" || spec.Selector != nil || spec.DataSource != nil || spec.DataSourceRef != nil ||
 		ptr.Deref(spec.VolumeMode, corev1.PersistentVolumeFilesystem) != corev1.PersistentVolumeFilesystem ||
-		len(template.Annotations) != 0 {
+		hasStorageAnnotations(template.Annotations) {
 		r.add(pending, check, "requires a storage-specific test for this claim; verify the target UID/GID can access it")
 		return
 	}
@@ -65,37 +68,65 @@ func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, te
 			Labels: map[string]string{"app.kubernetes.io/name": "doris-preflight"}},
 		Spec: spec,
 	}
-	if err := p.api.Create(ctx, claim); err != nil {
-		r.add(pending, check, "cannot provision a disposable %s test claim: %v", size.String(), err)
+	if err := p.create(ctx, claim); err != nil {
+		r.probeFailure(check, fmt.Errorf("provision disposable %s claim: %w", size.String(), err), false)
 		return
 	}
 	defer func() {
 		if err := p.cleanup(ctx, claim); err != nil {
-			r.add(blocked, check, "%v", err)
+			r.probeFailure(check, err, false)
 		}
 	}()
-	uid, gid := runtimeIDs(c.template.Spec)
-	write := "test \"$(id -u)\" = \"$1\"; test \"$(id -g)\" = \"$2\"; umask 077; printf 'doris-preflight\\n' > /doris-preflight-volume/probe"
+	write := "umask 077; printf 'doris-preflight\\n' > /doris-preflight-volume/probe; id -u; id -g"
 	read := "test \"$(id -u)\" = \"$1\"; test \"$(id -g)\" = \"$2\"; test \"$(cat /doris-preflight-volume/probe)\" = doris-preflight; printf 'append\\n' >> /doris-preflight-volume/probe"
-	mountedProbe := func(script string) *corev1.Pod {
-		pod := c.probePod(script, strconv.FormatInt(uid, 10), strconv.FormatInt(gid, 10))
+	mountedProbe := func(script string, args ...string) *corev1.Pod {
+		pod := c.probePod(script, args...)
 		pod.Spec.Volumes = []corev1.Volume{{Name: "probe", VolumeSource: corev1.VolumeSource{
 			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim.Name},
 		}}}
 		pod.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "probe", MountPath: probeMountPath}}
 		return pod
 	}
-	_, node, err := p.runPod(ctx, mountedProbe(write))
-	if err == nil {
-		second := mountedProbe(read)
-		pinNode(&second.Spec, node)
-		_, _, err = p.runPod(ctx, second)
-	}
+	log, node, err := p.runPod(ctx, mountedProbe(write))
 	if err != nil {
-		r.add(blocked, check, "could not validate write and remount on %s as %d:%d: %v", class.Name, uid, gid, err)
+		var exit probeExitError
+		r.probeFailure(check, fmt.Errorf("write to disposable claim on %s: %w", class.Name, err), errors.As(err, &exit))
 		return
 	}
-	r.add(passed, check, "wrote, remounted and appended a disposable %s claim as %d:%d on %s", class.Name, uid, gid, node)
+	id, err := parseRuntimeID(log)
+	if err != nil {
+		r.probeFailure(check, err, false)
+		return
+	}
+	uid, gid := configuredRuntimeIDs(c.template.Spec)
+	if !id.matches(uid, gid) {
+		r.add(blocked, check, "disposable claim was written by %d:%d, which differs from the configured identity", id.uid, id.gid)
+		return
+	}
+	if node == "" {
+		r.add(pending, check, "could not identify the node that mounted the disposable claim")
+		return
+	}
+	second := mountedProbe(read, strconv.FormatInt(id.uid, 10), strconv.FormatInt(id.gid, 10))
+	pinNode(&second.Spec, node)
+	if _, _, err := p.runPod(ctx, second); err != nil {
+		var exit probeExitError
+		r.probeFailure(check, fmt.Errorf("remount disposable claim on %s as %d:%d: %w", class.Name, id.uid, id.gid, err), errors.As(err, &exit))
+		return
+	}
+	r.add(passed, check, "wrote, remounted and appended a disposable %s claim as %d:%d on %s", size.String(), id.uid, id.gid, node)
+}
+
+func hasStorageAnnotations(annotations map[string]string) bool {
+	for key := range annotations {
+		switch key {
+		case operatorresource.PVCManagerAnnotationApache, operatorresource.PVCManagerAnnotationLegacy, dorisv1.ComponentResourceHash:
+			// Operator tracking metadata is not part of provisioning.
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 func resolveStorageClass(ctx context.Context, api client.Reader, name *string) (*storagev1.StorageClass, error) {
@@ -131,8 +162,7 @@ func resolveStorageClass(ctx context.Context, api client.Reader, name *string) (
 }
 
 func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms component, fdb *dv1.FDB, configMaps map[client.ObjectKey]*corev1.ConfigMap, storageEndpoint string, live bool) {
-	uid, gid := runtimeIDs(ms.template.Spec)
-	live = live && uid > 0 && gid > 0 && ms.template.Spec.Containers[0].Image != ""
+	live = live && ms.template.Spec.Containers[0].Image != ""
 	address := fdb.Address
 	if address == "" && fdb.ConfigMapNamespaceName.Name != "" {
 		ref := fdb.ConfigMapNamespaceName
@@ -141,7 +171,7 @@ func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms compon
 		}
 		cm, err := getConfigMap(ctx, p.api, configMaps, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name})
 		if err != nil {
-			r.add(blocked, "FoundationDB", "cannot load coordinator configuration: %v", err)
+			r.add(pending, "FoundationDB", "cannot load coordinator ConfigMap (%s)", apiReason(err))
 		} else {
 			address = cm.Data["cluster-file"]
 			if address == "" {
@@ -210,7 +240,7 @@ func (r *report) checkEndpoint(ctx context.Context, p probeRunner, ms component,
 	pod := ms.probePod("exec 3<>/dev/tcp/\"$1\"/\"$2\"", host, port)
 	pod.Spec.Containers[0].Command[0] = "/bin/bash"
 	if _, _, err := p.runPod(ctx, pod); err != nil {
-		r.add(pending, check, "%s was not verified from the probe Pod: %v", endpoint, err)
+		r.probeFailure(check, fmt.Errorf("DNS/TCP reachability for %s: %w", endpoint, err), false)
 		return
 	}
 	r.add(passed, check, "%s reachable from the probe Pod", endpoint)

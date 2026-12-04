@@ -212,7 +212,7 @@ func buildComponents(ctx context.Context, api client.Reader, object *unstructure
 		}
 		var claims []corev1.PersistentVolumeClaim
 		for _, volume := range volumes {
-			claims = append(claims, corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: volume.Name}, Spec: volume.PersistentVolumeClaimSpec})
+			claims = append(claims, corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: volume.Name, Annotations: volume.Annotations}, Spec: volume.PersistentVolumeClaimSpec})
 		}
 		components = append(components, component{item.name, cluster.Namespace, item.kind != v1.Component_FE,
 			item.workloadGroup, policy, template, claims})

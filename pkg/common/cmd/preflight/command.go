@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -30,6 +31,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	k8sversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/clientcmd"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -149,7 +151,7 @@ func (opts options) run(cmd *cobra.Command) error {
 	var results report
 	current, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
-		results.add(blocked, "cluster manifest", "%v", err)
+		results.add(blocked, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
 	} else {
 		results.add(passed, "cluster manifest", "%s %s/%s accepted by the API server", manifest.object.GetKind(), namespace, manifest.object.GetName())
 	}
@@ -217,32 +219,73 @@ func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.
 func checkOperator(ctx context.Context, api client.Client, namespace string, results *report) bool {
 	var deployments appsv1.DeploymentList
 	if err := api.List(ctx, &deployments, client.InNamespace(namespace)); err != nil {
-		results.add(pending, "operator", "cannot list Operator deployments in %s: %v", namespace, err)
+		results.add(pending, "operator", "cannot list Operator deployments in %s (%s)", namespace, apiReason(err))
 		return false
 	}
-	found := false
-	old := false
+	type candidate struct{ name, image string }
+	var candidates []candidate
 	for _, deployment := range deployments.Items {
 		for _, container := range deployment.Spec.Template.Spec.Containers {
-			repository, _, _ := strings.Cut(container.Image, "@")
-			repository = repository[strings.LastIndex(repository, "/")+1:]
-			if !strings.Contains(repository, "doris-operator") && !strings.Contains(deployment.Name, "doris-operator") &&
-				!strings.Contains(deployment.Name, "dorisoperator") {
-				continue
+			name, _ := splitImageTag(container.Image)
+			operator := strings.HasSuffix(name, "doris-operator") || strings.Contains(deployment.Name, "doris-operator") ||
+				strings.Contains(deployment.Name, "dorisoperator")
+			if operator && (strings.Contains(container.Name, "operator") || container.Name == "manager" ||
+				len(deployment.Spec.Template.Spec.Containers) == 1) {
+				candidates = append(candidates, candidate{deployment.Name, container.Image})
 			}
-			found = true
-			_, tag, _ := strings.Cut(repository, ":")
-			switch strings.TrimPrefix(tag, "operator-") {
-			case "26.0.0", "26.0.1":
-				old = true
-			}
-			results.add(advice, "operator", "%s/%s uses %s; use a release that includes the root default-init override", namespace, deployment.Name, container.Image)
 		}
 	}
-	if !found {
-		results.add(pending, "operator", "no Doris Operator deployment detected in %s; specify --operator-namespace or verify the release", namespace)
+	if len(candidates) != 1 {
+		results.add(pending, "operator", "found %d Operator candidates in %s; identify the controller for this workload or specify --operator-namespace", len(candidates), namespace)
+		return false
 	}
-	return old
+	c := candidates[0]
+	name, tag := splitImageTag(c.image)
+	official := strings.HasSuffix(name, "/apache/doris") || name == "apache/doris" ||
+		strings.HasSuffix(name, "/apache/doris-operator") || name == "apache/doris-operator"
+	if official && (strings.HasPrefix(tag, "operator-") || strings.HasSuffix(name, "doris-operator")) {
+		if v, err := k8sversion.ParseSemantic(strings.TrimPrefix(tag, "operator-")); err == nil &&
+			v.LessThan(k8sversion.MustParseSemantic("26.0.2")) {
+			results.add(advice, "operator", "%s/%s declares release %s, which predates the new node initialization modes", namespace, c.name, v.String())
+			return true
+		}
+	}
+	results.add(pending, "operator", "verify that the running image for %s/%s implements the requested CRD fields and template behavior", namespace, c.name)
+	return false
+}
+
+func splitImageTag(ref string) (repository, tag string) {
+	if name, _, pinned := strings.Cut(ref, "@"); pinned {
+		return name, ""
+	}
+	colon := strings.LastIndex(ref, ":")
+	if colon <= strings.LastIndex(ref, "/") {
+		return ref, ""
+	}
+	return ref[:colon], ref[colon+1:]
+}
+
+// The API can echo manifest values in its free-form status message. Keep
+// diagnostic field names and reasons without emitting configuration values.
+func apiReason(err error) string {
+	reason := apierrors.ReasonForError(err)
+	if reason == "" || reason == "Unknown" {
+		return "transport or client error"
+	}
+	result := string(reason)
+	if status, ok := err.(apierrors.APIStatus); ok && status.Status().Details != nil {
+		var causes []string
+		for _, cause := range status.Status().Details.Causes {
+			if cause.Field != "" {
+				causes = append(causes, cause.Field)
+			}
+		}
+		slices.Sort(causes)
+		if len(causes) > 0 {
+			result += ": " + strings.Join(slices.Compact(causes), ", ")
+		}
+	}
+	return result
 }
 
 func (r report) write(out io.Writer, format string, requireVerified bool) error {

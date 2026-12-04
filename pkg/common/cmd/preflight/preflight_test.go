@@ -157,7 +157,7 @@ func TestPreflightBENofile(t *testing.T) {
 	}{{"59999", false}, {"60000", true}, {"1048576", true}, {"unlimited", false}} {
 		t.Run(tc.limit, func(t *testing.T) {
 			var results report
-			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "be"}}}
+			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "be", Image: "apache/doris:be-4.1.5"}}}
 			c := component{template: corev1.PodTemplateSpec{Spec: spec}}
 			settings := nodeSettings{uid: 10001, gid: 0, mapCount: resource.MinBEMapCount, nofile: tc.limit}
 			results.checkBENodeSettings(c, "be node", settings, false, "admin")
