@@ -107,17 +107,11 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 		dcr.Status.CnStatus.ComponentCondition.Phase = dorisv1.Restarting
 	}
 
-	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
-	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
-		LegacyWorkloadGroup: false, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
-	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(cn.K8srecorder, dcr, err)
-		return fmt.Errorf("spec.cnSpec: %w", err)
-	}
-	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.EnableHelper); err != nil {
+	cnStatefulSet, err := cn.RenderStatefulSet(ctx, dcr, config)
+	if err != nil {
 		return err
 	}
-	if err := runtimeuser.CheckHelperAdmission(ctx, cn.K8sclient, &cnStatefulSet); err != nil {
+	if err := runtimeuser.CheckHelperAdmission(ctx, cn.K8sclient, cnStatefulSet); err != nil {
 		if cn.K8srecorder != nil {
 			cn.K8srecorder.Event(dcr, string(sub_controller.EventWarning), "WorkloadGroupHelperBlocked", err.Error())
 		}
@@ -128,7 +122,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 		return nil
 	}
 
-	if err = cn.applyStatefulSet(ctx, &cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
+	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
 		klog.Errorf("cn controller sync statefulset name=%s, namespace=%s,failed. message=%s.",
 			cnStatefulSet.Name, cnStatefulSet.Namespace, err.Error())
 		return err
@@ -136,7 +130,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 
 	//create autoscaler.
 	if cnSpec.AutoScalingPolicy != nil {
-		err = cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, &cnStatefulSet, dcr)
+		err = cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, cnStatefulSet, dcr)
 	}
 
 	return nil
@@ -316,4 +310,20 @@ func (cn *Controller) getFeConfig(ctx context.Context, configMapInfo *dorisv1.Co
 	}
 	res, resolveErr := resource.ResolveConfigMaps(configMaps, dorisv1.Component_FE)
 	return res, utils.MergeError(err, resolveErr)
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
+	cnSpec := dcr.Spec.CnSpec
+	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
+	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
+		LegacyWorkloadGroup: false, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
+	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(cn.K8srecorder, dcr, err)
+		return nil, fmt.Errorf("spec.cnSpec: %w", err)
+	}
+	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.EnableHelper); err != nil {
+		return nil, err
+	}
+	return &cnStatefulSet, nil
 }

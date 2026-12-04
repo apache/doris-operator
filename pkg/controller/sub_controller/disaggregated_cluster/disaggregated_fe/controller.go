@@ -90,15 +90,8 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	svcInternal := dfc.newInternalService(ddc, confMap)
 	svc := dfc.newService(ddc, confMap)
 
-	st := dfc.NewStatefulset(ddc, confMap)
-	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(dfc.K8srecorder, ddc, err)
-		return err
-	}
-	if err := feheap.Prepare(ddc, st); err != nil {
-		return err
-	}
-	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
+	st, err := dfc.RenderStatefulSet(ctx, ddc, confMap)
+	if err != nil {
 		return err
 	}
 	//initial fe status on start. in resource process step, may be use the status record the process.
@@ -451,4 +444,28 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 	observes := mysql.FindNeedDeletedObservers(frontendMap, needRemovedAmount)
 	// drop node and return
 	return masterDBClient.DropObserver(observes)
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*appv1.StatefulSet, error) {
+	if ddc.Spec.FeSpec.Replicas == nil || *ddc.Spec.FeSpec.Replicas < ddc.GetElectionNumber() {
+		replicas := v1.DefaultFeReplicaNumber
+		if ddc.Spec.FeSpec.Replicas != nil {
+			replicas = *ddc.Spec.FeSpec.Replicas
+		}
+		replicas = max(replicas, ddc.GetElectionNumber())
+		ddc.Spec.FeSpec.Replicas = &replicas
+	}
+	st := dfc.NewStatefulset(ddc, confMap)
+	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(dfc.K8srecorder, ddc, err)
+		return nil, err
+	}
+	if err := feheap.Prepare(ddc, st); err != nil {
+		return nil, err
+	}
+	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
+		return nil, err
+	}
+	return st, nil
 }
