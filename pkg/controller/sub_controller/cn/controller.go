@@ -117,6 +117,12 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.EnableHelper); err != nil {
 		return err
 	}
+	if err := runtimeuser.CheckHelperAdmission(ctx, cn.K8sclient, &cnStatefulSet); err != nil {
+		if cn.K8srecorder != nil {
+			cn.K8srecorder.Event(dcr, string(sub_controller.EventWarning), "WorkloadGroupHelperBlocked", err.Error())
+		}
+		return err
+	}
 	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {
 		klog.Infof("cn controller sync preparing resource for reconciling namespace %s name %s!", dcr.Namespace, dcr.Name)
 		return nil

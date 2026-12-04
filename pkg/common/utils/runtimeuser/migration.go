@@ -256,7 +256,9 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 		active.TargetImage == targetImage && request.mode == migrationVerifyOnly &&
 		request.source != nil && active.Source != nil && *request.source == *active.Source
 	if active != nil && (state.incomplete(inventory) || switchToVerify) {
-		cancel := sourceImage == active.TargetImage && active.SourceImage == targetImage && active.Source != nil &&
+		sourceUnchanged := oldToken(old) != active.ID && sourceImage == active.SourceImage
+		cancel := (sourceImage == active.TargetImage || sourceUnchanged) &&
+			active.SourceImage == targetImage && active.Source != nil &&
 			target == *active.Source && state.unchanged(inventory, active.ID)
 		reverse := request.mode == migrationVerifyOnly && request.source != nil && *request.source == active.Target &&
 			active.Source != nil && target == *active.Source

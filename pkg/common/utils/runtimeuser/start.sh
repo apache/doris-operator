@@ -17,20 +17,40 @@
 # under the License.
 
 set -euo pipefail
-start=$(awk '{print $22}' /proc/$$/stat)
+
+conf_dir=$CONFIGMAP_MOUNT_PATH
+input="$conf_dir/.doris-helper-be.conf"
+[[ -r "$input" ]] || { echo 'HelperConfigInvalid: missing prepared be.conf' >&2; exit 1; }
+start=$(process_start_time /proc "$$")
 request="$$:$start"
 printf '%s\n' "$request" > /doris-helper/request/process
 ready=false
 for ((i=0;i<120;i++)); do
- if [[ "$(cat /doris-helper/ready 2>/dev/null || true)" == "$request" ]] && mountpoint -q /doris-helper/cgroup/query; then ready=true; break; fi
+ if read -r token cores 2>/dev/null < /doris-helper/ready &&
+    [[ "$token" == "$request" && "$cores" =~ ^[1-9][0-9]*$ ]] &&
+    mountpoint -q /doris-helper/cgroup/query; then
+  ready=true
+  break
+ fi
  sleep 1
 done
-$ready || { echo 'Privileged helper did not delegate the CPU cgroup within 120s' >&2; exit 1; }
-conf="${CONFIGMAP_MOUNT_PATH}/be.conf"
-if ! grep -Eq '^[[:space:]]*num_cores[[:space:]]*=[[:space:]]*[1-9][0-9]*([[:space:]]*(#.*)?)?$' "$conf"; then
- cores=$(cat /doris-helper/cpu-cores)
- [[ "$cores" =~ ^[1-9][0-9]*$ ]] || { echo 'Invalid helper CPU capacity' >&2; exit 1; }
- sed -i '/^[[:space:]]*num_cores[[:space:]]*=/d' "$conf"
- printf '\nnum_cores = %s\n' "$cores" >> "$conf"
+$ready || { echo 'HelperHandshakeTimeout: CPU delegation and its propagated bind mount were not ready within 120s; check the helper logs' >&2; exit 1; }
+
+configured=$(be_setting "$input" num_cores)
+if [[ "$configured" =~ ^\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}$ ]]; then
+ variable=${BASH_REMATCH[1]}
+ configured=${!variable-}
+ [[ -n "$configured" ]] || { echo 'HelperConfigInvalid: num_cores refers to an unset variable' >&2; exit 1; }
 fi
+if [[ "$configured" =~ ^\+?0*[1-9][0-9]*$ ]]; then
+ cores=$configured
+elif [[ -n "$configured" && ! "$configured" =~ ^[-+]?0+$ && ! "$configured" =~ ^-[0-9]+$ ]]; then
+ echo 'HelperConfigInvalid: the effective num_cores must be an integer' >&2
+ exit 1
+fi
+sed '/^[[:space:]]*num_cores[[:space:]]*=/d' "$input" > "$conf_dir/be.conf"
+printf '\nnum_cores = %s\n' "$cores" >> "$conf_dir/be.conf"
+# The image entrypoints honor BE_CPU_LIMIT by appending a later assignment.
+# With delegation enabled the verified quota or user value governs.
+unset BE_CPU_LIMIT
 exec "$@"

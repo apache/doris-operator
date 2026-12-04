@@ -167,6 +167,13 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	if err := runtimeuser.AttachHelper(st, policy.EnableHelper); err != nil {
 		return nil, err
 	}
+	dcgs.useNewDefaultValuesInStatefulset(st)
+	if err := runtimeuser.CheckHelperAdmission(ctx, dcgs.K8sclient, st); err != nil {
+		if dcgs.K8srecorder != nil {
+			dcgs.K8srecorder.Event(ddc, corev1.EventTypeWarning, "WorkloadGroupHelperBlocked", err.Error())
+		}
+		return nil, err
+	}
 	internalSvc := dcgs.newInternalService(ddc, cg, cvs)
 	externalSvc := dcgs.newExternalService(ddc, cg, cvs)
 	dcgs.initialCGStatus(ddc, cg)

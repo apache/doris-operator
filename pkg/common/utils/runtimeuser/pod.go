@@ -357,7 +357,12 @@ func adoptLegacy(p *corev1.PodSpec, main *corev1.Container, oldPod *corev1.PodSp
 	if backend == nil {
 		return true
 	}
-	if backend.SystemInitMode != nil || backend.EnableHelper ||
+	configured := configuredIdentity(p, *main)
+	// A cluster-wide opt-in must not probe an unchanged legacy component
+	// merely to discover whether the helper applies. Explicit non-root
+	// settings and previously resolved images take the managed path.
+	needsHelper := backend.EnableHelper && (ptr.Deref(configured.RunAsUser, 0) != 0 || ptr.Deref(configured.RunAsNonRoot, false))
+	if backend.SystemInitMode != nil || needsHelper ||
 		!sameEnvSetting(main, previous, resource.ENABLE_WORKLOAD_GROUP) ||
 		!sameEnvSetting(main, previous, "SKIP_CHECK_ULIMIT") {
 		return false

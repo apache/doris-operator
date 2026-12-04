@@ -129,7 +129,7 @@ func direction(from, to int64) *dorisv1.VolumePermissionMigration {
 
 func TestVolumeMigrationProgressAndRollback(t *testing.T) {
 	ctx := context.Background()
-	for _, outcome := range []string{"cancel", "complete", "reverse"} {
+	for _, outcome := range []string{"cancel", "cancel-before-admission", "complete", "reverse"} {
 		t.Run(outcome, func(t *testing.T) {
 			owner, old, desired, c, pods := migrationFixture(t, 2)
 			original := old.DeepCopy()
@@ -141,8 +141,10 @@ func TestVolumeMigrationProgressAndRollback(t *testing.T) {
 			if !hasInit(applied, permissionRepairName) || oldToken(applied) == "" {
 				t.Fatal("expected guarded repair in the target template")
 			}
-			applyMigrationTemplate(t, c, old, applied, "target")
-			if outcome != "cancel" {
+			if outcome != "cancel-before-admission" {
+				applyMigrationTemplate(t, c, old, applied, "target")
+			}
+			if outcome == "reverse" || outcome == "complete" {
 				simulateVerifiedPod(t, c, pods[1], old)
 				next := desired.DeepCopy()
 				if err := PrepareBackend(ctx, c, owner, next, BackendPolicy{}, nil); err != nil {
@@ -161,7 +163,7 @@ func TestVolumeMigrationProgressAndRollback(t *testing.T) {
 				}
 			}
 			switch outcome {
-			case "cancel":
+			case "cancel", "cancel-before-admission":
 				for i := 0; i < 2; i++ {
 					rollback := original.DeepCopy()
 					if err := PrepareBackend(ctx, c, owner, rollback, BackendPolicy{}, nil); err != nil {

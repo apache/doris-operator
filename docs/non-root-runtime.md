@@ -127,51 +127,58 @@ legacy ownership repair. Prepare storage externally in those environments.
 
 ## Privileged helper
 
-Set `enablePrivilegedHelper: true` to enable CPU cgroups for BE/CN and DDC compute
-containers. It creates a restartable init sidecar (`doris-cgroup-helper`), sharing
-the Pod's process namespace. Only the auxiliary containers use privilege; the runtime helper mounts the host
-cgroup filesystem. Doris remains under its resolved user with no capabilities
-when non-root.
+Set `enablePrivilegedHelper: true` to delegate CPU control for non-root BE,
+CN, and Compute. The Operator uses a restartable init sidecar
+(`doris-cgroup-helper`) and a shared Pod process namespace. Only the helper
+mounts the host cgroup filesystem. The Doris container keeps its resolved
+UID and GID and runs without Linux capabilities.
 
-The main startup wrapper sends its PID and process start time. The helper
-validates the UID, Pod UID, container cgroup scope and process generation. It
-keeps the BE leader in the container's memory domain. A propagated bind mount
-makes `/doris-helper/cgroup/query` refer to that same domain: Doris writes its
-process to `query/cgroup.procs`, so this is deliberately an alias, not a nested
-threaded cgroup. Only WG worker threads move into the numeric threaded children
-that Doris creates below it. A small home directory exposes the required cgroup
-control files as bind mounts; it does not fabricate controller or memory values.
+Before a new helper rollout, the Operator dry-runs the generated Pod with
+the API server. The server must support restartable init sidecars, enabled by
+default from Kubernetes 1.29. Namespace admission must allow the privileged
+sidecar, the host cgroup mount, and mount propagation. At startup the helper
+requires Linux cgroup v2, the CPU controller, and a containerd systemd scope
+under the current Pod. Check the kubelet on every eligible node for
+restartable-sidecar support.
 
-The helper delegates directory creation and the process/thread membership and
-subtree-control files. It does not change ownership or values of the container's
-`cpu.max`, `memory.max`, or `cgroup.type`. These limit files remain root-owned and
-are not writable by the non-root BE. The host cgroup mount is helper-only; Doris
-receives only its own container's delegation view.
+The main wrapper writes its PID and process generation to a fixed file. The
+helper checks the PID generation, UID, GID, Pod scope, and shared control
+mount. It acknowledges the request only after mounting the container's
+existing memory domain as `/doris-helper/cgroup/query`. The BE process stays in
+that domain. Doris moves WG worker threads into its threaded children. The
+helper delegates cgroup directory creation and membership while keeping
+`cpu.max`, `memory.max`, and the parent `cgroup.type` under root ownership.
+The Doris container can see its own delegation view.
 
-The wrapper waits for a root-owned readiness acknowledgement before executing
-the ordinary Doris entrypoint. The helper handles main-container restarts and
-remounts the new container's domain. Helper readiness is included in Pod
-readiness. For images that skip CPU quota lookup at a cgroup namespace root, the
-wrapper supplies `num_cores` from the container's CPU quota and process affinity
-when the effective configuration has no positive explicit `num_cores`. An
-explicit positive value remains the administrator's choice. Resource changes
-that affect this startup value require a Pod restart.
+The helper reuses the request after a helper-only restart and validates the
+new process after a main-container restart. The readiness probe checks the
+acknowledged process generation and the query mount. If a rollout stalls,
+check the workload event and the relevant container logs.
 
-The helper configures `doris_cgroup_cpu_path=/doris-helper/cgroup`; do not override
-this path in persistent/custom BE configuration when using this mode. For non-root
-images, use the new switch for OS-level CPU control. Root BE and compute containers
-retain the existing `enableWorkloadGroup` behavior regardless of the helper
-switch. Disable the component's legacy `enableWorkloadGroup` setting when
-switching it to a non-root image.
-Disabling the helper removes the helper and
-its host mounts through a rolling Pod replacement. Other WG functions that do
-not require OS CPU delegation remain Doris functionality.
+| Diagnostic | Where to look |
+| --- | --- |
+| `HelperAdmissionBlocked` | Operator event and API admission response. |
+| `HelperPlatformUnsupported` | Operator output for API-side sidecar support, or helper logs for cgroup v2, controller, and CRI scope. |
+| `HelperHandshakeTimeout` or `HelperHandshakeRejected` | Helper and main startup logs for process identity, sidecar startup, and mount propagation. |
+| `HelperConfigInvalid` | The component security context, config mount, and effective `be.conf`. |
 
-This implementation requires Kubernetes restartable init sidecars (1.29+), Linux
-cgroup v2, the systemd cgroup driver and containerd's systemd scope layout. An
-unsupported hierarchy fails initialization instead of creating an unconstrained
-cgroup elsewhere. The helper is trusted privileged infrastructure and must only
-run images trusted by the cluster administrator.
+The wrapper preserves the last explicit positive `num_cores` in the
+prepared `be.conf`. Otherwise it uses the process CPU affinity and the
+tightest finite `cpu.max` at the container or its cgroup ancestors.
+Fractional quota capacity rounds up to an integer. It reads the prepared
+config again after a main-container restart. With the helper enabled, the
+entrypoint's `BE_CPU_LIMIT` override is disabled so it cannot replace the
+explicit or calculated value.
+
+Leave `doris_cgroup_cpu_path` unset or set it to
+`/doris-helper/cgroup` when enabling the helper. Clear the legacy
+`enableWorkloadGroup` flag on BE or Compute before moving it to non-root.
+Root components keep the original Workload Group behavior even while
+non-root components in the same cluster use the helper. An adopted legacy
+component with no recorded or explicit non-root identity keeps its current
+template until the image or identity is changed. Disabling the helper
+removes the sidecar, its mounts, and its startup wrapper on the next Pod
+rollout.
 
 BE, CN, and Compute use `systemInitMode` to select node initialization.
 `Operator` runs `default-init` with root privileges. `NodePrepared` uses
