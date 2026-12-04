@@ -30,6 +30,10 @@ spec:
     password: {{ .Values.adminUser.password }}
   {{- end }}
   metaService:
+    {{- if ne (.Values.msSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.msSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- with .Values.msSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -63,6 +67,10 @@ spec:
     {{- toYaml .Values.msSpec.nodeSelector | nindent 6 }}
     {{- end }}
   feSpec:
+    {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.feSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- with .Values.feSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -96,6 +104,15 @@ spec:
   {{- $originalContext := . -}}
   {{- range $index, $cgName := .Values.computeGroupNames }}
   - uniqueId: {{ $cgName }}
+    {{- $migration := $originalContext.Values.computeSpec.volumePermissionMigration }}
+    {{- $groupOverride := index ($originalContext.Values.computeGroupOverrides | default dict) $cgName | default dict }}
+    {{- if hasKey $groupOverride "volumePermissionMigration" }}
+      {{- $migration = $groupOverride.volumePermissionMigration }}
+    {{- end }}
+    {{- if ne $migration nil }}
+    volumePermissionMigration:
+      {{- toYaml $migration | nindent 6 }}
+    {{- end }}
     {{- with $originalContext.Values.computeSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}

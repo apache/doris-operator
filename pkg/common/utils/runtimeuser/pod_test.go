@@ -24,7 +24,6 @@ import (
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -73,11 +72,14 @@ func TestIdentityTransitions(t *testing.T) {
 				old.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(tc.old), RunAsGroup: ptr.To(tc.old)}
 				raw, _ := json.Marshal(identity{tc.old, tc.old})
 				old.Spec.Template.Annotations = map[string]string{userAnnotation: string(raw)}
+				old.UID = "old-statefulset"
+				old.Status.UpdateRevision = "old"
 				if err := c.Create(context.Background(), old); err != nil {
 					t.Fatal(err)
 				}
+				createMountedClaim(t, c, old, "data", 0, "uid-old")
 			}
-			if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err != nil {
+			if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err != nil {
 				t.Fatal(err)
 			}
 			if hasInit(st, "migrate-volume-permissions") != tc.repair {
@@ -93,40 +95,17 @@ func TestIdentityTransitions(t *testing.T) {
 			}
 			if tc.repair {
 				init := st.Spec.Template.Spec.InitContainers[0]
-				if init.Name != "migrate-volume-permissions" || *init.SecurityContext.RunAsUser != 0 || init.Command[5] != "10001" || init.Command[7] != "/opt/apache-doris/be/storage" {
+				if init.Name != "migrate-volume-permissions" || *init.SecurityContext.RunAsUser != 0 || init.Command[5] != "10001" || init.Command[len(init.Command)-1] != "/opt/apache-doris/be/storage" {
 					t.Fatalf("bad repair arguments/order: %+v", init)
 				}
 			}
-			if tc.new != 0 && (st.Spec.Template.Spec.SecurityContext.FSGroup == nil || *st.Spec.Template.Spec.SecurityContext.FSGroup != tc.new) {
-				t.Fatal("missing fsGroup for a dedicated claim template")
+			if tc.repair && st.Spec.Template.Spec.SecurityContext.FSGroup != nil {
+				t.Fatal("scoped repair must not also apply fsGroup across the whole Pod")
 			}
 			if *st.Spec.Template.Spec.Containers[0].SecurityContext.RunAsUser != tc.new {
 				t.Fatal("wrong user")
 			}
 		})
-	}
-}
-func TestMigrationPersistsUntilNextImage(t *testing.T) {
-	owner, st, c := fixture(t, 10001)
-	old := st.DeepCopy()
-	raw, _ := json.Marshal(identity{10001, 10001})
-	old.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(10001)), RunAsGroup: ptr.To(int64(10001))}
-	old.Spec.Template.Annotations = map[string]string{userAnnotation: string(raw), migrationAnnotation: "be:new"}
-	_ = c.Create(context.Background(), old)
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err != nil {
-		t.Fatal(err)
-	}
-	if !hasInit(st, "migrate-volume-permissions") {
-		t.Fatal("retry lost unfinished migration")
-	}
-	next := old.DeepCopy()
-	next.Spec.Template.Annotations = nil
-	next.Spec.Template.Spec.Containers[0].Image = "be:next"
-	if err := PrepareBackend(context.Background(), c, owner, next, BackendPolicy{}); err != nil {
-		t.Fatal(err)
-	}
-	if hasInit(next, "migrate-volume-permissions") {
-		t.Fatal("same-UID next image repeats full migration")
 	}
 }
 func TestNonRootIdentityChangeBlocked(t *testing.T) {
@@ -136,7 +115,7 @@ func TestNonRootIdentityChangeBlocked(t *testing.T) {
 	old.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(10001)), RunAsGroup: ptr.To(int64(10001))}
 	old.Spec.Template.Annotations = map[string]string{userAnnotation: string(raw)}
 	_ = c.Create(context.Background(), old)
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err == nil || !strings.Contains(err.Error(), "explicit storage migration") {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err == nil || !strings.Contains(err.Error(), "explicit storage migration") {
 		t.Fatalf("got %v", err)
 	}
 }
@@ -145,7 +124,7 @@ func TestProbeUsesImageIdentity(t *testing.T) {
 	st.Spec.Template.Spec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(20001))}
 	st.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(10001))}
 	st.Spec.Template.Spec.ImagePullSecrets = []corev1.LocalObjectReference{{Name: "private-registry"}}
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err == nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err == nil {
 		t.Fatal("unresolved identity accepted")
 	}
 	var pods corev1.PodList
@@ -165,7 +144,7 @@ func TestProbeUsesImageIdentity(t *testing.T) {
 	if err := c.Status().Update(context.Background(), p); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err != nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	sc := st.Spec.Template.Spec.Containers[0].SecurityContext
@@ -175,7 +154,7 @@ func TestProbeUsesImageIdentity(t *testing.T) {
 }
 func TestHelperNeverElevatesMain(t *testing.T) {
 	owner, st, c := fixture(t, 10001)
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{EnableHelper: true}); err != nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{EnableHelper: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := AttachHelper(st, true); err != nil {
@@ -205,7 +184,7 @@ func TestHelperPreservesSystemInitOptOut(t *testing.T) {
 	// value when skipDefaultSystemInit is explicitly enabled.
 	st.Spec.Template.Spec.InitContainers = nil
 	setEnv(&st.Spec.Template.Spec.Containers[0], "SKIP_CHECK_ULIMIT", "true")
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{EnableHelper: true, SkipDefaultSystemInit: true}); err != nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{EnableHelper: true, SkipDefaultSystemInit: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := AttachHelper(st, true); err != nil {
@@ -228,7 +207,7 @@ func TestHelperPreservesSystemInitOptOut(t *testing.T) {
 func TestProbeRejectsIncompleteIdentity(t *testing.T) {
 	owner, st, c := fixture(t, 10001)
 	st.Spec.Template.Spec.Containers[0].SecurityContext = nil
-	_ = PrepareBackend(context.Background(), c, owner, st, BackendPolicy{})
+	_ = PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil)
 	var pods corev1.PodList
 	if err := c.List(context.Background(), &pods); err != nil {
 		t.Fatal(err)
@@ -239,25 +218,9 @@ func TestProbeRejectsIncompleteIdentity(t *testing.T) {
 		if err := c.Status().Update(context.Background(), p); err != nil {
 			t.Fatal(err)
 		}
-		if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err == nil {
+		if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err == nil {
 			t.Fatalf("accepted %s", message)
 		}
-	}
-}
-
-func TestChangingImageDuringMigrationIsBlocked(t *testing.T) {
-	owner, st, c := fixture(t, 10001)
-	old := st.DeepCopy()
-	old.Spec.Replicas = ptr.To(int32(3))
-	old.Spec.Template.Annotations = map[string]string{userAnnotation: `{"uid":10001,"gid":10001}`, migrationAnnotation: "be:new"}
-	old.Status.UpdatedReplicas = 1
-	old.Status.ReadyReplicas = 1
-	if err := c.Create(context.Background(), old); err != nil {
-		t.Fatal(err)
-	}
-	st.Spec.Template.Spec.Containers[0].Image = "be:next"
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err == nil || !strings.Contains(err.Error(), "finish the existing PVC migration") {
-		t.Fatalf("got %v", err)
 	}
 }
 
@@ -271,7 +234,7 @@ func TestReadOnlyClaimIsNotMigrated(t *testing.T) {
 	if err := c.Create(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err != nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if hasInit(st, "migrate-volume-permissions") || hasInit(st, "check-volume-permissions") {
@@ -284,19 +247,29 @@ func TestSharedClaimNeverGetsAutomaticOwnershipChange(t *testing.T) {
 	st.Spec.Template.Spec.Volumes = []corev1.Volume{{Name: "shared", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "shared"}}}}
 	st.Spec.Template.Spec.Containers[0].VolumeMounts = append(st.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "shared", MountPath: "/shared"})
 	old := st.DeepCopy()
+	old.UID = "shared-sts"
 	old.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
 	old.Spec.Template.Annotations = map[string]string{userAnnotation: `{"uid":0,"gid":0}`}
 	if err := c.Create(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err != nil {
+	pod := createMountedClaim(t, c, old, "data", 0, "primary")
+	shared := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: old.Namespace, UID: "shared"}}
+	if err := c.Create(context.Background(), shared); err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.Volumes = append(pod.Spec.Volumes, old.Spec.Template.Spec.Volumes[0])
+	if err := c.Update(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if st.Spec.Template.Spec.SecurityContext.FSGroup != nil {
 		t.Fatal("automatic fsGroup would mutate shared claims")
 	}
 	for _, init := range st.Spec.Template.Spec.InitContainers {
-		if init.Name == "migrate-volume-permissions" && (len(init.VolumeMounts) != 1 || init.VolumeMounts[0].Name != "data") {
+		if init.Name == "migrate-volume-permissions" && (len(init.VolumeMounts) != 2 || init.VolumeMounts[1].Name != "data") {
 			t.Fatalf("repair mounts shared data: %+v", init.VolumeMounts)
 		}
 		if init.Name == "check-volume-permissions" && (len(init.VolumeMounts) != 2 || init.Command[4] != "verify-deep") {
@@ -312,50 +285,15 @@ func TestInvalidRecordedIdentityCannotTriggerRepair(t *testing.T) {
 	if err := c.Create(context.Background(), old); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}); err == nil || !strings.Contains(err.Error(), "invalid recorded runtime identity") {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil); err == nil || !strings.Contains(err.Error(), "invalid recorded runtime identity") {
 		t.Fatalf("got %v", err)
-	}
-}
-
-func TestCompletedMigrationClearsThroughStatefulSetApply(t *testing.T) {
-	owner, desired, c := fixture(t, 10001)
-	old := desired.DeepCopy()
-	old.Spec.Template.Spec.Containers[0].Image = "be:old"
-	old.Spec.Template.Annotations = map[string]string{userAnnotation: `{"uid":10001,"gid":10001}`, migrationAnnotation: "be:old"}
-	old.Spec.Replicas = ptr.To(int32(1))
-	old.Status.ReadyReplicas = 1
-	old.Status.UpdatedReplicas = 1
-	old.Status.CurrentRevision = "done"
-	old.Status.UpdateRevision = "done"
-	if err := c.Create(context.Background(), old); err != nil {
-		t.Fatal(err)
-	}
-	for attempt := 0; attempt < 2; attempt++ {
-		next := desired.DeepCopy()
-		if err := PrepareBackend(context.Background(), c, owner, next, BackendPolicy{}); err != nil {
-			t.Fatal(err)
-		}
-		if hasInit(next, "migrate-volume-permissions") {
-			t.Fatalf("repeat migration on reconcile %d", attempt)
-		}
-		err := k8s.ApplyStatefulSet(context.Background(), c, next, func(n, o *appsv1.StatefulSet) bool { return resource.StatefulSetDeepEqual(n, o, false) })
-		if err != nil {
-			t.Fatal(err)
-		}
-		var got appsv1.StatefulSet
-		if err := c.Get(context.Background(), client.ObjectKeyFromObject(next), &got); err != nil {
-			t.Fatal(err)
-		}
-		if got.Spec.Template.Annotations[migrationAnnotation] != "" {
-			t.Fatal("metadata merge restored completed migration")
-		}
 	}
 }
 
 func TestLegacyWorkloadGroupUsesResolvedIdentity(t *testing.T) {
 	for _, uid := range []int64{0, 10001} {
 		owner, st, c := fixture(t, uid)
-		err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{LegacyWorkloadGroup: true, EnableHelper: true})
+		err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{LegacyWorkloadGroup: true, EnableHelper: true}, nil)
 		if uid != 0 {
 			if err == nil || !strings.Contains(err.Error(), "enableWorkloadGroup requires a root") {
 				t.Fatalf("expected a conflict for uid %d, got %v", uid, err)
@@ -395,9 +333,9 @@ func TestAdoptLegacyStatefulSetWithoutPullingOldImage(t *testing.T) {
 			}
 			var err error
 			if name == "fe" {
-				err = Prepare(ctx, c, owner, st)
+				err = Prepare(ctx, c, owner, st, nil)
 			} else {
-				err = PrepareBackend(ctx, c, owner, st, BackendPolicy{LegacyWorkloadGroup: true})
+				err = PrepareBackend(ctx, c, owner, st, BackendPolicy{LegacyWorkloadGroup: true}, nil)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -435,12 +373,9 @@ func TestMigrationUsesLiveSourceAndPinsTargetImage(t *testing.T) {
 	if err := c.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	live := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		Name: "be-0", Namespace: old.Namespace, Labels: map[string]string{
-			"app": "be", appsv1.ControllerRevisionHashLabelKey: "old",
-		}, OwnerReferences: []metav1.OwnerReference{{Name: old.Name, UID: old.UID, Controller: ptr.To(true)}},
-	}}
-	if err := c.Create(ctx, live); err != nil {
+	live := createMountedClaim(t, c, old, "data", 0, "source-pvc")
+	live.Labels["app"] = "be"
+	if err := c.Update(ctx, live); err != nil {
 		t.Fatal(err)
 	}
 	live.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "be", ImageID: "docker-pullable://" + sourceDigest}}
@@ -453,7 +388,7 @@ func TestMigrationUsesLiveSourceAndPinsTargetImage(t *testing.T) {
 		{target, targetDigest, `{"uid":10001,"gid":10001}`, "target runtime identity"},
 		{sourceDigest, sourceDigest, `{"uid":0,"gid":0}`, "source runtime identity"},
 	} {
-		err := PrepareBackend(ctx, c, owner, st, BackendPolicy{})
+		err := PrepareBackend(ctx, c, owner, st, BackendPolicy{}, nil)
 		if err == nil || !strings.Contains(err.Error(), probe.phase) {
 			t.Fatalf("waiting for %s: %v", probe.phase, err)
 		}
@@ -478,7 +413,7 @@ func TestMigrationUsesLiveSourceAndPinsTargetImage(t *testing.T) {
 		}
 	}
 	desired := st.DeepCopy()
-	if err := PrepareBackend(ctx, c, owner, st, BackendPolicy{}); err != nil {
+	if err := PrepareBackend(ctx, c, owner, st, BackendPolicy{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if main.Image != targetDigest || st.Spec.Template.Annotations[requestedImageAnnotation] != target {
@@ -492,7 +427,7 @@ func TestMigrationUsesLiveSourceAndPinsTargetImage(t *testing.T) {
 	if err := c.Update(ctx, st); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}); err != nil {
+	if err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if desired.Spec.Template.Spec.Containers[0].Image != targetDigest || !hasInit(desired, "migrate-volume-permissions") {

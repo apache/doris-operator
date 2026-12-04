@@ -157,7 +157,8 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	st := dcgs.NewStatefulset(ddc, cg, cvs)
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cg.SystemInitMode, SkipDefaultSystemInit: cg.SkipDefaultSystemInit,
 		LegacyWorkloadGroup: cg.EnableWorkloadGroup, EnableHelper: ddc.Spec.EnablePrivilegedHelper, Config: cvs}
-	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy); err != nil {
+	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy, cg.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(dcgs.K8srecorder, ddc, err)
 		return nil, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err)
 	}
 	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {

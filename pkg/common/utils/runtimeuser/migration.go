@@ -1,0 +1,613 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package runtimeuser
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"slices"
+	"strconv"
+	"strings"
+
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+const (
+	migrationAuto        = "Auto"
+	migrationVerifyOnly  = "VerifyOnly"
+	volumePlanKey        = "progress.json"
+	repairPlanKey        = "repair"
+	volumePlanMount      = "/var/run/doris-volume-migration"
+	volumePlanVolume     = "doris-volume-migration"
+	permissionCheckName  = "check-volume-permissions"
+	permissionRepairName = "migrate-volume-permissions"
+)
+
+var errVolumeMigration = errors.New("PVC permission migration")
+
+// ReportMigrationError publishes the same blocking reason returned by reconcile.
+func ReportMigrationError(recorder record.EventRecorder, owner client.Object, err error) {
+	if recorder != nil && errors.Is(err, errVolumeMigration) {
+		recorder.Event(owner, corev1.EventTypeWarning, "VolumePermissionMigrationBlocked", err.Error())
+	}
+}
+
+type migrationRequest struct {
+	mode   string
+	source *identity
+	target *identity
+}
+
+func readMigrationRequest(spec *dorisv1.VolumePermissionMigration) (migrationRequest, error) {
+	request := migrationRequest{mode: migrationAuto}
+	if spec == nil {
+		return request, nil
+	}
+	request.mode = ptr.Deref(spec.Mode, migrationAuto)
+	if request.mode != migrationAuto && request.mode != migrationVerifyOnly {
+		return request, fmt.Errorf("volumePermissionMigration.mode %q must be Auto or VerifyOnly", request.mode)
+	}
+	if spec.Source == nil && spec.Target == nil {
+		return request, nil
+	}
+	if request.mode != migrationVerifyOnly || spec.Source == nil || spec.Target == nil {
+		return request, fmt.Errorf("volumePermissionMigration requires both source and target in VerifyOnly mode")
+	}
+	if spec.Source.UID < 0 || spec.Source.GID < 0 || spec.Target.UID < 0 || spec.Target.GID < 0 {
+		return request, fmt.Errorf("volumePermissionMigration UID and GID must be non-negative")
+	}
+	request.source = &identity{spec.Source.UID, spec.Source.GID}
+	request.target = &identity{spec.Target.UID, spec.Target.GID}
+	return request, nil
+}
+
+type volumeMigration struct {
+	Attempt   *migrationAttempt       `json:"attempt,omitempty"`
+	Volumes   map[string]volumeRecord `json:"volumes,omitempty"`
+	Bootstrap *volumeBootstrap        `json:"bootstrap,omitempty"`
+	Retired   string                  `json:"retired,omitempty"`
+	Canceled  *migrationAttempt       `json:"canceled,omitempty"`
+}
+
+// Provisioning can finish before the StatefulSet is admitted. Reserve empty
+// slots before asking the existing PVC code to create them.
+type volumeBootstrap struct {
+	Image    string               `json:"image"`
+	Identity identity             `json:"identity"`
+	Claims   map[string]types.UID `json:"claims"`
+}
+
+type migrationAttempt struct {
+	ID          string    `json:"id"`
+	Mode        string    `json:"mode"`
+	Source      *identity `json:"source,omitempty"`
+	Target      identity  `json:"target"`
+	SourceImage string    `json:"sourceImage,omitempty"`
+	TargetImage string    `json:"targetImage"`
+}
+
+type volumeRecord struct {
+	UID         types.UID `json:"uid"`
+	Claim       string    `json:"claim"`
+	Ordinal     int32     `json:"ordinal"`
+	Volume      string    `json:"volume"`
+	Identity    *identity `json:"identity,omitempty"`
+	Attempt     string    `json:"attempt,omitempty"`
+	Phase       string    `json:"phase,omitempty"`
+	PreviousPod types.UID `json:"previousPod,omitempty"`
+	Revision    string    `json:"revision,omitempty"`
+	Repair      bool      `json:"repair,omitempty"`
+}
+
+func migrationConfigMap(st *appsv1.StatefulSet) string {
+	sum := sha256.Sum256([]byte(st.Name))
+	return fmt.Sprintf("doris-volume-migration-%x", sum[:12])
+}
+
+func loadVolumeMigration(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet) (*corev1.ConfigMap, volumeMigration, error) {
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: migrationConfigMap(st), Namespace: st.Namespace}}
+	state := volumeMigration{Volumes: make(map[string]volumeRecord)}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(cm), cm); apierrors.IsNotFound(err) {
+		return cm, state, nil
+	} else if err != nil {
+		return nil, state, err
+	} else {
+		if !metav1.IsControlledBy(cm, owner) {
+			return nil, state, fmt.Errorf("volume migration record %s belongs to another workload", cm.Name)
+		}
+		if err := json.Unmarshal([]byte(cm.Data[volumePlanKey]), &state); err != nil {
+			return nil, state, fmt.Errorf("invalid volume migration record %s: %w", cm.Name, err)
+		}
+	}
+	return cm, state, nil
+}
+
+func saveVolumeMigration(ctx context.Context, c client.Client, owner client.Object, cm *corev1.ConfigMap, state volumeMigration, inventory migrationInventory) error {
+	raw, err := json.Marshal(state)
+	if err != nil {
+		return err
+	}
+	var repair strings.Builder
+	if state.Attempt != nil {
+		fmt.Fprintln(&repair, state.Attempt.ID)
+		for _, a := range inventory.claims {
+			r := state.Volumes[a.key()]
+			if r.Attempt == state.Attempt.ID && r.UID == a.claim.UID && r.Repair && r.Phase != "Verified" && inventory.active(r.Ordinal) {
+				fmt.Fprintf(&repair, "%d %s %s\n", r.Ordinal, r.Volume, r.UID)
+			}
+		}
+	}
+	if cm.Data[volumePlanKey] == string(raw) && cm.Data[repairPlanKey] == repair.String() {
+		return nil
+	}
+	cm.Data = map[string]string{volumePlanKey: string(raw), repairPlanKey: repair.String()}
+	if cm.ResourceVersion == "" {
+		if err := controllerutil.SetControllerReference(owner, cm, c.Scheme()); err != nil {
+			return err
+		}
+		return c.Create(ctx, cm)
+	}
+	return c.Update(ctx, cm)
+}
+
+type volumePlan struct {
+	verifyOnly bool
+	deep       bool
+	repair     bool
+	token      string
+	configMap  string
+}
+
+// planVolumeMigration runs before the StatefulSet update. Its decisions are
+// based on API metadata and Pod status, never on a success file on a PVC.
+func planVolumeMigration(ctx context.Context, c client.Client, owner client.Object, st, old *appsv1.StatefulSet, main *corev1.Container,
+	request migrationRequest, source *identity, target identity, sourceImage, targetImage string) (volumePlan, error) {
+	plan := volumePlan{verifyOnly: request.mode == migrationVerifyOnly}
+	if request.target != nil && *request.target != target {
+		return plan, fmt.Errorf("volumePermissionMigration.target %v does not match the resolved target %v", *request.target, target)
+	}
+	mounts := writableVolumeMounts(st, main)
+	if len(mounts) == 0 && (old == nil || old.Spec.Template.Annotations[migrationAnnotation] == "") {
+		if request.source != nil && source != nil && *request.source != *source {
+			return plan, fmt.Errorf("volumePermissionMigration.source %v does not match the previous identity %v", *request.source, *source)
+		}
+		if request.mode == migrationAuto && source != nil && *source != target && (source.UID != 0 || target.UID == 0) {
+			return plan, migrationDirectionError(*source, target)
+		}
+		return plan, nil
+	}
+	inventory, err := inventoryVolumes(ctx, c, st, old, mounts)
+	if err != nil {
+		return plan, err
+	}
+	cm, state, err := loadVolumeMigration(ctx, c, owner, st)
+	if err != nil {
+		return plan, err
+	}
+	if state.Volumes == nil {
+		state.Volumes = make(map[string]volumeRecord)
+	}
+	state.observe(inventory, old)
+	active := state.Attempt
+	if canceled := state.Canceled; active == nil && canceled != nil && oldToken(old) == canceled.ID &&
+		request.mode == migrationAuto && canceled.Source != nil && target == *canceled.Source && targetImage == canceled.SourceImage {
+		if !state.unchanged(inventory, canceled.ID) {
+			return plan, fmt.Errorf("PVC state changed while cancelling the migration; verify the prepared rollback volumes")
+		}
+		return plan, nil
+	}
+	if active == nil && oldToken(old) != "" && oldToken(old) != state.Retired &&
+		(request.mode != migrationVerifyOnly || request.source == nil) {
+		return plan, fmt.Errorf("StatefulSet %s has a migration revision without its volume record; verify each PVC and declare a VerifyOnly direction", st.Name)
+	}
+	continuing := active != nil && active.Target == target && active.TargetImage == targetImage &&
+		(request.mode == active.Mode || (request.source == nil && active.Mode == migrationVerifyOnly && !state.incomplete(inventory))) &&
+		(request.source == nil || (active.Source != nil && *request.source == *active.Source))
+	if continuing {
+		if old != nil {
+			before := inventory
+			before.first, before.count = statefulOrdinals(old)
+			if state.incomplete(before) && (before.first != inventory.first || before.count != inventory.count ||
+				!sameMigrationMounts(old, mounts)) {
+				return plan, fmt.Errorf("finish the existing PVC migration before changing replicas or persistent mounts")
+			}
+		}
+		if err := state.resume(inventory, old); err != nil {
+			return plan, err
+		}
+		if err := protectRepairClaims(ctx, c, cm, st, state, inventory); err != nil {
+			return plan, fmt.Errorf("protect PVCs for resumed migration: %w", err)
+		}
+		if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+			return plan, fmt.Errorf("record PVC migration progress: %w", err)
+		}
+		return state.render(cm.Name, inventory), nil
+	}
+
+	switchToVerify := active != nil && active.Mode == migrationAuto && active.Target == target &&
+		active.TargetImage == targetImage && request.mode == migrationVerifyOnly &&
+		request.source != nil && active.Source != nil && *request.source == *active.Source
+	if active != nil && (state.incomplete(inventory) || switchToVerify) {
+		cancel := sourceImage == active.TargetImage && active.SourceImage == targetImage && active.Source != nil &&
+			target == *active.Source && state.unchanged(inventory, active.ID)
+		reverse := request.mode == migrationVerifyOnly && request.source != nil && *request.source == active.Target &&
+			active.Source != nil && target == *active.Source
+		if !cancel && !reverse && !switchToVerify {
+			return plan, fmt.Errorf("finish the existing PVC migration before changing image or use reverse VerifyOnly from %v to the original identity", active.Target)
+		}
+		if cancel && request.mode == migrationAuto {
+			// Each old Pod still occupies its ordinal, so the pending
+			// revision has not mounted any of the recorded existing PVCs.
+			state.Retired, state.Canceled, state.Attempt = active.ID, active, nil
+			if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+				return plan, fmt.Errorf("cancel unstarted PVC migration: %w", err)
+			}
+			return plan, nil
+		}
+		if reverse || switchToVerify {
+			for _, a := range inventory.claims {
+				if a.pod != nil && a.pod.Annotations[migrationAnnotation] == active.ID &&
+					slices.ContainsFunc(a.pod.Status.InitContainerStatuses, func(s corev1.ContainerStatus) bool {
+						return s.Name == permissionRepairName && s.State.Running != nil
+					}) {
+					return plan, fmt.Errorf("PVC repair is still running in Pod %s; stop it before changing the migration policy", a.pod.Name)
+				}
+			}
+		}
+	}
+	if switchToVerify {
+		source, sourceImage = active.Source, active.SourceImage
+	}
+	if request.source != nil && source != nil && *request.source != *source {
+		return plan, fmt.Errorf("volumePermissionMigration.source %v does not match the previous identity %v", *request.source, *source)
+	}
+	if source == nil {
+		source = request.source
+	}
+	if request.mode == migrationAuto && source != nil && *source != target && (source.UID != 0 || target.UID == 0) {
+		return plan, migrationDirectionError(*source, target)
+	}
+	unchanged := old != nil && source != nil && *source == target && sourceImage == targetImage && request.mode == migrationAuto
+	fresh, bootstrapChanged := state.reserveBootstrap(owner, old, st, inventory, mounts, targetImage, target, old == nil || unchanged)
+	var changing, unknown bool
+	for _, a := range inventory.claims {
+		r := state.Volumes[a.key()]
+		if fresh[a.claim.Name] || (unchanged && r.UID == "" && unboundClaim(a.claim)) {
+			continue
+		}
+		if a.claim.UID == "" || !a.claim.DeletionTimestamp.IsZero() {
+			return plan, fmt.Errorf("PVC %s at ordinal %d is terminating or has no UID", a.claim.Name, a.ordinal)
+		}
+		if r.UID == a.claim.UID && r.Identity != nil {
+			if *r.Identity != target {
+				changing = true
+				if request.mode == migrationAuto && (r.Identity.UID != 0 || target.UID == 0) {
+					return plan, fmt.Errorf("PVC %s ordinal %d: %w", a.claim.Name, a.ordinal, migrationDirectionError(*r.Identity, target))
+				}
+			}
+			if request.source != nil && *r.Identity != *request.source &&
+				(*r.Identity != target || active == nil || (active.Target != *request.source && !switchToVerify)) {
+				return plan, fmt.Errorf("PVC %s ordinal %d was verified as %v, not the declared source %v", a.claim.Name, a.ordinal, *r.Identity, *request.source)
+			}
+		} else if a.mountedByPod() && a.pod.Spec.NodeName != "" && source != nil && (old.Status.UpdateRevision == "" ||
+			a.pod.Labels[appsv1.StatefulSetRevisionLabel] == old.Status.UpdateRevision) && (r.UID == "" || r.UID == a.claim.UID) {
+			state.Volumes[a.key()] = volumeRecord{UID: a.claim.UID, Claim: a.claim.Name, Ordinal: a.ordinal, Volume: a.mount.Name, Identity: source}
+			changing = changing || *source != target
+		} else {
+			first, count := int32(0), int32(0)
+			if unchanged {
+				first, count = statefulOrdinals(old)
+			}
+			if r.UID == "" && unchanged && a.ordinal >= first && a.ordinal-first < count {
+				// A resize or config reconcile of the same workload does
+				// not need to infer ownership of a Pod that is still starting.
+				continue
+			}
+			unknown = true
+			if a.dedicated && request.mode == migrationAuto {
+				return plan, fmt.Errorf("PVC %s UID %s at ordinal %d has no verified history; confirm its contents and use VerifyOnly with source and target", a.claim.Name, a.claim.UID, a.ordinal)
+			}
+		}
+	}
+	changing = changing || (source != nil && *source != target && len(inventory.claims) > 0)
+	if request.mode == migrationVerifyOnly && (changing || unknown) && request.source == nil {
+		return plan, fmt.Errorf("volumePermissionMigration VerifyOnly requires source and target for existing PVCs with changing or unverified identity")
+	}
+
+	if !changing && !unknown && request.mode == migrationAuto {
+		if active != nil || bootstrapChanged {
+			// Preserve per-PVC history after the repair initializer is retired.
+			if active != nil {
+				state.Retired, state.Attempt = active.ID, nil
+			}
+			if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+				return plan, fmt.Errorf("retire completed PVC repair: %w", err)
+			}
+		}
+		return plan, nil
+	}
+	if !changing && !unknown && len(inventory.claims) == len(fresh) {
+		if bootstrapChanged {
+			if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+				return plan, fmt.Errorf("record fresh PVC slots: %w", err)
+			}
+		}
+		return plan, nil
+	}
+	plan.deep = true
+	if old != nil && changing && (ptr.Deref(old.Spec.Replicas, 1) != ptr.Deref(st.Spec.Replicas, 1) ||
+		!sameMigrationMounts(old, mounts)) {
+		return plan, fmt.Errorf("apply replica and persistent mount changes separately from PVC identity migration")
+	}
+	previousToken := state.Retired
+	if active != nil {
+		previousToken = active.ID
+	}
+	key := fmt.Sprintf("%s/%s/%s/%s/%v/%v/%s", owner.GetUID(), st.Name, previousToken, request.mode, source, target, targetImage)
+	sum := sha256.Sum256([]byte(key))
+	attempt := &migrationAttempt{ID: fmt.Sprintf("%x", sum[:16]), Mode: request.mode, Source: source,
+		Target: target, SourceImage: sourceImage, TargetImage: targetImage}
+	state.Attempt, state.Canceled = attempt, nil
+	for _, a := range inventory.claims {
+		r := state.Volumes[a.key()]
+		if r.UID != a.claim.UID {
+			r = volumeRecord{UID: a.claim.UID, Claim: a.claim.Name, Ordinal: a.ordinal, Volume: a.mount.Name}
+		}
+		r.Attempt, r.Phase, r.Revision, r.PreviousPod = attempt.ID, "Prepared", "", ""
+		if a.mountedByPod() {
+			r.PreviousPod = a.pod.UID
+		}
+		r.Repair = request.mode == migrationAuto && a.exclusive && r.Identity != nil && r.Identity.UID == 0 && target.UID != 0
+		if !r.Repair && r.Identity != nil && *r.Identity != target && request.mode == migrationAuto && a.exclusive {
+			return plan, fmt.Errorf("PVC %s at ordinal %d has an unsupported automatic repair direction", a.claim.Name, a.ordinal)
+		}
+		state.Volumes[a.key()] = r
+	}
+	if err := protectRepairClaims(ctx, c, cm, st, state, inventory); err != nil {
+		return plan, fmt.Errorf("protect PVCs for migration: %w", err)
+	}
+	if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+		return plan, fmt.Errorf("record PVC migration before replacing Pods: %w", err)
+	}
+	return state.render(cm.Name, inventory), nil
+}
+
+func (m *volumeMigration) reserveBootstrap(owner client.Object, old, st *appsv1.StatefulSet, inventory migrationInventory,
+	mounts []corev1.VolumeMount, image string, target identity, allowed bool) (map[string]bool, bool) {
+	fresh := make(map[string]bool)
+	if !allowed || owner.GetUID() == "" || m.Attempt != nil {
+		return fresh, false
+	}
+	changed := false
+	if m.Bootstrap != nil && (m.Bootstrap.Image != image || m.Bootstrap.Identity != target) {
+		m.Bootstrap = nil
+		changed = true
+	}
+	present := make(map[string]*corev1.PersistentVolumeClaim)
+	for _, a := range inventory.claims {
+		present[a.claim.Name] = a.claim
+	}
+	oldFirst, oldCount := int32(0), int32(0)
+	if old != nil {
+		oldFirst, oldCount = statefulOrdinals(old)
+	}
+	for _, claim := range st.Spec.VolumeClaimTemplates {
+		if !slices.ContainsFunc(mounts, func(mount corev1.VolumeMount) bool { return mount.Name == claim.Name }) ||
+			(claim.Annotations[resource.PVCManagerAnnotationApache] != "operator" &&
+				claim.Annotations[resource.PVCManagerAnnotationLegacy] != "operator") {
+			continue
+		}
+		for i := int32(0); i < inventory.count; i++ {
+			ordinal := inventory.first + i
+			name := resource.BuildPVCName(st.Name, strconv.FormatInt(int64(ordinal), 10), claim.Name)
+			if old != nil && ordinal >= oldFirst && ordinal-oldFirst < oldCount {
+				if m.Bootstrap != nil {
+					if _, exists := m.Bootstrap.Claims[name]; exists {
+						delete(m.Bootstrap.Claims, name)
+						changed = true
+					}
+				}
+				continue
+			}
+			if pvc := present[name]; pvc != nil {
+				if m.Bootstrap != nil && pvc.UID != "" && pvc.DeletionTimestamp.IsZero() &&
+					pvc.Annotations[resource.PVCCreatedForCluster] == string(owner.GetUID()) {
+					if reserved, exists := m.Bootstrap.Claims[name]; exists && (reserved == "" || reserved == pvc.UID) {
+						fresh[name] = true
+						if reserved == "" {
+							m.Bootstrap.Claims[name] = pvc.UID
+							changed = true
+						}
+					}
+				}
+				continue
+			}
+			if m.Bootstrap == nil {
+				m.Bootstrap = &volumeBootstrap{Image: image, Identity: target, Claims: make(map[string]types.UID)}
+			}
+			if _, reserved := m.Bootstrap.Claims[name]; !reserved {
+				m.Bootstrap.Claims[name] = ""
+				changed = true
+			}
+		}
+	}
+	if m.Bootstrap != nil && len(m.Bootstrap.Claims) == 0 {
+		m.Bootstrap = nil
+	}
+	return fresh, changed
+}
+
+func retireAdoptedBootstrap(ctx context.Context, c client.Client, owner client.Object, old *appsv1.StatefulSet) error {
+	cm, state, err := loadVolumeMigration(ctx, c, owner, old)
+	if err != nil || state.Bootstrap == nil {
+		return err
+	}
+	first, count := statefulOrdinals(old)
+	changed := false
+	for _, claim := range old.Spec.VolumeClaimTemplates {
+		for i := int32(0); i < count; i++ {
+			name := resource.BuildPVCName(old.Name, strconv.FormatInt(int64(first+i), 10), claim.Name)
+			if _, exists := state.Bootstrap.Claims[name]; exists {
+				delete(state.Bootstrap.Claims, name)
+				changed = true
+			}
+		}
+	}
+	if !changed {
+		return nil
+	}
+	if len(state.Bootstrap.Claims) == 0 {
+		state.Bootstrap = nil
+	}
+	return saveVolumeMigration(ctx, c, owner, cm, state, migrationInventory{})
+}
+
+func sameMigrationMounts(old *appsv1.StatefulSet, desired []corev1.VolumeMount) bool {
+	i := mainIndex(&old.Spec.Template.Spec)
+	if i < 0 {
+		return false
+	}
+	actual := writableVolumeMounts(old, &old.Spec.Template.Spec.Containers[i])
+	if len(actual) != len(desired) {
+		return false
+	}
+	for _, mount := range desired {
+		if !slices.ContainsFunc(actual, func(other corev1.VolumeMount) bool {
+			return other.Name == mount.Name && other.MountPath == mount.MountPath &&
+				other.SubPath == mount.SubPath && other.SubPathExpr == mount.SubPathExpr
+		}) {
+			return false
+		}
+	}
+	return true
+}
+
+func migrationDirectionError(source, target identity) error {
+	return fmt.Errorf("UID/GID change from %v to %v requires an explicit storage migration using VerifyOnly", source, target)
+}
+
+func oldToken(old *appsv1.StatefulSet) string {
+	if old == nil {
+		return ""
+	}
+	return old.Spec.Template.Annotations[migrationAnnotation]
+}
+
+func (m *volumeMigration) observe(inventory migrationInventory, old *appsv1.StatefulSet) {
+	if m.Attempt == nil {
+		return
+	}
+	for _, a := range inventory.claims {
+		r := m.Volumes[a.key()]
+		if r.UID != a.claim.UID || r.Attempt != m.Attempt.ID || r.Phase == "Verified" {
+			continue
+		}
+		if a.verified(r.Attempt, old) {
+			r.Phase, r.Revision, r.Identity = "Verified", a.pod.Labels[appsv1.StatefulSetRevisionLabel], &m.Attempt.Target
+		} else if a.mountedByPod() && a.pod.Annotations[migrationAnnotation] == r.Attempt && a.pod.Spec.NodeName != "" {
+			// Kubelet or CSI might already have changed permissions even
+			// if the repair init has not appeared in Pod status yet.
+			r.Phase = "Scheduled"
+		}
+		m.Volumes[a.key()] = r
+	}
+}
+
+func (m *volumeMigration) incomplete(inventory migrationInventory) bool {
+	for _, record := range m.Volumes {
+		if record.Attempt == m.Attempt.ID && inventory.active(record.Ordinal) && record.Phase != "Verified" {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *volumeMigration) unchanged(inventory migrationInventory, attempt string) bool {
+	current := make(map[string]claimAttachment, len(inventory.claims))
+	for _, a := range inventory.claims {
+		current[a.key()] = a
+	}
+	for key, r := range m.Volumes {
+		if r.Attempt != attempt || !inventory.active(r.Ordinal) {
+			continue
+		}
+		a, found := current[key]
+		if !found || r.UID != a.claim.UID || r.Phase != "Prepared" || r.PreviousPod == "" ||
+			!a.mountedByPod() || a.pod.UID != r.PreviousPod || !a.pod.DeletionTimestamp.IsZero() {
+			return false
+		}
+	}
+	return true
+}
+
+func (m *volumeMigration) resume(inventory migrationInventory, old *appsv1.StatefulSet) error {
+	current := make(map[string]claimAttachment, len(inventory.claims))
+	for _, a := range inventory.claims {
+		current[a.key()] = a
+		r := m.Volumes[a.key()]
+		if r.Attempt == m.Attempt.ID && (r.UID != a.claim.UID || !a.claim.DeletionTimestamp.IsZero() || (r.Repair && !a.exclusive)) {
+			return fmt.Errorf("PVC %s at ordinal %d was replaced, is terminating, or lost exclusive use; verify its history before continuing", a.claim.Name, a.ordinal)
+		}
+		if r.UID != "" && r.UID != a.claim.UID {
+			return fmt.Errorf("PVC %s at ordinal %d replaced the recorded claim; verify the new PVC before continuing", a.claim.Name, a.ordinal)
+		}
+		if old != nil && r.UID == "" && a.dedicated && inventory.active(a.ordinal) {
+			first, count := statefulOrdinals(old)
+			if a.ordinal < first || a.ordinal-first >= count {
+				return fmt.Errorf("retained PVC %s at ordinal %d has unknown identity; verify it before scaling up", a.claim.Name, a.ordinal)
+			}
+		}
+		if r.Attempt != m.Attempt.ID && a.verified(m.Attempt.ID, old) {
+			m.Volumes[a.key()] = volumeRecord{UID: a.claim.UID, Claim: a.claim.Name, Ordinal: a.ordinal, Volume: a.mount.Name,
+				Identity: &m.Attempt.Target, Attempt: m.Attempt.ID, Phase: "Verified", Revision: a.pod.Labels[appsv1.StatefulSetRevisionLabel]}
+		}
+	}
+	for key, r := range m.Volumes {
+		if _, found := current[key]; !found && r.Attempt == m.Attempt.ID && inventory.active(r.Ordinal) {
+			return fmt.Errorf("PVC %s UID %s at ordinal %d is missing during migration", r.Claim, r.UID, r.Ordinal)
+		}
+	}
+	return nil
+}
+
+func (m *volumeMigration) render(cm string, inventory migrationInventory) volumePlan {
+	plan := volumePlan{verifyOnly: m.Attempt.Mode == migrationVerifyOnly, deep: true, token: m.Attempt.ID, configMap: cm}
+	for _, a := range inventory.claims {
+		r := m.Volumes[a.key()]
+		// Keep the template stable as Pods finish. The ConfigMap omits
+		// completed ordinals from the actual repair instructions.
+		if r.Repair && r.Attempt == m.Attempt.ID && inventory.active(r.Ordinal) {
+			plan.repair = true
+			break
+		}
+	}
+	return plan
+}

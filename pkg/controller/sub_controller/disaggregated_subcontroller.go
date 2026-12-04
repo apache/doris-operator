@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -422,6 +423,8 @@ func (d *DisaggregatedSubDefaultController) ReconcilePVC(
 			// The impact of this behavior on the stability of the Doris cluster is still under investigation;
 			// therefore, the recreating statefulset needs to be performed manually.
 			if oldPvc == nil {
+				pvc.Annotations = maps.Clone(pvc.Annotations)
+				pvc.Annotations[resource.PVCCreatedForCluster] = string(ddc.UID)
 				if err := d.K8sclient.Create(ctx, &pvc); err != nil && !apierrors.IsAlreadyExists(err) {
 					message := fmt.Sprintf("ReconcilePVC create pvc failed, namespace: %s, name: %s create pvc %s, error %s.", ddc.Namespace, ddc.Name, pvc.Name, err.Error())
 					//d.K8srecorder.Event(ddc, string(EventWarning), PVCCreateFailed, message)

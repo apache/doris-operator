@@ -83,7 +83,7 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	}
 
 	st := bk.buildBKStatefulSet(dcr, config)
-	if err := runtimeuser.Prepare(ctx, bk.K8sclient, dcr, &st); err != nil {
+	if err := runtimeuser.Prepare(ctx, bk.K8sclient, dcr, &st, nil); err != nil {
 		return err
 	}
 	if err = k8s.ApplyStatefulSet(ctx, bk.K8sclient, &st, func(new *appv1.StatefulSet, est *appv1.StatefulSet) bool {

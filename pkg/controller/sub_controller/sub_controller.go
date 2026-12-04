@@ -550,6 +550,7 @@ func (d *SubDefaultController) patchPVCs(ctx context.Context, dcr *dorisv1.Doris
 	baseOrdinal := len(pvcs)
 	for ; baseOrdinal < int(replicas); baseOrdinal++ {
 		pvc := resource.BuildPVC(volume, selector, dcr.Namespace, stsName, strconv.Itoa(baseOrdinal))
+		pvc.Annotations[resource.PVCCreatedForCluster] = string(dcr.UID)
 		if err := d.K8sclient.Create(ctx, &pvc); err != nil && !apierrors.IsAlreadyExists(err) {
 			d.K8srecorder.Event(dcr, string(EventWarning), PVCCreateFailed, err.Error())
 			klog.Errorf("SubDefaultController namespace %s name %s create pvc %s failed, %s.", dcr.Namespace, dcr.Name, pvc.Name, err.Error())

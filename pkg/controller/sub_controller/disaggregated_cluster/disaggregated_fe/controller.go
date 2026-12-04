@@ -91,7 +91,8 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	svc := dfc.newService(ddc, confMap)
 
 	st := dfc.NewStatefulset(ddc, confMap)
-	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st); err != nil {
+	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(dfc.K8srecorder, ddc, err)
 		return err
 	}
 	if err := feheap.Prepare(ddc, st); err != nil {

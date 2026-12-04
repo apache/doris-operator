@@ -25,6 +25,7 @@ import (
 	"strconv"
 	"strings"
 
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 
@@ -71,15 +72,19 @@ func MatchesRequestedImage(st *appsv1.StatefulSet, actual, requested string) boo
 }
 
 // Prepare resolves the workload identity before constructing the migration inits.
-func Prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet) error {
-	return prepare(ctx, c, owner, st, nil)
+func Prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, migration *dorisv1.VolumePermissionMigration) error {
+	return prepare(ctx, c, owner, st, nil, migration)
 }
 
-func PrepareBackend(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, policy BackendPolicy) error {
-	return prepare(ctx, c, owner, st, &policy)
+func PrepareBackend(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, policy BackendPolicy, migration *dorisv1.VolumePermissionMigration) error {
+	return prepare(ctx, c, owner, st, &policy, migration)
 }
 
-func prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy) error {
+func prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, migration *dorisv1.VolumePermissionMigration) error {
+	request, err := readMigrationRequest(migration)
+	if err != nil {
+		return fmt.Errorf("%w for %s: %w", errVolumeMigration, st.Name, err)
+	}
 	p := &st.Spec.Template.Spec
 	i := mainIndex(p)
 	if i < 0 {
@@ -98,7 +103,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	requestedImage := main.Image
 	requestedIdentity := identityRequest(configured)
 	var old appsv1.StatefulSet
-	err := c.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &old)
+	err = c.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &old)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
@@ -128,7 +133,11 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 				return fmt.Errorf("recorded runtime identity conflicts with the StatefulSet template")
 			}
 			recorded = &id
-		} else if sameImage && requestedIdentity == identityRequest(oldConfig) && adoptLegacy(p, main, oldPod, previous, backend) {
+		} else if request.mode == migrationAuto && oldToken(&old) == "" && sameImage &&
+			requestedIdentity == identityRequest(oldConfig) && ptr.Deref(st.Spec.Replicas, 1) <= ptr.Deref(old.Spec.Replicas, 1) && adoptLegacy(p, main, oldPod, previous, backend) {
+			if len(st.Spec.VolumeClaimTemplates) != 0 {
+				return retireAdoptedBootstrap(ctx, c, owner, &old)
+			}
 			return nil
 		}
 	}
@@ -141,7 +150,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		target.identity = *recorded
 	} else {
 		probeContainer := *main
-		if sameLegacyIdentity && (oldConfig.RunAsUser == nil || oldConfig.RunAsGroup == nil) {
+		if sameLegacyIdentity && request.source == nil && (oldConfig.RunAsUser == nil || oldConfig.RunAsGroup == nil) {
 			probeContainer.Image, err = previousImage(ctx, c, &old, *previous)
 			if err != nil {
 				return fmt.Errorf("existing runtime identity for %s: %w", previous.Image, err)
@@ -153,41 +162,44 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		}
 	}
 
-	migrate := false
+	var source *identity
+	var oldState *appsv1.StatefulSet
+	var sourceImage string
 	if previous != nil {
-		var source identity
+		oldState = &old
+		sourceImage = previous.Image
+		if requested := old.Spec.Template.Annotations[requestedImageAnnotation]; requested != "" {
+			sourceImage = requested
+		}
 		switch {
 		case recorded != nil:
-			source = *recorded
+			source = recorded
 		case oldConfig.RunAsUser != nil && oldConfig.RunAsGroup != nil:
-			source = identity{*oldConfig.RunAsUser, *oldConfig.RunAsGroup}
+			source = &identity{*oldConfig.RunAsUser, *oldConfig.RunAsGroup}
+		case request.source != nil:
+			if ptr.Deref(oldConfig.RunAsUser, request.source.UID) != request.source.UID ||
+				ptr.Deref(oldConfig.RunAsGroup, request.source.GID) != request.source.GID ||
+				(ptr.Deref(oldConfig.RunAsNonRoot, false) && request.source.UID == 0) {
+				return fmt.Errorf("volumePermissionMigration.source conflicts with the previous StatefulSet runtime identity")
+			}
+			source = request.source
 		case sameLegacyIdentity:
-			source = target.identity
+			source = &target.identity
 		default:
 			sourceContainer := *previous
 			sourceContainer.Image, err = previousImage(ctx, c, &old, *previous)
 			if err != nil {
-				return fmt.Errorf("source runtime identity for %s: %w", previous.Image, err)
+				return fmt.Errorf("source runtime identity for %s: %w; use VerifyOnly with a confirmed source when the old image cannot be identified", previous.Image, err)
 			}
 			resolved, err := resolve(ctx, c, owner, &old.Spec.Template.Spec, sourceContainer)
 			if err != nil {
 				return fmt.Errorf("source runtime identity for %s: %w", previous.Image, err)
 			}
-			source = resolved.identity
-		}
-		if source.UID != 0 && target.identity != source {
-			return fmt.Errorf("non-root UID/GID change from %v to %v requires an explicit storage migration", source, target.identity)
-		}
-		migrate = source.UID == 0 && target.UID != 0
-		if active := old.Spec.Template.Annotations[migrationAnnotation]; active != "" {
-			if sameImage {
-				migrate = migrate || active == requestedImage || active == previous.Image
-			} else if old.Spec.Replicas != nil && (old.Status.ObservedGeneration < old.Generation || old.Status.UpdatedReplicas != *old.Spec.Replicas || old.Status.ReadyReplicas != *old.Spec.Replicas || old.Status.CurrentRevision != old.Status.UpdateRevision) {
-				return fmt.Errorf("finish the existing PVC migration before changing image again")
-			}
+			source = &resolved.identity
 		}
 	}
-	if migrate && (configured.RunAsUser == nil || configured.RunAsGroup == nil) && pullableImage(main.Image) == "" {
+	if request.mode == migrationAuto && source != nil && source.UID == 0 && target.UID != 0 &&
+		(configured.RunAsUser == nil || configured.RunAsGroup == nil) && pullableImage(main.Image) == "" {
 		if target.image == "" {
 			return fmt.Errorf("target image %s has no pullable digest for PVC migration", requestedImage)
 		}
@@ -206,32 +218,39 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 			enableLegacyWorkloadGroup(main)
 		}
 	}
-	if target.UID == 0 && (configured.RunAsUser == nil || configured.RunAsGroup == nil) {
-		// The root path leaves missing UID/GID settings to the image. Use
-		// the live image digest to resolve this source on a future migration.
-		return nil
+	plan, err := planVolumeMigration(ctx, c, owner, st, oldState, main, request, source, target.identity, sourceImage, requestedImage)
+	if err != nil {
+		return fmt.Errorf("%w for %s: %w", errVolumeMigration, st.Name, err)
 	}
 	if st.Spec.Template.Annotations == nil {
 		st.Spec.Template.Annotations = map[string]string{}
 	}
-	raw, _ := json.Marshal(target.identity)
-	st.Spec.Template.Annotations[userAnnotation] = string(raw)
-	st.Spec.Template.Annotations[identityRequestAnnotation] = requestedIdentity
+	if plan.token != "" || oldToken(oldState) != "" {
+		// StatefulSet updates preserve omitted annotation keys.
+		st.Spec.Template.Annotations[migrationAnnotation] = plan.token
+	}
+	if target.UID != 0 || (configured.RunAsUser != nil && configured.RunAsGroup != nil) || plan.verifyOnly {
+		raw, _ := json.Marshal(target.identity)
+		st.Spec.Template.Annotations[userAnnotation] = string(raw)
+		st.Spec.Template.Annotations[identityRequestAnnotation] = requestedIdentity
+	}
 	if main.Image != requestedImage {
 		st.Spec.Template.Annotations[requestedImageAnnotation] = requestedImage
 	} else if old.Spec.Template.Annotations[requestedImageAnnotation] != "" {
 		st.Spec.Template.Annotations[requestedImageAnnotation] = ""
 	}
-	if target.UID == 0 {
+	if target.UID == 0 && !plan.verifyOnly {
 		return nil
 	}
-	if migrate {
-		st.Spec.Template.Annotations[migrationAnnotation] = requestedImage
-	} else if old.Spec.Template.Annotations[migrationAnnotation] != "" {
-		// StatefulSet updates preserve omitted annotation keys.
-		st.Spec.Template.Annotations[migrationAnnotation] = ""
-	} else {
-		delete(st.Spec.Template.Annotations, migrationAnnotation)
+	if target.UID == 0 {
+		if main.SecurityContext == nil {
+			main.SecurityContext = &corev1.SecurityContext{}
+		} else {
+			main.SecurityContext = main.SecurityContext.DeepCopy()
+		}
+		main.SecurityContext.RunAsUser = ptr.To(target.UID)
+		main.SecurityContext.RunAsGroup = ptr.To(target.GID)
+		return addPermissionContainers(st, main, target.identity, plan)
 	}
 	if p.SecurityContext == nil {
 		p.SecurityContext = &corev1.PodSecurityContext{}
@@ -251,13 +270,9 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	}
 	// Automatic fsGroup must not recursively change group ownership of shared
 	// external claims. Explicit user-provided fsGroup remains their choice.
-	if !externalClaim {
+	if !externalClaim && !plan.verifyOnly && !plan.deep && p.SecurityContext.FSGroup == nil {
 		p.SecurityContext.FSGroup = ptr.To(target.GID)
-		policy := corev1.FSGroupChangeOnRootMismatch
-		if migrate {
-			policy = corev1.FSGroupChangeAlways
-		}
-		p.SecurityContext.FSGroupChangePolicy = &policy
+		p.SecurityContext.FSGroupChangePolicy = ptr.To(corev1.FSGroupChangeOnRootMismatch)
 	}
 	sc := main.SecurityContext.DeepCopy()
 	if sc == nil {
@@ -276,45 +291,63 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if backend != nil {
 		setEnv(main, resource.ENABLE_WORKLOAD_GROUP, "false")
 	}
-	paths := []corev1.VolumeMount{}
-	for _, m := range main.VolumeMounts {
-		if persistent(st, m.Name) && !m.ReadOnly {
-			paths = append(paths, m)
-		}
+	return addPermissionContainers(st, main, target.identity, plan)
+}
+
+func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, target identity, plan volumePlan) error {
+	p := &st.Spec.Template.Spec
+	mounts := writableVolumeMounts(st, main)
+	if len(mounts) == 0 {
+		return nil
 	}
-	if len(paths) > 0 {
-		check := corev1.Container{Name: "check-volume-permissions", Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
-			Command: []string{"/bin/bash", "-ec", shellCommand(permissionScript), "permissions", "verify"}, SecurityContext: sc.DeepCopy(), VolumeMounts: paths, Resources: main.Resources}
-		for _, m := range paths {
-			check.Command = append(check.Command, m.MountPath)
-		}
-		if migrate {
-			// Shared/external claims may have other writers. Check them as
-			// the target user, but never recursively chown another workload's data.
-			check.Command[4] = "verify-deep"
-			repairPaths := []corev1.VolumeMount{}
-			for _, m := range paths {
-				if templateClaim(st, m.Name) {
-					repairPaths = append(repairPaths, m)
-				}
-			}
-			repair := *check.DeepCopy()
-			repair.Name = "migrate-volume-permissions"
-			repair.Command = []string{"/bin/bash", "-ec", shellCommand(permissionScript), "permissions", "repair", strconv.FormatInt(target.UID, 10), strconv.FormatInt(target.GID, 10)}
-			repair.VolumeMounts = repairPaths
-			for _, m := range repairPaths {
-				repair.Command = append(repair.Command, m.MountPath)
-			}
-			repair.SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0)), RunAsNonRoot: ptr.To(false), Privileged: ptr.To(false), AllowPrivilegeEscalation: ptr.To(false), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"CHOWN", "FOWNER", "DAC_OVERRIDE"}}}
-			if len(repairPaths) > 0 {
-				p.InitContainers = append([]corev1.Container{repair, check}, p.InitContainers...)
-			} else {
-				p.InitContainers = append([]corev1.Container{check}, p.InitContainers...)
-			}
-		} else {
-			p.InitContainers = append([]corev1.Container{check}, p.InitContainers...)
-		}
+	checkContext := &corev1.SecurityContext{
+		RunAsUser: ptr.To(target.UID), RunAsGroup: ptr.To(target.GID), RunAsNonRoot: ptr.To(target.UID != 0),
+		Privileged: ptr.To(false), AllowPrivilegeEscalation: ptr.To(false),
+		Capabilities:   &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
 	}
+	mode := "verify"
+	if plan.deep {
+		mode = "verify-deep"
+	}
+	check := corev1.Container{Name: permissionCheckName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
+		Command:         []string{"/bin/bash", "-ec", shellCommand(permissionScript), "permissions", mode},
+		SecurityContext: checkContext, VolumeMounts: mounts, Resources: main.Resources}
+	for _, mount := range mounts {
+		check.Command = append(check.Command, mount.MountPath)
+	}
+	init := []corev1.Container{check}
+	if plan.repair {
+		for _, volume := range p.Volumes {
+			if volume.Name == volumePlanVolume {
+				return fmt.Errorf("volume name %s is reserved for PVC migration", volume.Name)
+			}
+		}
+		p.Volumes = append(p.Volumes, corev1.Volume{Name: volumePlanVolume, VolumeSource: corev1.VolumeSource{
+			ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: plan.configMap},
+				Items: []corev1.KeyToPath{{Key: repairPlanKey, Path: repairPlanKey}}},
+		}})
+		repair := corev1.Container{Name: permissionRepairName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
+			Command: []string{"/bin/bash", "-ec", shellCommand(permissionScript), "permissions", "repair-planned",
+				strconv.FormatInt(target.UID, 10), strconv.FormatInt(target.GID, 10), plan.token, volumePlanMount + "/" + repairPlanKey},
+			Env: []corev1.EnvVar{{Name: "DORIS_MIGRATION_POD", ValueFrom: &corev1.EnvVarSource{
+				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
+			}}},
+			VolumeMounts: []corev1.VolumeMount{{Name: volumePlanVolume, MountPath: volumePlanMount, ReadOnly: true}},
+			Resources:    main.Resources,
+			SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0)),
+				RunAsNonRoot: ptr.To(false), Privileged: ptr.To(false), AllowPrivilegeEscalation: ptr.To(false),
+				Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"CHOWN", "FOWNER", "DAC_OVERRIDE"}}},
+		}
+		for _, mount := range mounts {
+			if templateClaim(st, mount.Name) && mount.SubPath == "" && mount.SubPathExpr == "" {
+				repair.VolumeMounts = append(repair.VolumeMounts, mount)
+				repair.Command = append(repair.Command, mount.Name, mount.MountPath)
+			}
+		}
+		init = []corev1.Container{repair, check}
+	}
+	p.InitContainers = append(init, p.InitContainers...)
 	return nil
 }
 

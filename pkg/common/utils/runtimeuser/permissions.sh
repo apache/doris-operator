@@ -17,29 +17,92 @@
 # under the License.
 
 set -euo pipefail
+
+repair_volume() {
+ local dir=$1 device entry_device owner group mode kind links entry
+ local -a owners=() dirs=() files=()
+ [[ -d "$dir" && ! -L "$dir" ]] || { echo "Invalid migration directory: $dir" >&2; return 1; }
+ device=$(stat -c %d -- "$dir")
+ echo "Preparing ownership for $dir ($uid:$gid)"
+ # GNU find still visits foreign mount points with -xdev. Filter their
+ # device numbers and batch operations without following symbolic links.
+ find -P "$dir" -xdev ! -type l -printf '%D\0%U\0%G\0%m\0%y\0%n\0%p\0' | {
+  while IFS= read -r -d '' entry_device &&
+        IFS= read -r -d '' owner &&
+        IFS= read -r -d '' group &&
+        IFS= read -r -d '' mode &&
+        IFS= read -r -d '' kind &&
+        IFS= read -r -d '' links &&
+        IFS= read -r -d '' entry; do
+   [[ "$entry_device" == "$device" ]] || continue
+   if [[ "$kind" == f && "$links" -gt 1 &&
+         ( "$owner" != "$uid" || "$group" != "$gid" || $((8#$mode & 0600)) -ne 384 ) ]]; then
+    echo "Review hard-linked path before changing ownership: $entry" >&2
+    exit 1
+   fi
+   if [[ "$owner" != "$uid" || "$group" != "$gid" ]]; then owners+=("$entry"); fi
+   if [[ "$kind" == d && $((8#$mode & 0700)) -ne 448 ]]; then dirs+=("$entry"); fi
+   if [[ "$kind" == f && $((8#$mode & 0600)) -ne 384 ]]; then files+=("$entry"); fi
+
+   if (( ${#owners[@]} >= 64 )); then chown --no-dereference "$uid:$gid" -- "${owners[@]}"; owners=(); fi
+   if (( ${#dirs[@]} >= 64 )); then chmod u+rwx -- "${dirs[@]}"; dirs=(); fi
+   if (( ${#files[@]} >= 64 )); then chmod u+rw -- "${files[@]}"; files=(); fi
+  done
+  if (( ${#owners[@]} )); then chown --no-dereference "$uid:$gid" -- "${owners[@]}"; fi
+  if (( ${#dirs[@]} )); then chmod u+rwx -- "${dirs[@]}"; fi
+  if (( ${#files[@]} )); then chmod u+rw -- "${files[@]}"; fi
+ }
+}
+
 mode=$1; shift
-if [[ "$mode" == repair ]]; then
- uid=$1; gid=$2; shift 2
- for dir in "$@"; do
-  [[ -d "$dir" && ! -L "$dir" ]] || { echo "Invalid migration directory: $dir" >&2; exit 1; }
-  # No success marker in writable data: a non-root process could forge it.
-  # The controller removes this initializer on the next same-user image upgrade.
-  # GNU find does not follow symlinks; -xdev prevents crossing mount boundaries.
-  echo "Preparing ownership for $dir ($uid:$gid)"
-  find -P "$dir" -xdev ! -type l \( ! -uid "$uid" -o ! -gid "$gid" \) -exec chown --no-dereference "$uid:$gid" {} +
-  find -P "$dir" -xdev -type d ! -perm -u=rwx -exec chmod u+rwx {} +
-  find -P "$dir" -xdev -type f ! -perm -u=rw -exec chmod u+rw {} +
- done
-else
- for dir in "$@"; do
-  [[ -d "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] || { echo "Volume is not accessible by $(id): $dir" >&2; exit 1; }
-  if [[ "$mode" == verify-deep ]]; then
-   # Root-to-non-root is the only full-tree check. In particular, external/shared
-   # PVCs are checked without changing permissions under concurrent writers.
-   bad=$(find -P "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f \( ! -readable -o ! -writable \) \) -print -quit)
-   [[ -z "$bad" ]] || { echo "Storage administrator must grant $(id) access to: $bad" >&2; exit 1; }
-  fi
-  probe=$(mktemp -d "$dir/.doris-permission-check.XXXXXXXX")
-  touch "$probe/a"; mv "$probe/a" "$probe/b"; rm "$probe/b"; rmdir "$probe"
- done
-fi
+case "$mode" in
+ repair-planned)
+  uid=$1; gid=$2; expected=$3; plan=$4; shift 4
+  ordinal=${DORIS_MIGRATION_POD##*-}
+  [[ "$ordinal" =~ ^[0-9]+$ ]] || { echo "Missing StatefulSet Pod ordinal" >&2; exit 1; }
+  exec 3<"$plan"
+  read -r attempt <&3
+  [[ "$attempt" == "$expected" ]] || { echo "PVC repair plan changed before initialization" >&2; exit 1; }
+  while read -r planned_ordinal volume claim_uid <&3; do
+   [[ "$planned_ordinal" == "$ordinal" ]] || continue
+   [[ -n "$claim_uid" ]] || { echo "PVC repair plan has no claim UID for $volume" >&2; exit 1; }
+   found=false
+   for ((i = 1; i <= $#; i += 2)); do
+    [[ "${!i}" == "$volume" ]] || continue
+    next=$((i + 1))
+    repair_volume "${!next}"
+    found=true
+    break
+   done
+   [[ "$found" == true ]] || { echo "Planned PVC volume is missing: $volume" >&2; exit 1; }
+  done
+  ;;
+ verify|verify-deep)
+  probe=
+  cleanup() {
+   if [[ -n "$probe" ]]; then
+    if [[ -e "$probe/a" ]]; then unlink "$probe/a"; fi
+    if [[ -e "$probe/b" ]]; then unlink "$probe/b"; fi
+    rmdir "$probe"
+   fi
+  }
+  trap cleanup EXIT
+  for dir in "$@"; do
+   [[ -d "$dir" && ! -L "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] ||
+    { echo "Volume is not accessible by $(id): $dir" >&2; exit 1; }
+   if [[ "$mode" == verify-deep ]]; then
+    bad=$(find -P "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) -print -quit)
+    [[ -z "$bad" ]] || { echo "Storage administrator must grant $(id) access to: $bad" >&2; exit 1; }
+   fi
+   probe=$(mktemp -d "$dir/.doris-permission-check.XXXXXXXX")
+   touch "$probe/a"
+   mv "$probe/a" "$probe/b"
+   cleanup
+   probe=
+  done
+  ;;
+ *)
+  echo "Unsupported PVC permission action: $mode" >&2
+  exit 1
+  ;;
+esac

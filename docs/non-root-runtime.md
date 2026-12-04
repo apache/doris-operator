@@ -48,33 +48,73 @@ container security context to avoid identity probes whose user is not yet known
 to admission. Automatic root-owned volume repair still needs a policy exception
 or storage administrator preparation.
 
-Root-to-non-root transitions inject `migrate-volume-permissions`, followed by
-`check-volume-permissions`. The repair container runs as UID 0 with
-`privileged: false`, `allowPrivilegeEscalation: false`, all capabilities dropped
-except `CHOWN`, `FOWNER`, and `DAC_OVERRIDE`. It mounts only the dedicated data
-volumes that need repair. It changes ownership without following symlinks or
-crossing filesystem boundaries, preserves data, and makes existing directories
-and files accessible to the target owner. Failures stop initialization; normal
-StatefulSet rollout then waits for this Pod before replacing the next one.
+### Choose a PVC permission policy
 
-The migration state is attached to the StatefulSet template revision. Retries
-of the migration image keep the idempotent initializer, including after an
-Operator restart. A further image change is rejected until that rollout has
-completed. A subsequent same-user image upgrade removes the repair initializer.
-There is deliberately no success marker inside writable Doris data that a
-Doris process could forge. Consequently a Pod restart while still using the
-migration image rechecks the tree. Large PVCs can lengthen this initial upgrade.
+Set `volumePermissionMigration` on `feSpec`, `beSpec`, or `cnSpec` in a
+`DorisCluster`. For a disaggregated cluster, set it on `metaService`,
+`feSpec`, or an individual `computeGroups` entry. Omit the field to use
+`Auto`.
 
-Only per-Pod `volumeClaimTemplates` are automatically repaired. External/shared
-PVCs are checked as the target user, including existing files on a root upgrade;
-the Operator does not recursively change permissions on data another workload
-may be writing. Such storage must already grant the target UID/GID access.
-When external PVCs are present, automatic fsGroup is also omitted to avoid
-changing their group ownership; all mounted data volumes must already be
-accessible, or an explicitly configured fsGroup remains the administrator's
-choice. Read-only PVC mounts are not repaired or write-probed. PVCs must be dedicated to
-the declared Doris data paths; concurrent out-of-band writers are unsupported
-during migration.
+`Auto` can repair a root-owned PVC when an existing Pod or a previous
+migration establishes its identity and the claim is dedicated to one
+StatefulSet ordinal. The repair init uses UID 0 with `privileged: false`
+and the `CHOWN`, `FOWNER`, and `DAC_OVERRIDE` capabilities. It works within
+the eligible mounts, skips symbolic links and other filesystems, and stops
+at hard links that would require changes. Shared and external volumes
+receive permission checks. Read-only mounts are excluded from repair.
+
+Use `VerifyOnly` when a storage administrator prepared the volumes or when
+you need an explicit identity change or rollback. A change affecting
+existing PVCs requires both numeric identities. For example, configure the
+following on a BE adopting root-owned data prepared for UID and GID 10001.
+
+```yaml
+spec:
+  beSpec:
+    systemInitMode: NodePrepared
+    volumePermissionMigration:
+      mode: VerifyOnly
+      source: {uid: 0, gid: 0}
+      target: {uid: 10001, gid: 10001}
+```
+
+The verifier runs as the target user. It checks access to the actual
+existing files and tests directory writes with a temporary file. The
+Operator adds neither a repair init nor an automatic `fsGroup` in
+`VerifyOnly`. Kubernetes or a CSI driver can still apply a configured
+`fsGroup`. Use a target and a Pod template that pass namespace admission.
+
+Helm accepts the same object under the corresponding component values.
+For disaggregated compute groups, set the common object under
+`computeSpec.volumePermissionMigration`. The object under
+`computeGroupOverrides.<uniqueId>.volumePermissionMigration` replaces that
+group's entire declaration.
+
+### Monitor or reverse a migration
+
+The Operator stores progress in a ConfigMap named
+`doris-volume-migration-<hash>` in the workload namespace. The
+`progress.json` entry records the claim name, PVC UID, ordinal, migration
+direction, phase, and verified Pod revision. A claim reaches `Verified`
+after the permission init succeeds and a Pod on the target revision is
+Ready. The repair instructions omit verified claims. A PVC finalizer
+prevents name reuse while a repair is still armed.
+
+An unchanged old Pod at each affected ordinal proves that the new
+revision has not mounted those claims. In that case, restoring the
+previous image and configuration cancels the migration. Once any old
+Pod has been replaced or the state is unclear, use a reverse
+`VerifyOnly` declaration after checking every PVC and preparing the
+permissions for the old user. Stop a running repair before changing
+its direction or mode. Keep the Operator and progress record during
+rollback, and confirm the restored template before replacing any
+failed Pod. Keep the same PVCs to preserve writes made after migration.
+
+A retained claim or a claim reused by a recreated StatefulSet needs
+a matching UID and recorded identity. For an unknown claim, confirm
+its contents and ownership and declare the direction with `VerifyOnly`.
+Apply scaling and mount layout changes separately from cross-identity
+migration.
 
 `fsGroup` support depends on the volume driver. Neither root nor a privileged
 container can bypass NFS `root_squash`, server-side ACLs, read-only exports, or

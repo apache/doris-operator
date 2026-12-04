@@ -110,7 +110,8 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
 		LegacyWorkloadGroup: false, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
-	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy); err != nil {
+	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(cn.K8srecorder, dcr, err)
 		return fmt.Errorf("spec.cnSpec: %w", err)
 	}
 	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.EnableHelper); err != nil {

@@ -41,6 +41,10 @@ spec:
   authSecret: {{ .Values.dorisCluster.authSecretName }}
   {{- end }}
   feSpec:
+    {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.feSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- with .Values.feSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -145,6 +149,10 @@ spec:
     serviceAccount: {{ .Values.feSpec.serviceAccount }}
     {{- end }}
   beSpec:
+    {{- if ne (.Values.beSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.beSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- with .Values.beSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -256,6 +264,10 @@ spec:
     {{- end }}
   {{- if .Values.dorisCluster.enabledCn }}
   cnSpec:
+    {{- if ne (.Values.cnSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.cnSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- if hasKey .Values.cnSpec "skipDefaultSystemInit" }}
     skipDefaultSystemInit: {{ .Values.cnSpec.skipDefaultSystemInit }}
     {{- end }}

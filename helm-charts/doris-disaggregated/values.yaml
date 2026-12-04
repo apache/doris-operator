@@ -29,6 +29,7 @@ adminUser: {}
 
 # describe the ms specification for deploying.
 msSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
@@ -59,6 +60,7 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   # the electionNumber denotes the FE followers number.
@@ -112,7 +114,12 @@ computeGroupNames:
 - test-cg1
 
 # describe the compute group spec to deploy.
+# Optional per-group overrides keyed by uniqueId. A group's migration
+# declaration replaces the entire computeSpec.volumePermissionMigration object.
+computeGroupOverrides: {}
+
 computeSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   skipDefaultSystemInit: false

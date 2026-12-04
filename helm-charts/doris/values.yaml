@@ -50,6 +50,7 @@ dorisCluster:
   # password: dDBwLVNlY3JldA==
 
 feSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   # annotations for fe pods and service
@@ -228,6 +229,7 @@ feSpec:
   serviceAccount: ""
 
 beSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   skipDefaultSystemInit: false
@@ -408,6 +410,7 @@ beSpec:
   serviceAccount: ""
 
 cnSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
   # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
   # annotations for cn pods and service

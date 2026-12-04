@@ -109,8 +109,34 @@ type AdminUser struct {
 	Password string `json:"password,omitempty"`
 }
 
+// VolumePermissionMigration specifies how a workload adopts existing PVCs.
+type VolumePermissionMigration struct {
+	// Mode defaults to Auto. VerifyOnly checks prepared volumes as the target identity.
+	// +kubebuilder:validation:Enum=Auto;VerifyOnly
+	// +optional
+	Mode *string `json:"mode,omitempty"`
+
+	// Source and Target specify the direction of an externally prepared migration.
+	// +optional
+	Source *VolumePermissionIdentity `json:"source,omitempty"`
+	// +optional
+	Target *VolumePermissionIdentity `json:"target,omitempty"`
+}
+
+// VolumePermissionIdentity is the numeric owner of a workload's data.
+type VolumePermissionIdentity struct {
+	// +kubebuilder:validation:Minimum=0
+	UID int64 `json:"uid"`
+	// +kubebuilder:validation:Minimum=0
+	GID int64 `json:"gid"`
+}
+
 // FeSpec describes a template for creating copies of a fe software service.
 type FeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
@@ -120,6 +146,10 @@ type FeSpec struct {
 
 // BeSpec describes a template for creating copies of a be software service.
 type BeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the foundation spec for creating be software services.
 	BaseSpec `json:",inline"`
 
@@ -168,6 +198,10 @@ type Endpoints struct {
 
 // CnSpec describes a template for creating copies of a cn software service. cn, the service for external table.
 type CnSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the foundation spec for creating cn software services.
 	BaseSpec `json:",inline"`
 
