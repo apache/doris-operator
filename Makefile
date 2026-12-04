@@ -116,6 +116,10 @@ build: manifests generate vet helm ## Build manager binary.
 	go build -ldflags=$(LDFLAGS) -o bin/dorisctl cmd/dorisctl/main.go
 	go build -o bin/doris-debug cmd/doris-debug/main.go
 
+.PHONY: release-cli
+release-cli: ## Build standalone dorisctl archives and checksums.
+	bash hack/package-dorisctl.sh "$(VERSION)" "$(LATEST_COMMIT)" "$(if $(OUTPUT_DIR),$(OUTPUT_DIR),bin/release-cli)"
+
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
 	go run -ldflags=$(LDFLAGS)  cmd/operator/main.go

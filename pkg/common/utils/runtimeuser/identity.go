@@ -20,6 +20,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+
 	"fmt"
 	"strings"
 
@@ -29,7 +30,6 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
@@ -73,6 +73,12 @@ type resolvedIdentity struct {
 	image string
 }
 
+// ImageIdentityReader runs the same identity command in an isolated disposable
+// Pod for template previews. Normal reconciliation uses its owned probe Pod.
+type ImageIdentityReader interface {
+	ReadImageIdentity(context.Context, *corev1.Pod) (corev1.ContainerStatus, error)
+}
+
 // resolve runs only id in the target image, without storage or API credentials.
 // Kubelet resolves private images using the workload's pull secrets.
 func resolve(ctx context.Context, c client.Client, owner client.Object, template *corev1.PodSpec, main corev1.Container) (resolvedIdentity, error) {
@@ -91,18 +97,25 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	key, _ := json.Marshal([]interface{}{owner.GetUID(), owner.GetGeneration(), main.Image, sc, template.ImagePullSecrets, template.NodeSelector, template.Tolerations, template.Affinity, template.ServiceAccountName, main.ImagePullPolicy})
 	digest := sha256.Sum256(key)
 	name := fmt.Sprintf("doris-image-user-%x", digest[:12])
-	var probe corev1.Pod
-	err := c.Get(ctx, types.NamespacedName{Namespace: owner.GetNamespace(), Name: name}, &probe)
+	probe := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace()}, Spec: corev1.PodSpec{
+		RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false),
+		ImagePullSecrets: template.ImagePullSecrets, ServiceAccountName: template.ServiceAccountName,
+		NodeSelector: template.NodeSelector, Tolerations: template.Tolerations, Affinity: probeAffinity(template),
+		Containers: []corev1.Container{{Name: "identity", Image: main.Image, ImagePullPolicy: main.ImagePullPolicy, SecurityContext: sc,
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")}},
+			Command:   []string{"/bin/bash", "-ec", `printf '{"uid":%s,"gid":%s}\n' "$(id -u)" "$(id -g)" > /dev/termination-log`},
+		}},
+	}}
+	if reader, ok := c.(ImageIdentityReader); ok {
+		status, err := reader.ReadImageIdentity(ctx, &probe)
+		if err != nil {
+			return resolvedIdentity{}, err
+		}
+		return readIdentityStatus(status, sc)
+	}
+	var existing corev1.Pod
+	err := c.Get(ctx, client.ObjectKeyFromObject(&probe), &existing)
 	if apierrors.IsNotFound(err) {
-		probe = corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace()}, Spec: corev1.PodSpec{
-			RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false),
-			ImagePullSecrets: template.ImagePullSecrets, ServiceAccountName: template.ServiceAccountName,
-			NodeSelector: template.NodeSelector, Tolerations: template.Tolerations, Affinity: probeAffinity(template),
-			Containers: []corev1.Container{{Name: "identity", Image: main.Image, ImagePullPolicy: main.ImagePullPolicy, SecurityContext: sc,
-				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")}},
-				Command:   []string{"/bin/bash", "-ec", `printf '{"uid":%s,"gid":%s}\n' "$(id -u)" "$(id -g)" > /dev/termination-log`},
-			}},
-		}}
 		if err := controllerutil.SetControllerReference(owner, &probe, c.Scheme()); err != nil {
 			return resolvedIdentity{}, err
 		}
@@ -114,29 +127,33 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	if err != nil {
 		return resolvedIdentity{}, err
 	}
-	if !metav1.IsControlledBy(&probe, owner) {
+	if !metav1.IsControlledBy(&existing, owner) {
 		return resolvedIdentity{}, fmt.Errorf("image probe %s is not owned by this cluster", name)
 	}
-	for _, status := range probe.Status.ContainerStatuses {
-		if status.Name != "identity" {
-			continue
-		}
-		if t := status.State.Terminated; t != nil {
-			id, err := parseIdentity(t.Message)
-			if t.ExitCode != 0 || err != nil {
-				return resolvedIdentity{}, fmt.Errorf("image identity probe %s failed: %s", name, t.Message)
-			}
-			if ptr.Deref(sc.RunAsUser, id.UID) != id.UID || ptr.Deref(sc.RunAsGroup, id.GID) != id.GID ||
-				(id.UID == 0 && ptr.Deref(sc.RunAsNonRoot, false)) {
-				return resolvedIdentity{}, fmt.Errorf("image identity probe %s contradicts the configured runtime user", name)
-			}
-			return resolvedIdentity{id, pullableImage(status.ImageID)}, nil
-		}
-		if w := status.State.Waiting; w != nil {
-			return resolvedIdentity{}, fmt.Errorf("image identity probe %s: %s: %s", name, w.Reason, w.Message)
+	for _, status := range existing.Status.ContainerStatuses {
+		if status.Name == "identity" {
+			return readIdentityStatus(status, sc)
 		}
 	}
 	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe %s", name)
+}
+
+func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext) (resolvedIdentity, error) {
+	if t := status.State.Terminated; t != nil {
+		id, err := parseIdentity(t.Message)
+		if t.ExitCode != 0 || err != nil {
+			return resolvedIdentity{}, fmt.Errorf("image identity probe failed to produce a UID and GID")
+		}
+		if ptr.Deref(sc.RunAsUser, id.UID) != id.UID || ptr.Deref(sc.RunAsGroup, id.GID) != id.GID ||
+			(id.UID == 0 && ptr.Deref(sc.RunAsNonRoot, false)) {
+			return resolvedIdentity{}, fmt.Errorf("image identity probe contradicts the configured runtime user")
+		}
+		return resolvedIdentity{id, pullableImage(status.ImageID)}, nil
+	}
+	if w := status.State.Waiting; w != nil {
+		return resolvedIdentity{}, fmt.Errorf("image identity probe is waiting (%s)", w.Reason)
+	}
+	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe")
 }
 
 func probeAffinity(template *corev1.PodSpec) *corev1.Affinity {

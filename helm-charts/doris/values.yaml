@@ -49,6 +49,10 @@ dorisCluster:
   # username: cm9vdA==
   # password: dDBwLVNlY3JldA==
 
+# Optional cluster policy fields. Leave null to use the Operator defaults.
+enablePrivilegedHelper: null
+runtimeConfigPersistence: null
+
 feSpec:
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}

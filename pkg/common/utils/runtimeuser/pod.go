@@ -56,6 +56,18 @@ func mainIndex(p *corev1.PodSpec) int {
 	return -1
 }
 
+// IdentityEvidence describes the numeric identity and how preparation obtained it.
+type IdentityEvidence struct {
+	UID    int64  `json:"uid"`
+	GID    int64  `json:"gid"`
+	Origin string `json:"origin"`
+}
+
+// IdentityObserver receives the account evidence when rendering a preview.
+type IdentityObserver interface {
+	ObserveIdentities(source, target *IdentityEvidence)
+}
+
 type BackendPolicy struct {
 	SystemInitMode        *string
 	SkipDefaultSystemInit bool
@@ -145,10 +157,15 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		main.Image = previous.Image
 	}
 	var target resolvedIdentity
+	targetOrigin := "image probe"
 	sameLegacyIdentity := sameImage && recorded == nil && requestedIdentity == identityRequest(oldConfig)
 	if sameImage && recorded != nil && old.Spec.Template.Annotations[identityRequestAnnotation] == requestedIdentity {
 		target.identity = *recorded
+		targetOrigin = "recorded runtime identity"
 	} else {
+		if configured.RunAsUser != nil && configured.RunAsGroup != nil {
+			targetOrigin = "container and Pod security context"
+		}
 		probeContainer := *main
 		if sameLegacyIdentity && request.source == nil && (oldConfig.RunAsUser == nil || oldConfig.RunAsGroup == nil) {
 			probeContainer.Image, err = previousImage(ctx, c, &old, *previous)
@@ -164,7 +181,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 
 	var source *identity
 	var oldState *appsv1.StatefulSet
-	var sourceImage string
+	var sourceImage, sourceOrigin string
 	if previous != nil {
 		oldState = &old
 		sourceImage = previous.Image
@@ -174,8 +191,10 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		switch {
 		case recorded != nil:
 			source = recorded
+			sourceOrigin = "recorded StatefulSet identity"
 		case oldConfig.RunAsUser != nil && oldConfig.RunAsGroup != nil:
 			source = &identity{*oldConfig.RunAsUser, *oldConfig.RunAsGroup}
+			sourceOrigin = "existing StatefulSet security context"
 		case request.source != nil:
 			if ptr.Deref(oldConfig.RunAsUser, request.source.UID) != request.source.UID ||
 				ptr.Deref(oldConfig.RunAsGroup, request.source.GID) != request.source.GID ||
@@ -183,8 +202,10 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 				return fmt.Errorf("volumePermissionMigration.source conflicts with the previous StatefulSet runtime identity")
 			}
 			source = request.source
+			sourceOrigin = "declared migration source"
 		case sameLegacyIdentity:
 			source = &target.identity
+			sourceOrigin = "unchanged image and identity"
 		default:
 			sourceContainer := *previous
 			sourceContainer.Image, err = previousImage(ctx, c, &old, *previous)
@@ -196,7 +217,15 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 				return fmt.Errorf("source runtime identity for %s: %w", previous.Image, err)
 			}
 			source = &resolved.identity
+			sourceOrigin = "existing image digest probe"
 		}
+	}
+	if observer, ok := c.(IdentityObserver); ok {
+		var from *IdentityEvidence
+		if source != nil {
+			from = &IdentityEvidence{source.UID, source.GID, sourceOrigin}
+		}
+		observer.ObserveIdentities(from, &IdentityEvidence{target.UID, target.GID, targetOrigin})
 	}
 	if request.mode == migrationAuto && source != nil && source.UID == 0 && target.UID != 0 &&
 		(configured.RunAsUser == nil || configured.RunAsGroup == nil) && pullableImage(main.Image) == "" {

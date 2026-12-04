@@ -144,3 +144,15 @@ func beStartupCheckSetting(main *corev1.Container, config map[string]interface{}
 	}
 	return "", "", len(main.EnvFrom) != 0
 }
+
+// BEStartupCheckState describes the effective startup checks in a rendered BE.
+func BEStartupCheckState(main *corev1.Container, config map[string]interface{}) string {
+	_, value, unknown := beStartupCheckSetting(main, config)
+	if unknown {
+		return "unverified"
+	}
+	if value == "true" {
+		return "skipped"
+	}
+	return "enabled"
+}

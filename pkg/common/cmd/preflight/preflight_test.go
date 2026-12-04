@@ -20,6 +20,7 @@ package preflight
 import (
 	"bytes"
 	"context"
+	"slices"
 	"strings"
 	"testing"
 
@@ -49,6 +50,7 @@ spec:
     skipDefaultSystemInit: true
     securityContext:
       runAsUser: 10001
+      runAsGroup: 10001
       runAsNonRoot: true
     persistentVolumes:
     - name: data
@@ -64,6 +66,8 @@ metadata:
 spec:
   metaService:
     image: doris:ms
+    fdb:
+      address: desc:id@127.0.0.1:4500
   feSpec:
     image: doris:fe
   computeGroups:
@@ -72,6 +76,7 @@ spec:
     skipDefaultSystemInit: true
     securityContext:
       runAsUser: 10001
+      runAsGroup: 10001
       runAsNonRoot: true
     persistentVolumes:
     - persistentVolumeClaimSpec:
@@ -83,7 +88,7 @@ spec:
 			if err != nil {
 				t.Fatal(err)
 			}
-			components, _, err := buildComponents(context.Background(), nil, m.object, nil)
+			components, _, err := buildComponents(context.Background(), testTemplateClient(t), m.object)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -91,15 +96,18 @@ spec:
 				t.Fatalf("got %d components", len(components))
 			}
 			be := components[len(components)-1]
+			if be.renderErr != nil {
+				t.Fatal(be.renderErr)
+			}
 			if !be.systemInit.LegacySkip || len(be.claims) == 0 {
 				t.Fatal("lost configured skip or persistent volume")
 			}
 			withoutInit := be.admissionPod()
-			if len(withoutInit.Spec.InitContainers) != 0 || *withoutInit.Spec.SecurityContext.RunAsUser != 10001 {
+			if nodeInit(withoutInit.Spec) != nil || *withoutInit.Spec.SecurityContext.RunAsUser != 10001 {
 				t.Fatal("manual mode changed the main identity or left the default init")
 			}
 			env := withoutInit.Spec.Containers[0].Env
-			if len(env) == 0 || env[len(env)-1] != (corev1.EnvVar{Name: "SKIP_CHECK_ULIMIT", Value: "true"}) {
+			if !slices.Contains(env, corev1.EnvVar{Name: "SKIP_CHECK_ULIMIT", Value: "true"}) {
 				t.Fatal("manual mode lost the startup-check opt-out")
 			}
 
@@ -115,11 +123,14 @@ spec:
 				if err != nil {
 					t.Fatal(err)
 				}
-				components, _, err := buildComponents(context.Background(), nil, m.object, nil)
+				components, _, err := buildComponents(context.Background(), testTemplateClient(t), m.object)
 				if err != nil {
 					t.Fatal(err)
 				}
 				be := components[len(components)-1]
+				if be.renderErr != nil {
+					t.Fatal(be.renderErr)
+				}
 				spec := be.admissionPod().Spec
 				if be.systemInit.Mode != mode || be.systemInit.LegacySkip {
 					t.Fatalf("unexpected system init policy: %+v", be.systemInit)
@@ -130,16 +141,13 @@ spec:
 					}
 				}
 				if mode == resource.SystemInitNodePrepared {
-					if len(spec.InitContainers) != 0 {
+					if nodeInit(spec) != nil {
 						t.Fatal("NodePrepared injected an init container")
 					}
 					continue
 				}
-				if len(spec.InitContainers) != 1 {
-					t.Fatalf("got %d init containers", len(spec.InitContainers))
-				}
-				init := spec.InitContainers[0]
-				if init.Name != resource.DefaultSystemInitContainerName || init.Image != "doris:be" ||
+				init := nodeInit(spec)
+				if init == nil || init.Name != resource.DefaultSystemInitContainerName || init.Image != "doris:be" ||
 					ptr.Deref(init.SecurityContext.RunAsUser, int64(-1)) != 0 ||
 					ptr.Deref(init.SecurityContext.RunAsGroup, int64(-1)) != 0 ||
 					!ptr.Deref(init.SecurityContext.Privileged, false) {
@@ -150,6 +158,24 @@ spec:
 	}
 }
 
+func testTemplateClient(t *testing.T) *templateClient {
+	t.Helper()
+	scheme, err := preflightScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &templateClient{Client: fake.NewClientBuilder().WithScheme(scheme).Build()}
+}
+
+func nodeInit(spec corev1.PodSpec) *corev1.Container {
+	for i := range spec.InitContainers {
+		if spec.InitContainers[i].Name == resource.DefaultSystemInitContainerName {
+			return &spec.InitContainers[i]
+		}
+	}
+	return nil
+}
+
 func TestPreflightBENofile(t *testing.T) {
 	for _, tc := range []struct {
 		limit string
@@ -157,7 +183,7 @@ func TestPreflightBENofile(t *testing.T) {
 	}{{"59999", false}, {"60000", true}, {"1048576", true}, {"unlimited", false}} {
 		t.Run(tc.limit, func(t *testing.T) {
 			var results report
-			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "be"}}}
+			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "be", Image: "apache/doris:be-4.1.5"}}}
 			c := component{template: corev1.PodTemplateSpec{Spec: spec}}
 			settings := nodeSettings{uid: 10001, gid: 0, mapCount: resource.MinBEMapCount, nofile: tc.limit}
 			results.checkBENodeSettings(c, "be node", settings, false, "admin")

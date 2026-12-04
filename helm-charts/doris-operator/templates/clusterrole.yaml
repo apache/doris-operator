@@ -79,11 +79,19 @@ rules:
       - list
       - watch
       - update
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+    verbs:
+      - create
   - apiGroups:
       - ""
     resources:
       - persistentvolumeclaims
     verbs:
+      - create
       - get
       - list
       - watch

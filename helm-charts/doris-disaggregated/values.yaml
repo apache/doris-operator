@@ -28,6 +28,10 @@ adminUser: {}
 
 
 # describe the ms specification for deploying.
+# Optional cluster policy fields. Leave null to use the Operator defaults.
+enablePrivilegedHelper: null
+runtimeConfigPersistence: null
+
 msSpec:
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
@@ -114,8 +118,8 @@ computeGroupNames:
 - test-cg1
 
 # describe the compute group spec to deploy.
-# Optional per-group overrides keyed by uniqueId. A group's migration
-# declaration replaces the entire computeSpec.volumePermissionMigration object.
+# Optional per-group overrides keyed by uniqueId. Migration and security
+# contexts replace their entire value for that group.
 computeGroupOverrides: {}
 
 computeSpec:

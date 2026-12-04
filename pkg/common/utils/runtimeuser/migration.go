@@ -613,3 +613,36 @@ func (m *volumeMigration) render(cm string, inventory migrationInventory) volume
 	}
 	return plan
 }
+
+// PVCMigrationProgress describes observed per-claim migration progress.
+type PVCMigrationProgress struct {
+	Claim    string    `json:"claim"`
+	UID      types.UID `json:"uid"`
+	Ordinal  int32     `json:"ordinal"`
+	Phase    string    `json:"phase,omitempty"`
+	Revision string    `json:"revision,omitempty"`
+	Repair   bool      `json:"repair"`
+}
+
+// ReadMigrationProgress reads the proposed or existing operator ledger through
+// the supplied client. It never reads or mounts PVC contents.
+func ReadMigrationProgress(ctx context.Context, c client.Client, cluster client.Object, st *appsv1.StatefulSet) ([]PVCMigrationProgress, error) {
+	_, state, err := loadVolumeMigration(ctx, c, cluster, st)
+	if err != nil {
+		return nil, err
+	}
+	var result []PVCMigrationProgress
+	for _, record := range state.Volumes {
+		result = append(result, PVCMigrationProgress{record.Claim, record.UID, record.Ordinal, record.Phase, record.Revision, record.Repair})
+	}
+	slices.SortFunc(result, func(a, b PVCMigrationProgress) int {
+		if a.Ordinal != b.Ordinal {
+			if a.Ordinal < b.Ordinal {
+				return -1
+			}
+			return 1
+		}
+		return strings.Compare(a.Claim, b.Claim)
+	})
+	return result, nil
+}
