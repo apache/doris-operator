@@ -1,0 +1,95 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+# Preflight checks for non-root Doris on Kubernetes
+
+Run the preflight command from the Operator source or release you intend to install. It runs before the Doris cluster exists and uses the local Kubernetes configuration.
+
+```bash
+go install ./cmd/dorisctl
+dorisctl preflight -f cluster.yaml --operator-namespace doris-operator --interactive
+dorisctl preflight -f cluster.yaml --operator-namespace doris-operator --probe
+```
+
+For Helm, render the final manifests with the installation values first and pass those manifests to `-f`. Use `--context` and `--namespace` to select the target explicitly. A file must contain exactly one `DorisCluster` or `DorisDisaggregatedCluster`. It can also contain ConfigMaps from the chart. Create the target namespace and install the matching Operator and CRDs before running preflight.
+
+## Choose how to prepare BE nodes
+
+- `systemInitMode: Operator` uses a privileged `default-init` with UID and GID 0. It raises low `vm.max_map_count` values and disables active swap that it can reach. BE still checks node settings and its own file-descriptor limit.
+- `systemInitMode: NodePrepared` uses nodes configured by the administrator and keeps BE's startup checks enabled. For all eligible nodes, set `vm.max_map_count` to at least 2000000, disable swap and give the BE container a numeric soft file-descriptor limit of at least 60000 for the 4.1.5 startup script.
+- Omitting `systemInitMode` selects `NodePrepared` when the security context sets a nonzero UID or requires `runAsNonRoot: true`. The legacy default init applies to root and unspecified identities. Set the mode explicitly to choose a policy when the image supplies the UID.
+- Omitting `systemInitMode` and setting `skipDefaultSystemInit: true` retains the historical behavior. The Operator removes `default-init` and injects `SKIP_CHECK_ULIMIT=true`. The legacy flag conflicts with either explicit mode.
+
+Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. Set `enableWorkloadGroup: false` for a non-privileged BE main container using the current cgroup implementation.
+
+The integrated chart exposes these settings under `feSpec`, `beSpec`, and
+`cnSpec`. The disaggregated chart uses `msSpec`, `feSpec`, and
+`computeSpec`. Set per-group overrides under
+`computeGroupOverrides.<uniqueId>`. Migration and security-context objects
+replace those objects for that group. The optional top-level
+`enablePrivilegedHelper` and `runtimeConfigPersistence` values pass through
+to the cluster spec.
+
+## Interpret the output
+
+Preflight dry-runs the CR and renders the StatefulSet templates through the
+same builder as the Operator. It resolves the component UID/GID, node mode,
+startup checks, Workload Group helper, and volume migration policy before
+dry-running the representative Pods. The initializers, identity sources,
+PVC UIDs, ordinals, and available progress are included in JSON output.
+The reads and dry-run admission use the CLI user's Kubernetes permissions.
+Confirm the deployed Operator and its service account separately if
+namespace policies differ.
+
+Use `--probe` when the image supplies the UID/GID. The CLI uses disposable
+Pods for identity and node settings. It preserves CPU and memory requests
+and limits on probes. For dynamically provisioned filesystem probes, it
+uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
+checks a write, remount, and append. Storage-specific claim annotations
+require separate evidence. Timeout or cancellation triggers cleanup of the
+original temporary Pod or PVC. The report identifies cleanup failures.
+
+Disaggregated network probes check FoundationDB coordinators and, with
+`--storage-endpoint`, an object store's TCP endpoint. Check application
+credentials, NetworkPolicies, and Storage Vault read/write separately.
+The helper's native sidecar and Pod security are checked at API admission.
+The target node still has to provide Linux cgroup v2 and the supported
+containerd systemd layout.
+
+`PASS` records verified evidence, `BLOCKED` reports a confirmed issue,
+and `PENDING` identifies missing evidence. `-o json` emits structured
+results. An unknown Operator tag or digest, unresolved image identity,
+or unverified existing PVC contents can leave a check pending. Use
+`--require-verified` to return a nonzero exit status for pending results
+as well as blockers.
+
+## Existing clusters
+
+Inventory the PVCs and their mount paths before upgrading. Verify existing files with the new process UID/GID, including FE logs and metadata, and arrange a storage-side permission migration when `fsGroup` cannot provide access. Preflight uses disposable claims and reports the manual check for existing data. Keep the same PVCs across the rollout and verify old data and new writes.
+
+When switching an existing BE to `systemInitMode: NodePrepared` or the historical skip flag, confirm the StatefulSet template has removed `default-init` before checking the replacement Pod. Upgrade the Operator first if it still uses the old StatefulSet merge behavior.
+
+
+## Standalone CLI archives
+
+Run `make release-cli VERSION=<version>` from the candidate Git checkout.
+It builds Linux and macOS archives for amd64 and arm64 and writes SHA-512
+checksums under `bin/release-cli`. Each archive includes `dorisctl`,
+`LICENSE`, and `NOTICE`. Verify the checksum, then run `dorisctl --version`
+to compare the CLI version and Git commit with the candidate you are testing.

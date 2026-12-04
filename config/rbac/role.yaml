@@ -57,8 +57,10 @@ rules:
   resources:
   - configmaps
   verbs:
+  - create
   - get
   - list
+  - update
   - watch
 - apiGroups:
   - ""
@@ -73,14 +75,24 @@ rules:
   resources:
   - pods
   verbs:
+  - create
   - get
   - list
   - watch
+  - delete
+- apiGroups:
+  - ""
+  resources:
+  - pods/exec
+  verbs:
+  - create
 - apiGroups:
     - ""
   resources:
     - persistentvolumeclaims
   verbs:
+    - create
+    - delete
     - get
     - list
     - watch

@@ -31,6 +31,7 @@ import (
 )
 
 const (
+	PVCCreatedForCluster       = "doris.apache.org/pvc-created-for-cluster"
 	PVCFinalizerLegacy         = "selectdb.doris.com/pvc-finalizer"
 	PVCManagerAnnotationLegacy = "selectdb.doris.com/pvc-manager"
 	PVCFinalizerApache         = "apache.doris.org/pvc-finalizer"

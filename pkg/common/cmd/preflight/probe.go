@@ -1,0 +1,526 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package preflight
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/selection"
+	"k8s.io/apimachinery/pkg/util/uuid"
+	k8sversion "k8s.io/apimachinery/pkg/util/version"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+type probeRunner struct {
+	api     client.Client
+	kube    kubernetes.Interface
+	timeout time.Duration
+}
+
+func (r *report) checkComponent(ctx context.Context, probes probeRunner, c component, live, preferAutomatic, oldOperator bool, contact string) {
+	selected := c.admissionPod()
+	check := c.name + " Pod admission"
+	admitted := probes.api.Create(ctx, selected, client.DryRunAll)
+	if admitted != nil {
+		if c.previous != nil && apierrors.IsForbidden(admitted) && strings.Contains(admitted.Error(), "exceeded quota:") {
+			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods; assess actual rollout capacity")
+		} else {
+			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
+		}
+	} else if hasHelper(c.template.Spec) && !hasHelper(selected.Spec) {
+		r.add(blocked, check, "API admission removed restartable init sidecars required by the Workload Group helper")
+	} else {
+		r.add(passed, check, "API server accepted the representative Pod using the CLI identity")
+	}
+	if oldOperator && (hasHelper(c.template.Spec) || (c.migration != nil && ptr.Deref(c.migration.Mode, "Auto") == "VerifyOnly")) {
+		r.add(blocked, c.name+" operator", "upgrade the installed Operator for the requested Workload Group helper or VerifyOnly behavior")
+	}
+	uid, gid := configuredRuntimeIDs(c.template.Spec)
+	if !live && (uid == nil || gid == nil) {
+		r.add(pending, c.name+" image identity", "use --probe to read the UID/GID values supplied by the startup image")
+	}
+	mainSecurity := c.template.Spec.Containers[0].SecurityContext
+	privilegedMain := mainSecurity != nil && ptr.Deref(mainSecurity.Privileged, false)
+	nonRoot := uid != nil && *uid != 0
+	if nonRoot && c.workloadGroup {
+		r.add(blocked, c.name, "set enableWorkloadGroup: false for the non-privileged main container")
+	} else if nonRoot && privilegedMain {
+		r.add(blocked, c.name, "set containerSecurityContext.privileged: false for the non-privileged main container")
+	}
+
+	automatic := c.systemInit.Mode == resource.SystemInitOperator
+	useAutomatic := automatic && preferAutomatic && !oldOperator && admitted == nil
+	if c.be {
+		if c.systemInit.IdentityUnspecified {
+			r.add(pending, c.name+" initialization", "no main-container UID was specified; the Operator uses the legacy default-init path. Set systemInitMode explicitly to choose a policy independent of the image UID")
+		}
+		if c.systemInit.StartupCheckUnverified {
+			r.add(pending, c.name+" startup checks", "verify the effective SKIP_CHECK_ULIMIT in the BE container")
+		}
+		switch {
+		case c.systemInit.LegacySkip:
+			r.add(advice, c.name+" initialization", "skipDefaultSystemInit: true opts out of BE startup checks; verify every target node")
+		case oldOperator && c.systemInit.RequiresNewOperator:
+			r.add(blocked, c.name+" initialization", "upgrade the installed Operator for systemInitMode and the root default-init override")
+		case automatic && !preferAutomatic:
+			r.add(blocked, c.name+" initialization", "the manifest enables a privileged init container; prepare the nodes and use systemInitMode: NodePrepared")
+		case automatic && admitted != nil:
+			r.add(advice, c.name+" initialization", "if the namespace disallows the privileged init, prepare the nodes and recheck with systemInitMode: NodePrepared")
+		case automatic:
+			r.add(advice, c.name+" initialization", "Operator mode uses a privileged root default-init and leaves BE startup checks to the container")
+		default:
+			r.add(advice, c.name+" initialization", "NodePrepared mode uses administrator-prepared nodes and keeps BE startup checks enabled")
+		}
+	}
+	if c.be && !live {
+		r.add(pending, c.name+" BE nodes", "use --probe or verify vm.max_map_count, swap and BE nofile on every eligible node with %s", contact)
+	}
+	if (c.previous != nil && len(c.previous.Spec.VolumeClaimTemplates) > 0) || len(c.progress) != 0 {
+		r.add(pending, c.name+" existing volumes", "verify existing PVC contents as the target UID/GID before upgrading; live storage probes use disposable claims")
+	}
+	if len(c.claims) != 0 && !live {
+		r.add(pending, c.name+" volumes", "use --probe to verify disposable volumes with the configured StorageClass and runtime user")
+	}
+	for _, volume := range c.template.Spec.Volumes {
+		if volume.PersistentVolumeClaim != nil && !hasClaimTemplate(c.claims, volume.Name) {
+			r.add(pending, c.name+" external volume", "verify the target user can access existing claim %s", volume.PersistentVolumeClaim.ClaimName)
+		}
+	}
+	if !live || (nonRoot && privilegedMain) || c.template.Spec.Containers[0].Image == "" {
+		return
+	}
+	if c.be {
+		r.probeNodes(ctx, probes, c, useAutomatic, contact)
+	} else {
+		log, _, err := probes.runPod(ctx, c.probePod("id -u; id -g"))
+		check := c.name + " image identity"
+		if err != nil {
+			r.probeFailure(check, err, false)
+		} else if id, err := parseRuntimeID(log); err != nil {
+			r.add(pending, check, "%v", err)
+		} else if !id.matches(uid, gid) {
+			r.add(blocked, check, "observed UID/GID %d:%d differs from an explicitly configured identity", id.uid, id.gid)
+		} else {
+			r.add(passed, check, "image ran as %d:%d", id.uid, id.gid)
+		}
+	}
+	for _, claim := range c.claims {
+		r.checkVolume(ctx, probes, c, claim)
+	}
+}
+
+func hasClaimTemplate(claims []corev1.PersistentVolumeClaim, name string) bool {
+	for _, claim := range claims {
+		if claim.Name == name {
+			return true
+		}
+	}
+	return false
+}
+
+type runtimeID struct{ uid, gid int64 }
+
+func parseRuntimeID(output string) (runtimeID, error) {
+	fields := strings.Fields(output)
+	if len(fields) != 2 {
+		return runtimeID{}, fmt.Errorf("identity probe did not return a numeric UID/GID")
+	}
+	u, uerr := strconv.ParseInt(fields[0], 10, 64)
+	g, gerr := strconv.ParseInt(fields[1], 10, 64)
+	if uerr != nil || gerr != nil || u < 0 || g < 0 {
+		return runtimeID{}, fmt.Errorf("identity probe did not return a numeric UID/GID")
+	}
+	return runtimeID{u, g}, nil
+}
+
+func (id runtimeID) matches(uid, gid *int64) bool {
+	return id.uid == ptr.Deref(uid, id.uid) && id.gid == ptr.Deref(gid, id.gid)
+}
+
+func configuredRuntimeIDs(pod corev1.PodSpec) (uid, gid *int64) {
+	if sc := pod.SecurityContext; sc != nil {
+		uid, gid = sc.RunAsUser, sc.RunAsGroup
+	}
+	if sc := pod.Containers[0].SecurityContext; sc != nil {
+		if sc.RunAsUser != nil {
+			uid = sc.RunAsUser
+		}
+		if sc.RunAsGroup != nil {
+			gid = sc.RunAsGroup
+		}
+	}
+	return uid, gid
+}
+
+const nodeProbe = "id -u; id -g; cat /proc/sys/vm/max_map_count; ulimit -n; awk 'NR > 1 { active = 1 } END { print active + 0 }' /proc/swaps"
+
+type nodeSettings struct {
+	uid, gid, mapCount int64
+	nofile             string
+	swap               bool
+}
+
+func parseNodeSettings(log string) (nodeSettings, error) {
+	fields := strings.Fields(log)
+	if len(fields) != 5 {
+		return nodeSettings{}, fmt.Errorf("expected UID, GID, vm.max_map_count, nofile and swap from the probe")
+	}
+	values := make([]int64, 3)
+	for i := range values {
+		value, err := strconv.ParseInt(fields[i], 10, 64)
+		if err != nil || value < 0 {
+			return nodeSettings{}, fmt.Errorf("invalid numeric node probe result")
+		}
+		values[i] = value
+	}
+	if fields[3] != "unlimited" {
+		if value, err := strconv.ParseInt(fields[3], 10, 64); err != nil || value < 0 {
+			return nodeSettings{}, fmt.Errorf("invalid nofile probe result")
+		}
+	}
+	if fields[4] != "0" && fields[4] != "1" {
+		return nodeSettings{}, fmt.Errorf("invalid swap probe result")
+	}
+	return nodeSettings{uid: values[0], gid: values[1], mapCount: values[2], nofile: fields[3], swap: fields[4] == "1"}, nil
+}
+
+func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component, automatic bool, contact string) {
+	var nodes corev1.NodeList
+	if err := probes.api.List(ctx, &nodes); err != nil {
+		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes (%s)", apiReason(err))
+		return
+	}
+	eligible := 0
+	for _, node := range nodes.Items {
+		if ctx.Err() != nil {
+			return
+		}
+		if !eligibleNode(c.template.Spec, node) {
+			continue
+		}
+		eligible++
+		check := c.name + " node " + node.Name
+		if hasHelper(c.template.Spec) {
+			r.checkHelperNode(check+" helper", node)
+		}
+		pod := c.probePod(nodeProbe)
+		pinNode(&pod.Spec, node.Name)
+		log, _, err := probes.runPod(ctx, pod)
+		if err != nil {
+			r.probeFailure(check, err, false)
+			continue
+		}
+		actual, err := parseNodeSettings(log)
+		if err != nil {
+			r.add(pending, check, "%v", err)
+			continue
+		}
+		r.checkBENodeSettings(c, check, actual, automatic, contact)
+	}
+	if eligible == 0 {
+		r.add(pending, c.name+" BE nodes", "no Ready schedulable nodes matched the Pod's node selection and tolerations")
+	}
+}
+
+func (r *report) checkHelperNode(check string, node corev1.Node) {
+	info := node.Status.NodeInfo
+	version, err := k8sversion.ParseSemantic(info.KubeletVersion)
+	switch {
+	case info.OperatingSystem != "" && info.OperatingSystem != "linux":
+		r.add(blocked, check, "the Workload Group helper requires Linux")
+	case info.ContainerRuntimeVersion != "" && !strings.HasPrefix(info.ContainerRuntimeVersion, "containerd://"):
+		r.add(blocked, check, "the Workload Group helper requires a containerd systemd scope")
+	case err == nil && version.LessThan(k8sversion.MustParseSemantic("1.29.0")):
+		r.add(blocked, check, "kubelet version predates supported restartable init sidecars")
+	default:
+		r.add(pending, check, "verify Linux cgroup v2 and the containerd systemd scope using the actual Workload Group helper")
+	}
+}
+
+func (r *report) checkBENodeSettings(c component, check string, actual nodeSettings, automatic bool, contact string) {
+	uid, gid := configuredRuntimeIDs(c.template.Spec)
+	wantUID, wantGID := ptr.Deref(uid, actual.uid), ptr.Deref(gid, actual.gid)
+	// The 4.1.5 Bash startup check rejects "unlimited" as well as low numeric limits.
+	image := c.template.Spec.Containers[0].Image
+	_, tag := splitImageTag(image)
+	doris415 := tag == "be-4.1.5"
+	nofile, err := strconv.ParseInt(actual.nofile, 10, 64)
+	switch {
+	case actual.uid != wantUID || actual.gid != wantGID:
+		r.add(blocked, check, "the image ran as %d:%d, expected %d:%d", actual.uid, actual.gid, wantUID, wantGID)
+	case actual.nofile == "unlimited" && !doris415:
+		r.add(pending, check, "BE soft nofile=unlimited; verify that the image startup script accepts this value")
+	case err != nil || nofile < resource.MinBEOpenFiles:
+		r.add(blocked, check, "BE soft nofile=%s; ask %s to set a numeric limit of at least %d", actual.nofile, contact, resource.MinBEOpenFiles)
+	case !automatic && (actual.swap || actual.mapCount < resource.MinBEMapCount):
+		r.add(blocked, check, "vm.max_map_count=%d, swap active=%t; ask %s to set map count to at least %d and disable swap", actual.mapCount, actual.swap, contact, resource.MinBEMapCount)
+	case actual.swap:
+		r.add(pending, check, "swap is active; verify default-init can disable it or ask %s to prepare the node", contact)
+	case actual.mapCount < resource.MinBEMapCount:
+		r.add(advice, check, "vm.max_map_count=%d; root default-init needs to raise it to %d before BE starts", actual.mapCount, resource.MinBEMapCount)
+	default:
+		r.add(passed, check, "uid:gid=%d:%d vm.max_map_count=%d nofile=%s swap=off", actual.uid, actual.gid, actual.mapCount, actual.nofile)
+	}
+}
+
+func eligibleNode(pod corev1.PodSpec, node corev1.Node) bool {
+	if node.Spec.Unschedulable || !labels.SelectorFromSet(pod.NodeSelector).Matches(labels.Set(node.Labels)) {
+		return false
+	}
+	ready := false
+	for _, condition := range node.Status.Conditions {
+		if condition.Type == corev1.NodeReady {
+			ready = condition.Status == corev1.ConditionTrue
+		}
+	}
+	if !ready {
+		return false
+	}
+	for _, taint := range node.Spec.Taints {
+		if taint.Effect != corev1.TaintEffectNoSchedule && taint.Effect != corev1.TaintEffectNoExecute {
+			continue
+		}
+		tolerated := false
+		for _, toleration := range pod.Tolerations {
+			tolerated = tolerated || toleration.ToleratesTaint(&taint)
+		}
+		if !tolerated {
+			return false
+		}
+	}
+	if pod.Affinity == nil || pod.Affinity.NodeAffinity == nil || pod.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution == nil {
+		return true
+	}
+	for _, term := range pod.Affinity.NodeAffinity.RequiredDuringSchedulingIgnoredDuringExecution.NodeSelectorTerms {
+		if len(term.MatchExpressions)+len(term.MatchFields) > 0 &&
+			matchRequirements(term.MatchExpressions, labels.Set(node.Labels)) &&
+			matchRequirements(term.MatchFields, labels.Set{"metadata.name": node.Name}) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchRequirements(requirements []corev1.NodeSelectorRequirement, values labels.Set) bool {
+	ops := map[corev1.NodeSelectorOperator]selection.Operator{
+		corev1.NodeSelectorOpIn: selection.In, corev1.NodeSelectorOpNotIn: selection.NotIn,
+		corev1.NodeSelectorOpExists: selection.Exists, corev1.NodeSelectorOpDoesNotExist: selection.DoesNotExist,
+		corev1.NodeSelectorOpGt: selection.GreaterThan, corev1.NodeSelectorOpLt: selection.LessThan,
+	}
+	for _, req := range requirements {
+		selector, err := labels.NewRequirement(req.Key, ops[req.Operator], req.Values)
+		if err != nil || !selector.Matches(values) {
+			return false
+		}
+	}
+	return true
+}
+
+func (c component) probePod(script string, args ...string) *corev1.Pod {
+	original := c.template.Spec
+	main := original.Containers[0]
+	main.Name = "probe"
+	main.Command = append([]string{"/bin/sh", "-ec", script, "doris-preflight"}, args...)
+	main.Args, main.Env, main.EnvFrom, main.VolumeMounts = nil, nil, nil, nil
+	main.Lifecycle, main.LivenessProbe, main.ReadinessProbe, main.StartupProbe = nil, nil, nil, nil
+	// Keep CPU and memory requests/limits for admission quotas and to match
+	// the production process environment. Discard devices and other extensions.
+	for _, list := range []*corev1.ResourceList{&main.Resources.Requests, &main.Resources.Limits} {
+		original := *list
+		*list = nil
+		for _, resource := range []corev1.ResourceName{corev1.ResourceCPU, corev1.ResourceMemory, corev1.ResourceEphemeralStorage} {
+			if value, ok := original[resource]; ok {
+				if *list == nil {
+					*list = corev1.ResourceList{}
+				}
+				(*list)[resource] = value
+			}
+		}
+	}
+	main.Resources.Claims = nil
+	main.SecurityContext = main.SecurityContext.DeepCopy()
+	if main.SecurityContext == nil {
+		main.SecurityContext = &corev1.SecurityContext{}
+	}
+	main.SecurityContext.Privileged = ptr.To(false)
+	main.SecurityContext.AllowPrivilegeEscalation = ptr.To(false)
+	main.SecurityContext.Capabilities = &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		GenerateName: "doris-preflight-", Namespace: c.namespace,
+		Labels: map[string]string{"app.kubernetes.io/name": "doris-preflight"},
+	}, Spec: corev1.PodSpec{
+		Containers: []corev1.Container{main}, RestartPolicy: corev1.RestartPolicyNever,
+		SecurityContext: original.SecurityContext, ImagePullSecrets: original.ImagePullSecrets,
+		ServiceAccountName: original.ServiceAccountName, AutomountServiceAccountToken: ptr.To(false),
+		NodeSelector: original.NodeSelector, Tolerations: original.Tolerations, HostAliases: original.HostAliases,
+	}}
+	if original.Affinity != nil {
+		pod.Spec.Affinity = &corev1.Affinity{NodeAffinity: original.Affinity.NodeAffinity.DeepCopy()}
+	}
+	return pod
+}
+
+func pinNode(spec *corev1.PodSpec, node string) {
+	spec.Affinity = &corev1.Affinity{NodeAffinity: &corev1.NodeAffinity{
+		RequiredDuringSchedulingIgnoredDuringExecution: &corev1.NodeSelector{
+			NodeSelectorTerms: []corev1.NodeSelectorTerm{{MatchFields: []corev1.NodeSelectorRequirement{
+				{Key: "metadata.name", Operator: corev1.NodeSelectorOpIn, Values: []string{node}},
+			}}},
+		},
+	}}
+}
+
+func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node string, err error) {
+	err = p.withProbePod(ctx, pod, "probe", func(observed *corev1.Pod, status corev1.ContainerStatus) error {
+		logs, err := p.kube.CoreV1().Pods(observed.Namespace).GetLogs(observed.Name,
+			&corev1.PodLogOptions{Container: status.Name, LimitBytes: ptr.To(int64(4096))}).DoRaw(ctx)
+		if err != nil {
+			return fmt.Errorf("read probe output (%s)", apiReason(err))
+		}
+		output, node = string(logs), observed.Spec.NodeName
+		return nil
+	})
+	return output, node, err
+}
+
+func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, container string, complete func(*corev1.Pod, corev1.ContainerStatus) error) (err error) {
+	pod.Spec.ActiveDeadlineSeconds = ptr.To(int64(p.timeout.Seconds()) + 5)
+	if err = p.create(ctx, pod); err != nil {
+		return err
+	}
+	owned := pod.DeepCopy()
+	defer func() { err = errors.Join(err, p.cleanup(ctx, owned)) }()
+	err = wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true, func(ctx context.Context) (bool, error) {
+		if err := p.api.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
+			return false, fmt.Errorf("read probe Pod (%s)", apiReason(err))
+		}
+		if pod.UID != owned.UID {
+			return false, fmt.Errorf("probe Pod was replaced")
+		}
+		for _, s := range pod.Status.ContainerStatuses {
+			if s.Name == container && s.State.Terminated != nil {
+				if s.State.Terminated.ExitCode != 0 {
+					return false, probeExitError(s.State.Terminated.ExitCode)
+				}
+				return true, complete(pod, s)
+			}
+		}
+		if pod.Status.Phase == corev1.PodFailed {
+			return false, fmt.Errorf("Pod failed: %s", probeState(pod))
+		}
+		return false, nil
+	})
+	if err != nil {
+		return fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod))
+	}
+	return nil
+}
+
+func probeState(pod *corev1.Pod) string {
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse {
+			return condition.Reason
+		}
+	}
+	for _, s := range pod.Status.ContainerStatuses {
+		if s.Name == "probe" && s.State.Waiting != nil {
+			return s.State.Waiting.Reason
+		}
+	}
+	return string(pod.Status.Phase) + " " + pod.Status.Reason
+}
+
+type probeExitError int32
+
+func (e probeExitError) Error() string { return fmt.Sprintf("probe exited %d", e) }
+
+type cleanupError struct{ error }
+
+const probeRunLabel = "doris.apache.org/preflight-run"
+
+func (p probeRunner) create(ctx context.Context, object client.Object) error {
+	name := "doris-preflight-" + string(uuid.NewUUID())
+	object.SetName(name)
+	object.SetGenerateName("")
+	labels := object.GetLabels()
+	if labels == nil {
+		labels = make(map[string]string)
+	}
+	labels[probeRunLabel] = name
+	object.SetLabels(labels)
+	if err := p.api.Create(ctx, object); err != nil {
+		createErr := fmt.Errorf("create disposable %T (%s)", object, apiReason(err))
+		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsAlreadyExists(err) {
+			return createErr
+		}
+		// A timed-out request may already have persisted the resource.
+		lookup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		found := object.DeepCopyObject().(client.Object)
+		if err := p.api.Get(lookup, client.ObjectKeyFromObject(object), found); err == nil && found.GetLabels()[probeRunLabel] == name {
+			return errors.Join(createErr, p.cleanup(ctx, found))
+		} else if err != nil && !apierrors.IsNotFound(err) {
+			return errors.Join(createErr, cleanupError{fmt.Errorf("could not verify cleanup for %s/%s (%s)", object.GetNamespace(), name, apiReason(err))})
+		}
+		return createErr
+	}
+	return nil
+}
+
+func (p probeRunner) cleanup(ctx context.Context, object client.Object) error {
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	defer cancel()
+	if object.GetUID() == "" || object.GetLabels()[probeRunLabel] != object.GetName() {
+		return cleanupError{fmt.Errorf("refusing to delete unverified disposable object %s/%s", object.GetNamespace(), object.GetName())}
+	}
+	if err := p.api.Delete(cleanup, object, client.Preconditions{UID: ptr.To(object.GetUID())}); client.IgnoreNotFound(err) != nil {
+		return cleanupError{fmt.Errorf("cleanup %T %s/%s (%s)", object, object.GetNamespace(), object.GetName(), apiReason(err))}
+	}
+	current := object.DeepCopyObject().(client.Object)
+	if err := wait.PollUntilContextTimeout(cleanup, 200*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+		if err := p.api.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
+			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
+		}
+		return current.GetUID() != object.GetUID(), nil
+	}); err != nil {
+		return cleanupError{fmt.Errorf("could not confirm deletion of %T %s/%s (%s)", object, object.GetNamespace(), object.GetName(), apiReason(err))}
+	}
+	return nil
+}
+
+func (r *report) probeFailure(check string, err error, confirmed bool) {
+	var cleanup cleanupError
+	if errors.As(err, &cleanup) || confirmed {
+		r.add(blocked, check, "%v", err)
+		return
+	}
+	r.add(pending, check, "%v", err)
+}

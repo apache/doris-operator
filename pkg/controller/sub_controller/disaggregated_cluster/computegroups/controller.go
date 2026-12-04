@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"regexp"
 	"strconv"
 	"strings"
@@ -153,8 +154,14 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
 	cvs := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.BE_RESOLVEKEY, cg.CommonSpec.ConfigMaps)
-	st := dcgs.NewStatefulset(ddc, cg, cvs)
-	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {
+	st, err := dcgs.RenderStatefulSet(ctx, ddc, cg, cvs)
+	if err != nil {
+		return nil, err
+	}
+	if err := runtimeuser.CheckHelperAdmission(ctx, dcgs.K8sclient, st); err != nil {
+		if dcgs.K8srecorder != nil {
+			dcgs.K8srecorder.Event(ddc, corev1.EventTypeWarning, "WorkloadGroupHelperBlocked", err.Error())
+		}
 		return nil, err
 	}
 	internalSvc := dcgs.newInternalService(ddc, cg, cvs)
@@ -944,4 +951,26 @@ func hasGracefulAction(sts *appv1.StatefulSet) bool {
 		return false
 	}
 	return sts.Annotations[gracefulActionAnnotation] != ""
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, cvs map[string]interface{}) (*appv1.StatefulSet, error) {
+	if cg.Replicas == nil {
+		cg.Replicas = resource.GetInt32Pointer(1)
+	}
+	st := dcgs.NewStatefulset(ddc, cg, cvs)
+	policy := runtimeuser.BackendPolicy{SystemInitMode: cg.SystemInitMode, SkipDefaultSystemInit: cg.SkipDefaultSystemInit,
+		LegacyWorkloadGroup: cg.EnableWorkloadGroup, EnableHelper: ddc.Spec.EnablePrivilegedHelper, Config: cvs}
+	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy, cg.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(dcgs.K8srecorder, ddc, err)
+		return nil, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err)
+	}
+	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {
+		return nil, err
+	}
+	if err := runtimeuser.AttachHelper(st, policy.EnableHelper); err != nil {
+		return nil, err
+	}
+	dcgs.useNewDefaultValuesInStatefulset(st)
+	return st, nil
 }

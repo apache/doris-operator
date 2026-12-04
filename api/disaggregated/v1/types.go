@@ -18,11 +18,17 @@
 package v1
 
 import (
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 type DorisDisaggregatedClusterSpec struct {
+	// EnablePrivilegedHelper delegates CPU cgroups to non-root BE, CN, and Compute
+	// processes through a privileged sidecar. SystemInitMode controls node initialization.
+	// +kubebuilder:default=false
+	EnablePrivilegedHelper bool `json:"enablePrivilegedHelper,omitempty"`
+
 	// RuntimeConfigPersistence preserves mutable configuration on an existing PVC.
 	// When omitted, new clusters enable it where safe storage exists; existing
 	// clusters keep their previous behavior until explicitly migrated.
@@ -83,6 +89,10 @@ type AdminUser struct {
 }
 
 type MetaService struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	CommonSpec `json:",inline"`
 	//specify the address of fdb that used by doris Compute-storage decoupled cluster.
 	FDB FDB `json:"fdb,omitempty"`
@@ -101,6 +111,10 @@ type NamespaceName struct {
 }
 
 type FeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
@@ -109,22 +123,27 @@ type FeSpec struct {
 
 // ComputeGroup describe the specification that a group of compute node.
 type ComputeGroup struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the unique identifier of compute group, first register in fe will use UniqueId as compute group name.
 	UniqueId string `json:"uniqueId"`
 
-	// EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-	// Default value is 'false'.
-	// Enabling it means that the container must be started in privileged mode.
-	// Please confirm whether the host machine and k8s cluster allow it.
-	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
+	// Enable legacy workload-group CPU control for root images.
+	// Non-root images use spec.enablePrivilegedHelper for CPU delegation.
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
 	CommonSpec `json:",inline"`
 
-	// SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-	// Default value is 'false'.
-	// Default System Init means that the container must be started in privileged mode.
-	// Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	// AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.

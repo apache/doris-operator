@@ -28,7 +28,14 @@ adminUser: {}
 
 
 # describe the ms specification for deploying.
+# Optional cluster policy fields. Leave null to use the Operator defaults.
+enablePrivilegedHelper: null
+runtimeConfigPersistence: null
+
 msSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
   fdb:
     # specify the fdb cluster deployed namespace.
@@ -57,6 +64,9 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
   # the electionNumber denotes the FE followers number.
   electionNumber: 3
   # the number of fe, the number contains the number of follower and observer.
@@ -108,7 +118,18 @@ computeGroupNames:
 - test-cg1
 
 # describe the compute group spec to deploy.
+# Optional per-group overrides keyed by uniqueId. Migration and security
+# contexts replace their entire value for that group.
+computeGroupOverrides: {}
+
 computeSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
+  enableWorkloadGroup: false
+  env: []
   replicas: 2
   image:
     repository: apache/doris

@@ -135,8 +135,10 @@ rules:
     resources:
       - configmaps
     verbs:
+      - create
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - ""
@@ -151,6 +153,7 @@ rules:
     resources:
       - pods
     verbs:
+      - create
       - get
       - list
       - watch

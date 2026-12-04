@@ -71,6 +71,7 @@ rules:
     verbs:
       - create
       - patch
+      - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -141,8 +142,10 @@ rules:
     resources:
       - configmaps
     verbs:
+      - create
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - ""
@@ -157,10 +160,18 @@ rules:
     resources:
       - pods
     verbs:
+      - create
       - get
       - list
       - watch
       - update
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+    verbs:
+      - create
   - apiGroups:
       - ""
     resources:

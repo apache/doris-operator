@@ -1,0 +1,232 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements. See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership. The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License. You may obtain a copy of the License at
+// http://www.apache.org/licenses/LICENSE-2.0
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND,
+// either express or implied. See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package runtimeuser
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+
+	"fmt"
+	"strings"
+
+	appsv1 "k8s.io/api/apps/v1"
+
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+)
+
+type identity struct {
+	UID int64 `json:"uid"`
+	GID int64 `json:"gid"`
+}
+
+func configuredIdentity(template *corev1.PodSpec, main corev1.Container) corev1.SecurityContext {
+	sc := main.SecurityContext.DeepCopy()
+	if sc == nil {
+		sc = &corev1.SecurityContext{}
+	}
+	if template.SecurityContext != nil {
+		if sc.RunAsUser == nil {
+			sc.RunAsUser = template.SecurityContext.RunAsUser
+		}
+		if sc.RunAsGroup == nil {
+			sc.RunAsGroup = template.SecurityContext.RunAsGroup
+		}
+		if sc.RunAsNonRoot == nil {
+			sc.RunAsNonRoot = template.SecurityContext.RunAsNonRoot
+		}
+	}
+	return *sc
+}
+
+func identityRequest(sc corev1.SecurityContext) string {
+	raw, _ := json.Marshal(struct {
+		UID     *int64 `json:"uid,omitempty"`
+		GID     *int64 `json:"gid,omitempty"`
+		NonRoot bool   `json:"nonRoot,omitempty"`
+	}{sc.RunAsUser, sc.RunAsGroup, ptr.Deref(sc.RunAsNonRoot, false)})
+	return string(raw)
+}
+
+type resolvedIdentity struct {
+	identity
+	image string
+}
+
+// ImageIdentityReader runs the same identity command in an isolated disposable
+// Pod for template previews. Normal reconciliation uses its owned probe Pod.
+type ImageIdentityReader interface {
+	ReadImageIdentity(context.Context, *corev1.Pod) (corev1.ContainerStatus, error)
+}
+
+// resolve runs only id in the target image, without storage or API credentials.
+// Kubelet resolves private images using the workload's pull secrets.
+func resolve(ctx context.Context, c client.Client, owner client.Object, template *corev1.PodSpec, main corev1.Container) (resolvedIdentity, error) {
+	configured := configuredIdentity(template, main)
+	sc := &configured
+	if sc.RunAsUser != nil && *sc.RunAsUser == 0 && ptr.Deref(sc.RunAsNonRoot, false) {
+		return resolvedIdentity{}, fmt.Errorf("runAsNonRoot conflicts with UID 0")
+	}
+	if sc.RunAsUser != nil && sc.RunAsGroup != nil {
+		return resolvedIdentity{identity: identity{*sc.RunAsUser, *sc.RunAsGroup}}, nil
+	}
+	sc.Privileged = ptr.To(false)
+	sc.AllowPrivilegeEscalation = ptr.To(false)
+	sc.Capabilities = &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}}
+	sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
+	key, _ := json.Marshal([]interface{}{owner.GetUID(), owner.GetGeneration(), main.Image, sc, template.ImagePullSecrets, template.NodeSelector, template.Tolerations, template.Affinity, template.ServiceAccountName, main.ImagePullPolicy})
+	digest := sha256.Sum256(key)
+	name := fmt.Sprintf("doris-image-user-%x", digest[:12])
+	probe := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace()}, Spec: corev1.PodSpec{
+		RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false),
+		ImagePullSecrets: template.ImagePullSecrets, ServiceAccountName: template.ServiceAccountName,
+		NodeSelector: template.NodeSelector, Tolerations: template.Tolerations, Affinity: probeAffinity(template),
+		Containers: []corev1.Container{{Name: "identity", Image: main.Image, ImagePullPolicy: main.ImagePullPolicy, SecurityContext: sc,
+			Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("16Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")}},
+			Command:   []string{"/bin/bash", "-ec", `printf '{"uid":%s,"gid":%s}\n' "$(id -u)" "$(id -g)" > /dev/termination-log`},
+		}},
+	}}
+	if reader, ok := c.(ImageIdentityReader); ok {
+		status, err := reader.ReadImageIdentity(ctx, &probe)
+		if err != nil {
+			return resolvedIdentity{}, err
+		}
+		return readIdentityStatus(status, sc)
+	}
+	var existing corev1.Pod
+	err := c.Get(ctx, client.ObjectKeyFromObject(&probe), &existing)
+	if apierrors.IsNotFound(err) {
+		if err := controllerutil.SetControllerReference(owner, &probe, c.Scheme()); err != nil {
+			return resolvedIdentity{}, err
+		}
+		if err := c.Create(ctx, &probe); err != nil && !apierrors.IsAlreadyExists(err) {
+			return resolvedIdentity{}, err
+		}
+		return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe %s", name)
+	}
+	if err != nil {
+		return resolvedIdentity{}, err
+	}
+	if !metav1.IsControlledBy(&existing, owner) {
+		return resolvedIdentity{}, fmt.Errorf("image probe %s is not owned by this cluster", name)
+	}
+	for _, status := range existing.Status.ContainerStatuses {
+		if status.Name == "identity" {
+			return readIdentityStatus(status, sc)
+		}
+	}
+	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe %s", name)
+}
+
+func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext) (resolvedIdentity, error) {
+	if t := status.State.Terminated; t != nil {
+		id, err := parseIdentity(t.Message)
+		if t.ExitCode != 0 || err != nil {
+			return resolvedIdentity{}, fmt.Errorf("image identity probe failed to produce a UID and GID")
+		}
+		if ptr.Deref(sc.RunAsUser, id.UID) != id.UID || ptr.Deref(sc.RunAsGroup, id.GID) != id.GID ||
+			(id.UID == 0 && ptr.Deref(sc.RunAsNonRoot, false)) {
+			return resolvedIdentity{}, fmt.Errorf("image identity probe contradicts the configured runtime user")
+		}
+		return resolvedIdentity{id, pullableImage(status.ImageID)}, nil
+	}
+	if w := status.State.Waiting; w != nil {
+		return resolvedIdentity{}, fmt.Errorf("image identity probe is waiting (%s)", w.Reason)
+	}
+	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe")
+}
+
+func probeAffinity(template *corev1.PodSpec) *corev1.Affinity {
+	if template.Affinity == nil {
+		return nil
+	}
+	return &corev1.Affinity{NodeAffinity: template.Affinity.NodeAffinity.DeepCopy()}
+}
+
+// pullableImage accepts an image reference with a repository and manifest digest.
+// A runtime's bare image config ID is insufficient to pull the same image.
+func pullableImage(id string) string {
+	if _, ref, found := strings.Cut(id, "://"); found {
+		id = ref
+	}
+	repository, digest, ok := strings.Cut(id, "@sha256:")
+	if !ok || repository == "" || len(digest) != 64 {
+		return ""
+	}
+	if _, err := hex.DecodeString(digest); err != nil {
+		return ""
+	}
+	return id
+}
+
+func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet, main corev1.Container) (string, error) {
+	if image := pullableImage(main.Image); image != "" {
+		return image, nil
+	}
+	if old.Spec.Selector == nil || old.UID == "" {
+		return "", fmt.Errorf("cannot identify running Pods for StatefulSet %s", old.Name)
+	}
+	selector, err := metav1.LabelSelectorAsSelector(old.Spec.Selector)
+	if err != nil {
+		return "", err
+	}
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(old.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return "", err
+	}
+	var image string
+	for _, pod := range pods.Items {
+		if !metav1.IsControlledBy(&pod, old) ||
+			(old.Status.UpdateRevision != "" && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != old.Status.UpdateRevision) {
+			continue
+		}
+		for _, status := range pod.Status.ContainerStatuses {
+			if status.Name != main.Name || status.ImageID == "" {
+				continue
+			}
+			candidate := pullableImage(status.ImageID)
+			if candidate == "" || (image != "" && image != candidate) {
+				return "", fmt.Errorf("existing Pods have ambiguous image digests for %s", main.Image)
+			}
+			image = candidate
+		}
+	}
+	if image == "" {
+		return "", fmt.Errorf("no pullable image digest observed for %s", main.Image)
+	}
+	return image, nil
+}
+
+func parseIdentity(raw string) (identity, error) {
+	var value struct {
+		UID *int64 `json:"uid"`
+		GID *int64 `json:"gid"`
+	}
+	if err := json.Unmarshal([]byte(raw), &value); err != nil {
+		return identity{}, err
+	}
+	if value.UID == nil || value.GID == nil || *value.UID < 0 || *value.GID < 0 {
+		return identity{}, fmt.Errorf("both numeric UID and GID are required")
+	}
+	return identity{*value.UID, *value.GID}, nil
+}
