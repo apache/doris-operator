@@ -169,6 +169,11 @@ func ParseDorisConfig(content []byte, dorisHome string, automaticEnv bool) (map[
 		return nil, err
 	}
 	settings := parser.AllSettings()
+	// The BE entrypoint exports only uppercase environment variable names.
+	// Viper normalizes keys and can consult the Operator's environment.
+	if value, ok := raw.Get(skipBEStartupCheckEnv); ok {
+		settings[skipBEStartupCheckEnv] = value
+	}
 	if _, scalar := settings["doris_home"].(string); scalar && dorisHome != "" {
 		if !hasHome {
 			// A synthetic property must not change existing configuration hashes.

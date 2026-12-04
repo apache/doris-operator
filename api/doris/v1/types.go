@@ -30,11 +30,8 @@ var (
 
 // DorisClusterSpec defines the desired state of DorisCluster
 type DorisClusterSpec struct {
-	// EnablePrivilegedHelper delegates CPU cgroups to the Doris process through a
-	// privileged sidecar and enables the existing root system initializer unless skipped.
-	// Doris itself is never made privileged by this switch.
-	// Root-owned PVC migration uses a separate, non-privileged init container and
-	// is automatic even when this switch is false.
+	// EnablePrivilegedHelper delegates CPU cgroups to non-root BE, CN, and Compute
+	// processes through a privileged sidecar. SystemInitMode controls node initialization.
 	// +kubebuilder:default=false
 	EnablePrivilegedHelper bool `json:"enablePrivilegedHelper,omitempty"`
 
@@ -130,8 +127,14 @@ type BeSpec struct {
 	// Non-root images use spec.enablePrivilegedHelper for CPU delegation.
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
-	// Skip the default system initializer for this component.
-	// For non-root images the initializer also requires enablePrivilegedHelper.
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	//EnableFeAffinity schedule the be pod on the hosts that have fe pod. when in test situation or have 3 fe and 3 be nodes, and wants one fe and one be in same host.
@@ -168,6 +171,14 @@ type CnSpec struct {
 	//the foundation spec for creating cn software services.
 	BaseSpec `json:",inline"`
 
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	//AutoScalingPolicy auto scaling strategy

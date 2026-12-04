@@ -19,6 +19,8 @@ package be
 
 import (
 	"context"
+	"fmt"
+
 	"github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -102,13 +104,15 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	}
 
 	st := be.buildBEStatefulSet(dcr, config)
-	if err := runtimeuser.PrepareWithWorkloadGroup(ctx, be.K8sclient, dcr, &st, dcr.Spec.EnablePrivilegedHelper, dcr.Spec.BeSpec.EnableWorkloadGroup); err != nil {
-		return err
+	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
+		LegacyWorkloadGroup: beSpec.EnableWorkloadGroup, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
+	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy); err != nil {
+		return fmt.Errorf("spec.beSpec: %w", err)
 	}
 	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {
 		return err
 	}
-	if err := runtimeuser.AttachHelper(&st, dcr.Spec.EnablePrivilegedHelper); err != nil {
+	if err := runtimeuser.AttachHelper(&st, policy.EnableHelper); err != nil {
 		return err
 	}
 	if !be.PrepareReconcileResources(ctx, dcr, v1.Component_BE) {

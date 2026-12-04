@@ -19,6 +19,7 @@ package cn
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -107,10 +108,12 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	}
 
 	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
-	if err := runtimeuser.Prepare(ctx, cn.K8sclient, dcr, &cnStatefulSet, dcr.Spec.EnablePrivilegedHelper); err != nil {
-		return err
+	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
+		LegacyWorkloadGroup: false, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
+	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy); err != nil {
+		return fmt.Errorf("spec.cnSpec: %w", err)
 	}
-	if err := runtimeuser.AttachHelper(&cnStatefulSet, dcr.Spec.EnablePrivilegedHelper); err != nil {
+	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.EnableHelper); err != nil {
 		return err
 	}
 	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {

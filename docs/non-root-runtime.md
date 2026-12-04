@@ -23,9 +23,11 @@ and are rejected rather than silently rewriting existing data.
 | Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. The helper switch can stay false. |
 | Non-root to non-root, same UID/GID | Change image references | Reuse permissions and check access; no repeated full-tree repair on subsequent image upgrades. |
 
-Installing this Operator version also reconciles the security settings of
-existing StatefulSets and can trigger a rolling Pod replacement before an image
-change. Plan the Operator upgrade accordingly.
+Upgrade the Operator before changing the workload image. The existing
+StatefulSet supplies the image, startup settings, and configured identity for
+components whose runtime settings stay the same. This adoption path can use
+running workloads whose old image can no longer be pulled. Normal changes to
+the Pod template may still replace Pods.
 
 Use immutable tags or digests. For images without a fully specified runtime
 UID/GID, the Operator runs a short image-identity Pod, using the workload's pull
@@ -33,10 +35,15 @@ secrets, service account name, node selector and tolerations. It executes `id`,
 mounts no data or API token, drops all capabilities, and stores the numeric user
 in its termination message. Owned probe Pods are reused and removed by garbage
 collection when the CR is deleted. The Operator service account needs `create`
-on Pods in addition to its existing read permissions. The actual registry image
-user is not inferred from the tag or version number. Multi-architecture images
-must use the same UID/GID on each platform. In namespaces enforcing Restricted
-Pod Security, explicitly configure the numeric UID/GID using the existing
+on Pods in addition to its existing read permissions. For an upgrade, the previous identity comes from the recorded runtime user,
+explicit settings, or a probe of the image digest observed on existing Pods.
+A root-to-non-root migration that probes the target image keeps the resolved
+digest for the rollout and its retries. Images scheduled on multiple
+architectures must use the same UID/GID on each platform. Set an image index
+digest or configure both numeric IDs for those workloads because the kubelet
+may report a digest specific to the probe node's architecture.
+
+In namespaces enforcing Restricted Pod Security, configure numeric UID/GID in the existing
 container security context to avoid identity probes whose user is not yet known
 to admission. Automatic root-owned volume repair still needs a policy exception
 or storage administrator preparation.
@@ -113,7 +120,9 @@ that affect this startup value require a Pod restart.
 The helper configures `doris_cgroup_cpu_path=/doris-helper/cgroup`; do not override
 this path in persistent/custom BE configuration when using this mode. For non-root
 images, use the new switch for OS-level CPU control. Root BE and compute containers
-retain the existing `enableWorkloadGroup` behavior when the helper is disabled.
+retain the existing `enableWorkloadGroup` behavior regardless of the helper
+switch. Disable the component's legacy `enableWorkloadGroup` setting when
+switching it to a non-root image.
 Disabling the helper removes the helper and
 its host mounts through a rolling Pod replacement. Other WG functions that do
 not require OS CPU delegation remain Doris functionality.
@@ -124,15 +133,13 @@ unsupported hierarchy fails initialization instead of creating an unconstrained
 cgroup elsewhere. The helper is trusted privileged infrastructure and must only
 run images trusted by the cluster administrator.
 
-With the switch enabled, the existing `default-init` also runs as root to prepare
-`vm.max_map_count` and swap settings, preserving the former system initialization
-behavior. Active swap files must be accessible from that initializer; host-only
-swap paths must be disabled on the node by the administrator. Privilege does not
-make a host filesystem path appear in a container. The initializer skips
-`swapoff -a` when no swap is active. The existing `skipDefaultSystemInit` still
-skips that step when explicitly requested. For non-root images with the switch disabled no privileged system initializer is injected;
-prepare required node settings externally. User-supplied privileged initializers
-are rejected for non-root images while the switch is false. With a root image and the default switch value, existing initializer and workload-group settings continue to apply.
+BE, CN, and Compute use `systemInitMode` to select node initialization.
+`Operator` runs `default-init` with root privileges. `NodePrepared` uses
+administrator-prepared nodes and retains BE startup checks. When the field is
+omitted, the resolved non-root identity selects `NodePrepared`, and root
+components follow the legacy policy. Setting `skipDefaultSystemInit: true`
+retains the historical opt-out and conflicts with either explicit mode.
+The helper switch controls CPU delegation independently.
 
 ## CPU and memory accounting
 

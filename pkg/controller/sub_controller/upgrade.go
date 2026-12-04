@@ -27,6 +27,7 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -98,7 +99,7 @@ func CheckFrontendUpgrade(ctx context.Context, reader client.Reader, obj client.
 		}
 		return err
 	}
-	if mainContainerImage(fe.Spec.Template.Spec.Containers, feContainer) == feImage {
+	if runtimeuser.MatchesRequestedImage(&fe, mainContainerImage(fe.Spec.Template.Spec.Containers, feContainer), feImage) {
 		return nil
 	}
 	for _, target := range targets {
@@ -120,7 +121,8 @@ func checkBackendUpgrade(ctx context.Context, reader client.Reader, namespace st
 		}
 		return err
 	}
-	if !sts.DeletionTimestamp.IsZero() || mainContainerImage(sts.Spec.Template.Spec.Containers, target.container) != target.image {
+	image := mainContainerImage(sts.Spec.Template.Spec.Containers, target.container)
+	if !sts.DeletionTimestamp.IsZero() || !runtimeuser.MatchesRequestedImage(&sts, image, target.image) {
 		return wait("StatefulSet has not applied the desired image")
 	}
 	replicas := int32(1)
@@ -161,7 +163,7 @@ func checkBackendUpgrade(ctx context.Context, reader client.Reader, namespace st
 		}
 		count++
 		if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning ||
-			mainContainerImage(pod.Spec.Containers, target.container) != target.image ||
+			mainContainerImage(pod.Spec.Containers, target.container) != image ||
 			sts.Status.UpdateRevision == "" || pod.Labels[appsv1.StatefulSetRevisionLabel] != sts.Status.UpdateRevision {
 			return wait("Pod " + pod.Name + " has not reached the desired image and revision")
 		}

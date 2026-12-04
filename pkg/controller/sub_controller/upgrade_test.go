@@ -20,6 +20,7 @@ package sub_controller
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -118,6 +119,16 @@ func TestFrontendUpgradeSafety(t *testing.T) {
 		}, true},
 		{"malformed graceful action", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
 			be.Annotations = map[string]string{"doris.disaggregated.cluster/graceful-action": "invalid"}
+		}, false},
+		{"pinned migration image matches the requested backend tag", func(fe, be *appsv1.StatefulSet, pod *corev1.Pod) {
+			be.Spec.Template.Annotations = map[string]string{"doris.apache.org/requested-image": be.Spec.Template.Spec.Containers[0].Image}
+			digest := "registry.example/be@sha256:" + strings.Repeat("a", 64)
+			be.Spec.Template.Spec.Containers[0].Image = digest
+			pod.Spec.Containers[0].Image = digest
+		}, true},
+		{"old Pod does not satisfy a pinned backend revision", func(fe, be *appsv1.StatefulSet, pod *corev1.Pod) {
+			be.Spec.Template.Annotations = map[string]string{"doris.apache.org/requested-image": be.Spec.Template.Spec.Containers[0].Image}
+			be.Spec.Template.Spec.Containers[0].Image = "registry.example/be@sha256:" + strings.Repeat("a", 64)
 		}, false},
 		{"sidecar order does not affect main image comparison", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
 			p.Spec.Containers = append([]corev1.Container{{Name: "sidecar", Image: "sidecar"}}, p.Spec.Containers...)

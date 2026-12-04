@@ -50,6 +50,9 @@ func AttachHelper(st *appsv1.StatefulSet, enabled bool) error {
 	if main.Name != "be" && main.Name != "compute" && main.Name != "cn" {
 		return nil
 	}
+	if main.SecurityContext == nil || ptr.Deref(main.SecurityContext.RunAsUser, 0) == 0 {
+		return nil
+	}
 	for _, v := range p.Volumes {
 		if v.Name == "doris-helper" || v.Name == "doris-helper-config" || v.Name == "doris-host-cgroup" {
 			return fmt.Errorf("volume name %s is reserved", v.Name)

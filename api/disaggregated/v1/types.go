@@ -23,11 +23,8 @@ import (
 )
 
 type DorisDisaggregatedClusterSpec struct {
-	// EnablePrivilegedHelper delegates CPU cgroups to the Doris process through a
-	// privileged sidecar and enables the existing root system initializer unless skipped.
-	// Doris itself is never made privileged by this switch.
-	// Root-owned PVC migration uses a separate, non-privileged init container and
-	// is automatic even when this switch is false.
+	// EnablePrivilegedHelper delegates CPU cgroups to non-root BE, CN, and Compute
+	// processes through a privileged sidecar. SystemInitMode controls node initialization.
 	// +kubebuilder:default=false
 	EnablePrivilegedHelper bool `json:"enablePrivilegedHelper,omitempty"`
 
@@ -126,8 +123,14 @@ type ComputeGroup struct {
 
 	CommonSpec `json:",inline"`
 
-	// Skip the default system initializer for this component.
-	// For non-root images the initializer also requires enablePrivilegedHelper.
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	// AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.

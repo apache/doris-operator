@@ -141,16 +141,13 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 	}
 
 	st := fc.buildFEStatefulSet(cluster, config)
-	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st, cluster.Spec.EnablePrivilegedHelper); err != nil {
+	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st); err != nil {
 		return err
 	}
 	if err := feheap.Prepare(cluster, &st); err != nil {
 		return err
 	}
 	if err := runtimeconfig.Prepare(ctx, fc.K8sclient, fc.K8srecorder, cluster, &st, config); err != nil {
-		return err
-	}
-	if err := runtimeuser.AttachHelper(&st, cluster.Spec.EnablePrivilegedHelper); err != nil {
 		return err
 	}
 	if err = k8s.ApplyStatefulSet(ctx, fc.K8sclient, &st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {

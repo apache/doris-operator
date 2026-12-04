@@ -91,16 +91,13 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	svc := dfc.newService(ddc, confMap)
 
 	st := dfc.NewStatefulset(ddc, confMap)
-	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.EnablePrivilegedHelper); err != nil {
+	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st); err != nil {
 		return err
 	}
 	if err := feheap.Prepare(ddc, st); err != nil {
 		return err
 	}
 	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
-		return err
-	}
-	if err := runtimeuser.AttachHelper(st, ddc.Spec.EnablePrivilegedHelper); err != nil {
 		return err
 	}
 	//initial fe status on start. in resource process step, may be use the status record the process.
