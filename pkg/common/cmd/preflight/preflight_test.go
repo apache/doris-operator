@@ -215,11 +215,11 @@ func TestPreflightRecognizesReleasedOperatorTag(t *testing.T) {
 }
 
 func TestPreflightNodeSettingsAndAffinity(t *testing.T) {
-	settings, err := parseNodeSettings("10001\n10001\n2000000\nunlimited\n0\n")
-	if err != nil || settings.swap || settings.nofile != "unlimited" || settings.mapCount != resource.MinBEMapCount {
+	settings, err := parseNodeSettings("10001\n10001\n2000000\nunlimited\n0\nv2-cpu\n")
+	if err != nil || settings.swap || settings.nofile != "unlimited" || settings.mapCount != resource.MinBEMapCount || settings.cgroup != "v2-cpu" {
 		t.Fatalf("unexpected parse result %+v, %v", settings, err)
 	}
-	for _, output := range []string{"10001 10001 2000000 60000", "10001 10001 2000000 bad 0", "10001 10001 2000000 60000 bad"} {
+	for _, output := range []string{"10001 10001 2000000 60000 0", "10001 10001 2000000 bad 0 v2", "10001 10001 2000000 60000 bad v2", "10001 10001 2000000 60000 0 hybrid"} {
 		if _, err := parseNodeSettings(output); err == nil {
 			t.Fatalf("accepted incomplete node evidence %q", output)
 		}
@@ -246,5 +246,61 @@ func TestPreflightJSONAndUnknownResults(t *testing.T) {
 	}
 	if endpoint, err := normalizedEndpoint("https://example.net/my/path"); err != nil || endpoint != "example.net:443" {
 		t.Fatalf("unexpected storage endpoint: %s, %v", endpoint, err)
+	}
+}
+
+func TestPreflightHelperNodeCgroup(t *testing.T) {
+	node := corev1.Node{Status: corev1.NodeStatus{NodeInfo: corev1.NodeSystemInfo{
+		OperatingSystem: "linux", ContainerRuntimeVersion: "containerd://1.7.24", KubeletVersion: "v1.30.4"}}}
+	for cgroup, want := range map[string]string{"v1": blocked, "v2": blocked, "v2-cpu": pending, "": pending} {
+		var results report
+		results.checkHelperNode("node helper", node, cgroup)
+		if len(results) != 1 || results[0].Status != want {
+			t.Fatalf("cgroup %q: %+v", cgroup, results)
+		}
+	}
+}
+
+func TestPreflightReportsWorkloadGroupHelperForNonRootCN(t *testing.T) {
+	ctx := context.Background()
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: demo, namespace: test}
+spec:
+  feSpec:
+    image: example/fe
+    securityContext: {runAsUser: 0, runAsGroup: 0}
+  cnSpec:
+    image: example/be:nonroot
+    replicas: 1
+    enableWorkloadGroup: true
+    securityContext: {runAsUser: 10001, runAsGroup: 10001}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := testTemplateClient(t)
+	components, _, err := buildComponents(ctx, api, m.object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cn := components[len(components)-1]
+	if cn.renderErr != nil {
+		t.Fatal(cn.renderErr)
+	}
+	main := cn.template.Spec.Containers[0]
+	if !hasHelper(cn.template.Spec) || ptr.Deref(main.SecurityContext.Privileged, false) ||
+		!slices.Contains(main.Env, corev1.EnvVar{Name: resource.ENABLE_WORKLOAD_GROUP, Value: "false"}) {
+		t.Fatalf("non-root CN Workload Group did not use the helper: %+v", cn.template.Spec)
+	}
+	var results report
+	results.checkComponent(ctx, probeRunner{api: api}, cn, false, false, false, "the administrator")
+	var helper, nodes bool
+	for _, result := range results {
+		helper = helper || result.Status == advice && result.Check == "spec.cnSpec Workload Group" && strings.Contains(result.Message, "cgroup v2")
+		nodes = nodes || result.Status == pending && result.Check == "spec.cnSpec BE nodes" && strings.Contains(result.Message, "cgroup v2 and the CPU controller")
+	}
+	if !helper || !nodes {
+		t.Fatalf("missing helper requirements: %+v", results)
 	}
 }

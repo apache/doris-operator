@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -50,61 +51,57 @@ func TestHelperTemplateMatrix(t *testing.T) {
 			for _, uid := range []int64{0, 10001} {
 				for _, mode := range []string{"", resource.SystemInitOperator, resource.SystemInitNodePrepared} {
 					for _, skip := range []bool{false, true} {
-						for _, enable := range []bool{false, true} {
-							for _, legacy := range []bool{false, true} {
-								if legacy && component == "cn" {
-									continue
-								}
-								for _, migration := range []string{"", migrationAuto, migrationVerifyOnly} {
-									name := fmt.Sprintf("uid=%d,mode=%s,skip=%v,helper=%v,legacyWG=%v,migration=%s", uid, mode, skip, enable, legacy, migration)
-									t.Run(name, func(t *testing.T) {
-										owner, st, c := fixture(t, uid)
-										pod := &st.Spec.Template.Spec
-										main := &pod.Containers[0]
-										main.Name = component
-										pod.InitContainers = append(pod.InitContainers, corev1.Container{Name: "custom-init"})
-										var policy BackendPolicy
-										policy.SkipDefaultSystemInit, policy.EnableHelper, policy.LegacyWorkloadGroup = skip, enable, legacy
-										if mode != "" {
-											policy.SystemInitMode = &mode
+						for _, workloadGroup := range []bool{false, true} {
+							for _, migration := range []string{"", migrationAuto, migrationVerifyOnly} {
+								name := fmt.Sprintf("uid=%d,mode=%s,skip=%v,workloadGroup=%v,migration=%s", uid, mode, skip, workloadGroup, migration)
+								t.Run(name, func(t *testing.T) {
+									owner, st, c := fixture(t, uid)
+									pod := &st.Spec.Template.Spec
+									main := &pod.Containers[0]
+									main.Name = component
+									pod.InitContainers = append(pod.InitContainers, corev1.Container{Name: "custom-init"})
+									policy := BackendPolicy{SkipDefaultSystemInit: skip, WorkloadGroup: workloadGroup}
+									if mode != "" {
+										policy.SystemInitMode = &mode
+									}
+									var request *dorisv1.VolumePermissionMigration
+									if migration != "" {
+										request = &dorisv1.VolumePermissionMigration{Mode: &migration}
+									}
+									err := PrepareBackend(ctx, c, owner, st, policy, request)
+									if skip && mode != "" {
+										if err == nil {
+											t.Fatal("accepted conflicting startup settings")
 										}
-										var request *dorisv1.VolumePermissionMigration
-										if migration != "" {
-											request = &dorisv1.VolumePermissionMigration{Mode: &migration}
+										return
+									}
+									if err != nil {
+										t.Fatal(err)
+									}
+									if err := AttachHelper(st, policy.WorkloadGroup); err != nil {
+										t.Fatal(err)
+									}
+									// The resolved identity, not a separate switch, selects
+									// the Workload Group mechanism.
+									wantHelper := uid != 0 && workloadGroup
+									wantDefaultInit := !skip && (mode == resource.SystemInitOperator || (mode == "" && uid == 0))
+									if hasInit(st, helperName) != wantHelper || hasInit(st, "default-init") != wantDefaultInit || !hasInit(st, "custom-init") {
+										t.Fatal("workload-group helper changed the node init or custom init policy")
+									}
+									if ptr.Deref(main.SecurityContext.Privileged, false) != (uid == 0 && workloadGroup) {
+										t.Fatal("wrong main container privilege")
+									}
+									if got := slices.ContainsFunc(main.Env, func(e corev1.EnvVar) bool { return e.Name == "SKIP_CHECK_ULIMIT" && e.Value == "true" }); got != skip {
+										t.Fatal("unexpected change to legacy BE startup check")
+									}
+									if wantHelper {
+										if ptr.Deref(findHelper(pod).RestartPolicy, "") != corev1.ContainerRestartPolicyAlways ||
+											!ptr.Deref(pod.ShareProcessNamespace, false) ||
+											pod.NodeSelector[corev1.LabelOSStable] != string(corev1.Linux) {
+											t.Fatal("missing native sidecar or Linux process namespace")
 										}
-										err := PrepareBackend(ctx, c, owner, st, policy, request)
-										if (skip && mode != "") || (uid != 0 && legacy) {
-											if err == nil {
-												t.Fatal("accepted conflicting startup settings")
-											}
-											return
-										}
-										if err != nil {
-											t.Fatal(err)
-										}
-										if err := AttachHelper(st, enable); err != nil {
-											t.Fatal(err)
-										}
-										wantHelper := uid != 0 && enable
-										wantDefaultInit := !skip && (mode == resource.SystemInitOperator || (mode == "" && uid == 0))
-										if hasInit(st, helperName) != wantHelper || hasInit(st, "default-init") != wantDefaultInit || !hasInit(st, "custom-init") {
-											t.Fatal("workload-group helper changed the node init or custom init policy")
-										}
-										if ptr.Deref(main.SecurityContext.Privileged, false) != (uid == 0 && legacy) {
-											t.Fatal("wrong main container privilege")
-										}
-										if got := slices.ContainsFunc(main.Env, func(e corev1.EnvVar) bool { return e.Name == "SKIP_CHECK_ULIMIT" && e.Value == "true" }); got != skip {
-											t.Fatal("unexpected change to legacy BE startup check")
-										}
-										if wantHelper {
-											if ptr.Deref(findHelper(pod).RestartPolicy, "") != corev1.ContainerRestartPolicyAlways ||
-												!ptr.Deref(pod.ShareProcessNamespace, false) ||
-												pod.NodeSelector[corev1.LabelOSStable] != string(corev1.Linux) {
-												t.Fatal("missing native sidecar or Linux process namespace")
-											}
-										}
-									})
-								}
+									}
+								})
 							}
 						}
 					}
@@ -120,7 +117,7 @@ func TestHelperDisableAndAdoptMixedRoot(t *testing.T) {
 	desired := prepared.DeepCopy()
 	userSelector := map[string]string{"pool": "data"}
 	prepared.Spec.Template.Spec.NodeSelector = userSelector
-	if err := PrepareBackend(ctx, c, owner, prepared, BackendPolicy{EnableHelper: true}, nil); err != nil {
+	if err := PrepareBackend(ctx, c, owner, prepared, BackendPolicy{WorkloadGroup: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := AttachHelper(prepared, true); err != nil {
@@ -156,7 +153,7 @@ func TestHelperDisableAndAdoptMixedRoot(t *testing.T) {
 	}
 
 	// Another component with no readable legacy registry image should
-	// retain its root WG StatefulSet even with the cluster-wide opt-in.
+	// retain its root WG StatefulSet without an image probe.
 	root := desired.DeepCopy()
 	root.Name = "old-root-compute"
 	root.Spec.Template.Spec.Containers[0].Name = "compute"
@@ -170,14 +167,14 @@ func TestHelperDisableAndAdoptMixedRoot(t *testing.T) {
 	if err := c.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(ctx, c, owner, root, BackendPolicy{EnableHelper: true, LegacyWorkloadGroup: true}, nil); err != nil {
+	if err := PrepareBackend(ctx, c, owner, root, BackendPolicy{WorkloadGroup: true}, nil); err != nil {
 		t.Fatalf("legacy root adoption depended on an image probe: %v", err)
 	}
 	if err := AttachHelper(root, true); err != nil {
 		t.Fatal(err)
 	}
 	if hasInit(root, helperName) || !ptr.Deref(root.Spec.Template.Spec.Containers[0].SecurityContext.Privileged, false) {
-		t.Fatal("legacy root WG did not survive opting in another component")
+		t.Fatal("legacy root WG did not survive the helper on another component")
 	}
 }
 
@@ -212,7 +209,7 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 		}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			_, st, _ := fixture(t, 10001)
+			owner, st, _ := fixture(t, 10001)
 			scheme := runtime.NewScheme()
 			_ = corev1.AddToScheme(scheme)
 			_ = appsv1.AddToScheme(scheme)
@@ -235,11 +232,39 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 			if err := AttachHelper(st, true); err != nil {
 				t.Fatal(err)
 			}
-			err := CheckHelperAdmission(ctx, c, st)
+			recorder := record.NewFakeRecorder(2)
+			err := AdmitHelper(ctx, c, recorder, owner, st)
 			if !checked || test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
 				t.Fatalf("checked=%v, want %q, got %v", checked, test.want, err)
 			}
+			want := "Normal WorkloadGroupHelperAttached "
+			if test.want != "" {
+				want = "Warning WorkloadGroupHelperBlocked "
+			}
+			if len(recorder.Events) != 1 || !strings.HasPrefix(<-recorder.Events, want) {
+				t.Fatalf("want one %q event", want)
+			}
 		})
+	}
+}
+
+func TestHelperAdmissionSkipsUnchangedHelper(t *testing.T) {
+	ctx := context.Background()
+	owner, st, _ := fixture(t, 10001)
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(st.DeepCopy()).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			t.Fatal("checked admission again for a helper that is already rolled out")
+			return nil
+		}}).Build()
+	recorder := record.NewFakeRecorder(1)
+	if err := AdmitHelper(ctx, c, recorder, owner, st); err != nil || len(recorder.Events) != 0 {
+		t.Fatalf("rolled-out helper was reported again: %v, %d events", err, len(recorder.Events))
 	}
 }
 

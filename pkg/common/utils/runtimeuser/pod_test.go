@@ -20,6 +20,7 @@ package runtimeuser
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -154,7 +155,7 @@ func TestProbeUsesImageIdentity(t *testing.T) {
 }
 func TestHelperNeverElevatesMain(t *testing.T) {
 	owner, st, c := fixture(t, 10001)
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{EnableHelper: true}, nil); err != nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{WorkloadGroup: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := AttachHelper(st, true); err != nil {
@@ -184,7 +185,7 @@ func TestHelperPreservesSystemInitOptOut(t *testing.T) {
 	// value when skipDefaultSystemInit is explicitly enabled.
 	st.Spec.Template.Spec.InitContainers = nil
 	setEnv(&st.Spec.Template.Spec.Containers[0], "SKIP_CHECK_ULIMIT", "true")
-	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{EnableHelper: true, SkipDefaultSystemInit: true}, nil); err != nil {
+	if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{WorkloadGroup: true, SkipDefaultSystemInit: true}, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := AttachHelper(st, true); err != nil {
@@ -290,26 +291,47 @@ func TestInvalidRecordedIdentityCannotTriggerRepair(t *testing.T) {
 	}
 }
 
-func TestLegacyWorkloadGroupUsesResolvedIdentity(t *testing.T) {
-	for _, uid := range []int64{0, 10001} {
-		owner, st, c := fixture(t, uid)
-		err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{LegacyWorkloadGroup: true, EnableHelper: true}, nil)
-		if uid != 0 {
-			if err == nil || !strings.Contains(err.Error(), "enableWorkloadGroup requires a root") {
-				t.Fatalf("expected a conflict for uid %d, got %v", uid, err)
+func TestWorkloadGroupFollowsResolvedIdentity(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		uid      int64
+		existing bool
+	}{{"root", 0, false}, {"non-root", 10001, false}, {"root WG to non-root", 10001, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, st, c := fixture(t, tc.uid)
+			main := &st.Spec.Template.Spec.Containers[0]
+			setEnv(main, resource.ENABLE_WORKLOAD_GROUP, "true")
+			if tc.existing {
+				// The same enableWorkloadGroup value carries over the image change.
+				old := st.DeepCopy()
+				oldMain := &old.Spec.Template.Spec.Containers[0]
+				oldMain.Image = "be:old"
+				oldMain.SecurityContext = &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
+				enableLegacyWorkloadGroup(oldMain)
+				raw, _ := json.Marshal(identity{0, 0})
+				old.Spec.Template.Annotations = map[string]string{userAnnotation: string(raw)}
+				old.UID = "old-statefulset"
+				old.Status.UpdateRevision = "old"
+				if err := c.Create(context.Background(), old); err != nil {
+					t.Fatal(err)
+				}
+				createMountedClaim(t, c, old, "data", 0, "uid-old")
 			}
-			continue
-		}
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := AttachHelper(st, true); err != nil || hasInit(st, "doris-cgroup-helper") {
-			t.Fatalf("root workloads should keep legacy WG without a helper: %v", err)
-		}
-		privileged := ptr.Deref(st.Spec.Template.Spec.Containers[0].SecurityContext.Privileged, false)
-		if privileged != (uid == 0) || hasInit(st, "default-init") != (uid == 0) {
-			t.Fatalf("unexpected legacy security settings for uid %d", uid)
-		}
+			if err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{WorkloadGroup: true}, nil); err != nil {
+				t.Fatal(err)
+			}
+			if err := AttachHelper(st, true); err != nil {
+				t.Fatal(err)
+			}
+			nonRoot := tc.uid != 0
+			if hasInit(st, helperName) != nonRoot || ptr.Deref(main.SecurityContext.Privileged, false) == nonRoot ||
+				hasInit(st, "default-init") == nonRoot || hasInit(st, "migrate-volume-permissions") != tc.existing {
+				t.Fatalf("Workload Group did not follow uid %d: %+v", tc.uid, st.Spec.Template.Spec)
+			}
+			if nonRoot && !slices.Contains(main.Env, corev1.EnvVar{Name: resource.ENABLE_WORKLOAD_GROUP, Value: "false"}) {
+				t.Fatal("the non-root entrypoint would still create root-owned Workload Group cgroups")
+			}
+		})
 	}
 }
 
@@ -335,7 +357,7 @@ func TestAdoptLegacyStatefulSetWithoutPullingOldImage(t *testing.T) {
 			if name == "fe" {
 				err = Prepare(ctx, c, owner, st, nil)
 			} else {
-				err = PrepareBackend(ctx, c, owner, st, BackendPolicy{LegacyWorkloadGroup: true}, nil)
+				err = PrepareBackend(ctx, c, owner, st, BackendPolicy{WorkloadGroup: true}, nil)
 			}
 			if err != nil {
 				t.Fatal(err)

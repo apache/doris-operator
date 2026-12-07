@@ -27,16 +27,18 @@ Group CPU control for non-root Doris images. For BE node initialization
 The image supplies the process identity. Explicit existing
 `runAsUser`/`runAsGroup` settings take precedence over the image. Remove an
 explicit UID 0 override when switching to the image's non-root identity.
-`DorisCluster` and `DorisDisaggregatedCluster` add two settings:
+`DorisCluster` and `DorisDisaggregatedCluster` change two settings:
 
 - `volumePermissionMigration` on a component selects how its existing PVCs are
   prepared for a new identity. The default `Auto` repairs eligible dedicated
   PVCs only for a root-to-non-root change. Other UID/GID changes, such as one
   between two non-root images, are rejected rather than silently rewriting
   existing data. Declare them with `VerifyOnly` after preparing the storage.
-- `spec.enablePrivilegedHelper` delegates CPU control for non-root BE, CN, and
-  Compute. The default is `false`. The switch never changes the Doris process
-  to root or makes its container privileged.
+- `enableWorkloadGroup` on BE, CN, or a compute group keeps its meaning,
+  Workload Group CPU control, for both root and non-root images. A root
+  container still runs privileged. A non-root container stays unprivileged,
+  and the Operator adds the privileged CPU helper described below. CN gains
+  the same field. The default is `false`.
 
 ## Installation and upgrade
 
@@ -44,7 +46,7 @@ explicit UID 0 override when switching to the image's non-root identity.
 | --- | --- | --- |
 | New non-root cluster | Create the normal CR | Resolve the image user; set fsGroup; check writable PVC mounts as that user. No privileged or root repair container. |
 | Root image to root image | Change image references | Preserve the existing default initializer, explicit WG policy and runtime settings; no ownership migration. |
-| Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. The helper switch can stay false. |
+| Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. A component with `enableWorkloadGroup: true` replaces its privileged main container with the CPU helper. |
 | Non-root to non-root, same UID/GID | Change image references | Reuse permissions and check access; no repeated full-tree repair on subsequent image upgrades. |
 
 Upgrade the Operator before changing the workload image. The existing
@@ -146,17 +148,21 @@ container can bypass NFS `root_squash`, server-side ACLs, read-only exports, or
 admission policies. For a restricted export, the storage administrator must
 prepare the actual exported Doris directories on the server for the target
 numeric UID/GID (or equivalent ACLs), including existing files and parent
-traversal permissions. Keep `root_squash`; opening the helper switch does not
-solve this. Policies prohibiting every UID-0 container also prohibit automatic
+traversal permissions. Keep `root_squash`; the CPU helper does not solve
+this. Policies prohibiting every UID-0 container also prohibit automatic
 legacy ownership repair. Prepare storage externally in those environments.
 
 ## Privileged helper
 
-Set `enablePrivilegedHelper: true` to delegate CPU control for non-root BE,
-CN, and Compute. The Operator uses a restartable init sidecar
-(`doris-cgroup-helper`) and a shared Pod process namespace. Only the helper
-mounts the host cgroup filesystem. The Doris container keeps its resolved
-UID and GID and runs without Linux capabilities.
+`enableWorkloadGroup: true` on BE, CN, or a compute group requests Workload
+Group CPU control. For a root identity the Operator keeps the earlier
+behavior: the main container runs privileged and the image entrypoint
+prepares the cgroup. For a non-root identity the Operator adds a restartable
+init sidecar (`doris-cgroup-helper`) and a shared Pod process namespace.
+Only the helper mounts the host cgroup filesystem. The Doris container keeps
+its resolved UID and GID and runs without Linux capabilities. The Operator
+records a `WorkloadGroupHelperAttached` event when it rolls out a new or
+changed helper for a component.
 
 Before a new helper rollout, the Operator dry-runs the generated Pod with
 the API server. The server must support restartable init sidecars, enabled by
@@ -164,7 +170,8 @@ default from Kubernetes 1.29. Namespace admission must allow the privileged
 sidecar, the host cgroup mount, and mount propagation. At startup the helper
 requires Linux cgroup v2, the CPU controller, and a containerd systemd scope
 under the current Pod. Check the kubelet on every eligible node for
-restartable-sidecar support.
+restartable-sidecar support. `dorisctl preflight --probe` checks cgroup v2
+and the CPU controller on each eligible node.
 
 The main wrapper writes its PID and process generation to a fixed file. The
 helper checks the PID generation, UID, GID, Pod scope, and shared control
@@ -177,8 +184,12 @@ The Doris container can see its own delegation view.
 
 The helper reuses the request after a helper-only restart and validates the
 new process after a main-container restart. The readiness probe checks the
-acknowledged process generation and the query mount. If a rollout stalls,
-check the workload event and the relevant container logs.
+acknowledged process generation and the query mount. A node that fails
+these checks keeps the first replaced Pod from becoming ready, which stops
+the rolling update there. If a rollout stalls, check the workload event and
+the relevant container logs. To back out, set `enableWorkloadGroup: false`
+for the component or schedule it on supported nodes. A StatefulSet may need
+the stuck Pod deleted before it replaces it with the corrected template.
 
 | Diagnostic | Where to look |
 | --- | --- |
@@ -196,18 +207,19 @@ entrypoint's `BE_CPU_LIMIT` override is disabled so it cannot replace the
 explicit or calculated value.
 
 Leave `doris_cgroup_cpu_path` unset or set it to
-`/doris-helper/cgroup` when enabling the helper. Clear the legacy
-`enableWorkloadGroup` flag on BE or Compute before moving it to non-root.
-Root components keep the original Workload Group behavior even while
-non-root components in the same cluster use the helper. An adopted legacy
-component with no recorded or explicit non-root identity keeps its current
-template until the image or identity is changed. Disabling the helper
-removes the sidecar, its mounts, and its startup wrapper on the next Pod
-rollout.
+`/doris-helper/cgroup` for a non-root component. Keep `enableWorkloadGroup`
+when moving a component from a root image to a non-root image. Root
+components keep the original Workload Group behavior even while non-root
+components in the same cluster use the helper. An adopted legacy component
+with no recorded or explicit non-root identity keeps its current template
+until the image or identity is changed. A legacy component whose CR already
+declares a non-root identity (`runAsUser` or `runAsNonRoot`) together with
+`enableWorkloadGroup` gets the helper after the Operator upgrade. Setting
+`enableWorkloadGroup: false` removes the sidecar, its mounts, and its startup
+wrapper on the next Pod rollout.
 
-The helper switch controls CPU delegation independently of node
-initialization. BE, CN, and Compute select node initialization with
-`systemInitMode`. See
+Workload Group CPU control is independent of node initialization. BE, CN,
+and Compute select node initialization with `systemInitMode`. See
 [Choose how to prepare BE nodes](non-root-k8s-preflight.md#choose-how-to-prepare-be-nodes).
 
 ## CPU and memory accounting
@@ -221,7 +233,8 @@ The helper avoids that layout. BE's leader stays in its original container
 memory domain and sees the real `memory.max`; WG worker threads share that same
 memory domain while their CPU usage is controlled in threaded children. This
 requires no BE memory-reader patch and no numeric `mem_limit` override. Test the
-actual image with helper off and on, including memory detection, WG CPU quotas,
-Pod resource limits, and both helper and main-container restarts. Turning the
-switch off does not promise OS-level WG resource control; turning it on must
-preserve the resource behavior expected from a root deployment.
+actual image with `enableWorkloadGroup` off and on, including memory detection,
+WG CPU quotas, Pod resource limits, and both helper and main-container restarts.
+With the field off, a non-root component has no OS-level WG resource control;
+with it on, the helper must preserve the resource behavior expected from a root
+deployment.

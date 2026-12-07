@@ -178,3 +178,51 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 		t.Errorf("an unchanged configmap must leave restartedAt alone, was %s now %s", first, got)
 	}
 }
+
+// enableWorkloadGroup on CN follows the BE rule: the resolved identity
+// selects a privileged root container or the CPU helper for non-root CN.
+func Test_RenderStatefulSet_WorkloadGroupFollowsIdentity(t *testing.T) {
+	for _, uid := range []int64{0, 10001} {
+		replicas := int32(1)
+		cluster := &v1.DorisCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "cluster"},
+			Spec: v1.DorisClusterSpec{CnSpec: &v1.CnSpec{
+				EnableWorkloadGroup: true,
+				BaseSpec: v1.BaseSpec{
+					Replicas:                 &replicas,
+					Image:                    "apache/doris:be-test",
+					ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(uid), RunAsGroup: ptr.To(uid)},
+				},
+			}},
+		}
+		st, err := newCnController(t).RenderStatefulSet(context.Background(), cluster, map[string]interface{}{})
+		if err != nil {
+			t.Fatalf("uid %d: %v", uid, err)
+		}
+		pod := st.Spec.Template.Spec
+		var main corev1.Container
+		for _, c := range pod.Containers {
+			if c.Name == "cn" {
+				main = c
+			}
+		}
+		env := ""
+		for _, e := range main.Env {
+			if e.Name == "ENABLE_WORKLOAD_GROUP" {
+				env = e.Value
+			}
+		}
+		helper := false
+		for _, c := range pod.InitContainers {
+			helper = helper || c.Name == "doris-cgroup-helper"
+		}
+		privileged := main.SecurityContext != nil && ptr.Deref(main.SecurityContext.Privileged, false)
+		root, wantEnv := uid == 0, "false"
+		if root {
+			wantEnv = "true"
+		}
+		if privileged != root || helper == root || env != wantEnv {
+			t.Fatalf("uid %d: privileged=%v helper=%v ENABLE_WORKLOAD_GROUP=%q", uid, privileged, helper, env)
+		}
+	}
+}

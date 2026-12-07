@@ -71,9 +71,11 @@ type IdentityObserver interface {
 type BackendPolicy struct {
 	SystemInitMode        *string
 	SkipDefaultSystemInit bool
-	LegacyWorkloadGroup   bool
-	EnableHelper          bool
-	Config                map[string]interface{}
+	// WorkloadGroup requests Workload Group CPU control. The resolved identity
+	// selects the mechanism: a privileged main container for root, or the CPU
+	// helper sidecar for a non-root process.
+	WorkloadGroup bool
+	Config        map[string]interface{}
 }
 
 // MatchesRequestedImage also recognizes a tag retained in the template
@@ -240,10 +242,9 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		if _, err := resource.ApplyBESystemInitForUser(p, i, target.UID, backend.SystemInitMode, backend.SkipDefaultSystemInit, backend.Config); err != nil {
 			return err
 		}
-		if backend.LegacyWorkloadGroup {
-			if target.UID != 0 {
-				return fmt.Errorf("enableWorkloadGroup requires a root Doris image; disable it and use enablePrivilegedHelper for non-root CPU control")
-			}
+		// A non-root process gets Workload Group CPU control from the helper
+		// that AttachHelper adds after the configuration initializers.
+		if backend.WorkloadGroup && target.UID == 0 {
 			enableLegacyWorkloadGroup(main)
 		}
 	}
@@ -308,7 +309,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		sc = &corev1.SecurityContext{}
 	}
 	if sc.Privileged != nil && *sc.Privileged {
-		return fmt.Errorf("Doris main container must not be privileged; use enablePrivilegedHelper")
+		return fmt.Errorf("a non-root Doris main container must not be privileged; enableWorkloadGroup provides CPU control through the helper")
 	}
 	sc.RunAsUser = ptr.To(target.UID)
 	sc.RunAsGroup = ptr.To(target.GID)
@@ -387,16 +388,16 @@ func adoptLegacy(p *corev1.PodSpec, main *corev1.Container, oldPod *corev1.PodSp
 		return true
 	}
 	configured := configuredIdentity(p, *main)
-	// A cluster-wide opt-in must not probe an unchanged legacy component
-	// merely to discover whether the helper applies. Explicit non-root
-	// settings and previously resolved images take the managed path.
-	needsHelper := backend.EnableHelper && (ptr.Deref(configured.RunAsUser, 0) != 0 || ptr.Deref(configured.RunAsNonRoot, false))
+	// Workload Group must not probe an unchanged legacy component merely to
+	// discover whether its process is non-root and needs the helper. Explicit
+	// non-root settings and previously resolved images take the managed path.
+	needsHelper := backend.WorkloadGroup && (ptr.Deref(configured.RunAsUser, 0) != 0 || ptr.Deref(configured.RunAsNonRoot, false))
 	if backend.SystemInitMode != nil || needsHelper ||
 		!sameEnvSetting(main, previous, resource.ENABLE_WORKLOAD_GROUP) ||
 		!sameEnvSetting(main, previous, "SKIP_CHECK_ULIMIT") {
 		return false
 	}
-	wantPrivileged := backend.LegacyWorkloadGroup
+	wantPrivileged := backend.WorkloadGroup
 	if main.SecurityContext != nil {
 		wantPrivileged = wantPrivileged || ptr.Deref(main.SecurityContext.Privileged, false)
 	}
@@ -404,7 +405,7 @@ func adoptLegacy(p *corev1.PodSpec, main *corev1.Container, oldPod *corev1.PodSp
 	if wantPrivileged != havePrivileged {
 		return false
 	}
-	if backend.LegacyWorkloadGroup {
+	if backend.WorkloadGroup {
 		enableLegacyWorkloadGroup(main)
 	}
 	inits := p.InitContainers[:0]

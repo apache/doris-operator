@@ -24,9 +24,6 @@ metadata:
   {{- .Values.Labels | nindent 4 }}
   {{- end }}
 spec:
-  {{- if ne .Values.enablePrivilegedHelper nil }}
-  enablePrivilegedHelper: {{ .Values.enablePrivilegedHelper }}
-  {{- end }}
   {{- if ne .Values.runtimeConfigPersistence nil }}
   runtimeConfigPersistence:
     {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}

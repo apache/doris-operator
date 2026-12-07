@@ -107,10 +107,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	if err != nil {
 		return err
 	}
-	if err := runtimeuser.CheckHelperAdmission(ctx, be.K8sclient, st); err != nil {
-		if be.K8srecorder != nil {
-			be.K8srecorder.Event(dcr, string(sub_controller.EventWarning), "WorkloadGroupHelperBlocked", err.Error())
-		}
+	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
 	}
 	if !be.PrepareReconcileResources(ctx, dcr, v1.Component_BE) {
@@ -163,7 +160,7 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	beSpec := dcr.Spec.BeSpec
 	st := be.buildBEStatefulSet(dcr, config)
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
-		LegacyWorkloadGroup: beSpec.EnableWorkloadGroup, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
+		WorkloadGroup: beSpec.EnableWorkloadGroup, Config: config}
 	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy, beSpec.VolumePermissionMigration); err != nil {
 		runtimeuser.ReportMigrationError(be.K8srecorder, dcr, err)
 		return nil, fmt.Errorf("spec.beSpec: %w", err)
@@ -171,7 +168,7 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {
 		return nil, err
 	}
-	if err := runtimeuser.AttachHelper(&st, policy.EnableHelper); err != nil {
+	if err := runtimeuser.AttachHelper(&st, policy.WorkloadGroup); err != nil {
 		return nil, err
 	}
 	be.useNewDefaultValuesInStatefulset(&st)

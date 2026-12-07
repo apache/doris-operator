@@ -49,8 +49,7 @@ dorisCluster:
   # username: cm9vdA==
   # password: dDBwLVNlY3JldA==
 
-# Optional cluster policy fields. Leave null to use the Operator defaults.
-enablePrivilegedHelper: null
+# Optional cluster policy field. Leave null to use the Operator default.
 runtimeConfigPersistence: null
 
 feSpec:
@@ -238,6 +237,8 @@ beSpec:
   containerSecurityContext: {}
   skipDefaultSystemInit: false
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
+  # Workload Group CPU control. A root BE runs privileged. A non-root BE gets the
+  # privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
   enableWorkloadGroup: false
   # annotations for be pods and service
   annotations: {}
@@ -417,6 +418,7 @@ cnSpec:
   # volumePermissionMigration: {mode: VerifyOnly}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
   # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
+  # enableWorkloadGroup: true  # Workload Group CPU control, as described for beSpec.
   # annotations for cn pods and service
   annotations: {}
   replicas: 3

@@ -1279,8 +1279,13 @@ spec:
                     type: boolean
                   enableWorkloadGroup:
                     description: |-
-                      Enable legacy workload-group CPU control for root images.
-                      Non-root images use spec.enablePrivilegedHelper for CPU delegation.
+                      EnableWorkloadGroup enables Workload Group CPU control. Default value is 'false'.
+                      A root BE runs its container in privileged mode. A non-root BE keeps its unprivileged
+                      container, and the Operator adds the privileged doris-cgroup-helper sidecar. The helper
+                      requires restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd
+                      systemd scope on the node.
+                      Please confirm whether the host machine and k8s cluster allow the privileged container.
+                      Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
                     type: boolean
                   envVars:
                     description: cnEnvVars is a slice of environment variables that
@@ -6211,6 +6216,14 @@ spec:
                             type: string
                         type: object
                     type: object
+                  enableWorkloadGroup:
+                    description: |-
+                      EnableWorkloadGroup enables Workload Group CPU control on CN, as it does on BE.
+                      Default value is 'false'. A root CN runs its container in privileged mode. A non-root
+                      CN keeps its unprivileged container, and the Operator adds the privileged
+                      doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+                      cgroup v2, the CPU controller and a containerd systemd scope on the node.
+                    type: boolean
                   envVars:
                     description: cnEnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -7193,12 +7206,6 @@ spec:
                 required:
                 - image
                 type: object
-              enablePrivilegedHelper:
-                default: false
-                description: |-
-                  EnablePrivilegedHelper delegates CPU cgroups to non-root BE, CN, and Compute
-                  processes through a privileged sidecar. SystemInitMode controls node initialization.
-                type: boolean
               enableRestartWhenConfigChange:
                 description: |-
                   EnableRestartWhenConfigChange configmap monitoring, default is false.

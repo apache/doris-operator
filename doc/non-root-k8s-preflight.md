@@ -36,15 +36,14 @@ For Helm, render the final manifests with the installation values first and pass
 - Omitting `systemInitMode` selects `NodePrepared` when the main container resolves to a non-root identity: a nonzero UID from the security context or the image, or `runAsNonRoot: true`. Root identities keep the legacy default init. An existing StatefulSet that the Operator adopts keeps its current init until its image, identity, or startup settings change. When the image supplies the UID, run Preflight with `--probe` so it can resolve the identity.
 - Omitting `systemInitMode` and setting `skipDefaultSystemInit: true` retains the historical behavior. The Operator removes `default-init` and injects `SKIP_CHECK_ULIMIT=true`. The legacy flag conflicts with either explicit mode.
 
-Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. The legacy `enableWorkloadGroup` flag makes the BE main container privileged and is rejected for non-root BE and Compute. For Workload Group CPU control on non-root BE, CN, and Compute, set `enablePrivilegedHelper: true` instead. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
+Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. `enableWorkloadGroup` on BE, CN, or a compute group requests Workload Group CPU control, and the resolved identity selects how the Operator provides it. A root main container runs privileged, as in earlier releases. A non-root main container stays unprivileged, and the Operator adds the privileged `doris-cgroup-helper` sidecar. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
 
 The integrated chart exposes these settings under `feSpec`, `beSpec`, and
 `cnSpec`. The disaggregated chart uses `msSpec`, `feSpec`, and
-`computeSpec`. Set per-group overrides under
+`computeSpec`. Set per-group overrides, such as `enableWorkloadGroup`, under
 `computeGroupOverrides.<uniqueId>`. Migration and security-context objects
 replace those objects for that group. The optional top-level
-`enablePrivilegedHelper` and `runtimeConfigPersistence` values pass through
-to the cluster spec.
+`runtimeConfigPersistence` value passes through to the cluster spec.
 
 ## Interpret the output
 
@@ -68,9 +67,13 @@ original temporary Pod or PVC. The report identifies cleanup failures.
 Disaggregated network probes check FoundationDB coordinators and, with
 `--storage-endpoint`, an object store's TCP endpoint. Check application
 credentials, NetworkPolicies, and Storage Vault read/write separately.
-The helper's native sidecar and Pod security are checked at API admission.
-The target node still has to provide Linux cgroup v2 and the supported
-containerd systemd layout.
+
+When `enableWorkloadGroup` adds the helper to a non-root component, Preflight
+reports it and lists the node requirements. API admission checks the
+helper's native sidecar and Pod security. `--probe` checks Linux cgroup v2
+and the CPU controller on every eligible node and blocks nodes that lack
+them. Only the helper can verify the containerd systemd scope when it
+starts.
 
 `PASS` records verified evidence, `BLOCKED` reports a confirmed issue,
 and `PENDING` identifies missing evidence. `-o json` emits structured

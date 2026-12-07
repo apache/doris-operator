@@ -32,6 +32,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -55,10 +56,13 @@ var helperScript string
 //go:embed start.sh
 var startScript string
 
-// AttachHelper is called after configuration initializers, so the helper's
-// prepared config includes persistent runtime configuration and user ConfigMaps.
-func AttachHelper(st *appsv1.StatefulSet, enabled bool) error {
-	if !enabled {
+// AttachHelper adds the CPU helper when Workload Group is enabled for a
+// non-root BE, CN, or Compute container. Root containers keep the privileged
+// main container. It is called after configuration initializers, so the
+// helper's prepared config includes persistent runtime configuration and user
+// ConfigMaps.
+func AttachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
+	if !workloadGroup {
 		return nil
 	}
 	p := &st.Spec.Template.Spec
@@ -186,23 +190,42 @@ func findHelper(pod *corev1.PodSpec) *corev1.Container {
 	return &pod.InitContainers[i]
 }
 
+// AdmitHelper checks a new or changed CPU helper before its rollout and
+// records the outcome on the owner. The Normal event tells users that
+// enableWorkloadGroup added a privileged sidecar to a non-root component.
+func AdmitHelper(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet) error {
+	rollout, err := CheckHelperAdmission(ctx, c, st)
+	if recorder == nil {
+		return err
+	}
+	if err != nil {
+		recorder.Event(owner, corev1.EventTypeWarning, "WorkloadGroupHelperBlocked", err.Error())
+	} else if rollout {
+		recorder.Eventf(owner, corev1.EventTypeNormal, "WorkloadGroupHelperAttached",
+			"%s runs as a non-root user with enableWorkloadGroup, so the Operator adds the privileged %s sidecar; nodes need Linux cgroup v2, the CPU controller and a containerd systemd scope",
+			st.Name, helperName)
+	}
+	return err
+}
+
 // CheckHelperAdmission checks the API server's native sidecar and privilege
 // admission on the generated Pod before the first rollout of this helper.
-func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.StatefulSet) error {
+// It reports whether the template adds or changes the helper.
+func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.StatefulSet) (bool, error) {
 	template := &st.Spec.Template
 	helper := findHelper(&template.Spec)
 	if helper == nil {
-		return nil
+		return false, nil
 	}
 	var old appsv1.StatefulSet
 	if err := c.Get(ctx, client.ObjectKeyFromObject(st), &old); err == nil {
 		current := findHelper(&old.Spec.Template.Spec)
 		if current != nil && slices.Equal(current.Command, helper.Command) &&
 			ptr.Deref(current.RestartPolicy, "") == corev1.ContainerRestartPolicyAlways {
-			return nil
+			return false, nil
 		}
 	} else if !apierrors.IsNotFound(err) {
-		return fmt.Errorf("check previous CPU helper configuration: %w", err)
+		return false, fmt.Errorf("check previous CPU helper configuration: %w", err)
 	}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: "doris-helper-check-",
 		Labels: template.Labels, Annotations: template.Annotations}, Spec: *template.Spec.DeepCopy()}
@@ -210,13 +233,13 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 		// Dry-run counts this as one more Pod. A normal rolling update
 		// releases the old Pod's quota before creating its replacement.
 		if old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
-			return nil
+			return true, nil
 		}
-		return fmt.Errorf("HelperAdmissionBlocked for %s: %w", st.Name, err)
+		return false, fmt.Errorf("HelperAdmissionBlocked for %s: %w", st.Name, err)
 	}
 	admitted := findHelper(&pod.Spec)
 	if admitted == nil || ptr.Deref(admitted.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways {
-		return fmt.Errorf("HelperPlatformUnsupported for %s: the API server removed restartable init sidecars; check SidecarContainers support", st.Name)
+		return false, fmt.Errorf("HelperPlatformUnsupported for %s: the API server removed restartable init sidecars; check SidecarContainers support", st.Name)
 	}
 	if admitted.SecurityContext == nil || !ptr.Deref(admitted.SecurityContext.Privileged, false) ||
 		pod.Spec.HostPID || !ptr.Deref(pod.Spec.ShareProcessNamespace, false) ||
@@ -227,20 +250,20 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 		!slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
 			return v.Name == "doris-host-cgroup" && v.HostPath != nil && v.HostPath.Path == "/sys/fs/cgroup"
 		}) {
-		return fmt.Errorf("HelperAdmissionBlocked for %s: admission changed helper privilege, process namespace, or cgroup mounts", st.Name)
+		return false, fmt.Errorf("HelperAdmissionBlocked for %s: admission changed helper privilege, process namespace, or cgroup mounts", st.Name)
 	}
 	i, j := mainIndex(&template.Spec), mainIndex(&pod.Spec)
 	if i < 0 || j < 0 {
-		return fmt.Errorf("HelperAdmissionBlocked for %s: missing Doris main container", st.Name)
+		return false, fmt.Errorf("HelperAdmissionBlocked for %s: missing Doris main container", st.Name)
 	}
 	want := configuredIdentity(&template.Spec, template.Spec.Containers[i])
 	main := &pod.Spec.Containers[j]
 	actual := configuredIdentity(&pod.Spec, *main)
 	if !ptr.Equal(want.RunAsUser, actual.RunAsUser) || !ptr.Equal(want.RunAsGroup, actual.RunAsGroup) ||
 		ptr.Deref(actual.Privileged, false) || !hasPropagatingMount(main, corev1.MountPropagationHostToContainer) {
-		return fmt.Errorf("HelperAdmissionBlocked for %s: admission changed the Doris identity, privilege, or mount propagation", st.Name)
+		return false, fmt.Errorf("HelperAdmissionBlocked for %s: admission changed the Doris identity, privilege, or mount propagation", st.Name)
 	}
-	return nil
+	return true, nil
 }
 
 func hasPropagatingMount(c *corev1.Container, propagation corev1.MountPropagationMode) bool {

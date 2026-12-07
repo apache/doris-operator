@@ -126,7 +126,7 @@ func (r *report) renderFailure(check string, err error) {
 			{"VerifyOnly", "the PVC direction or ownership evidence is incompatible with the requested migration; check the migration ledger and VerifyOnly fields"},
 			{"PVC permission migration", "PVC ownership evidence or migration progress rejects the requested template; check the Operator migration ledger"},
 			{"HelperConfigInvalid", "helper configuration is incompatible with the selected runtime identity, platform, or mounts"},
-			{"enableWorkloadGroup", "the legacy Workload Group setting conflicts with the resolved non-root identity"},
+			{"must not be privileged", "a non-root Doris main container cannot be privileged; remove containerSecurityContext.privileged and use enableWorkloadGroup for CPU control"},
 			{"runAsNonRoot", "the resolved identity conflicts with runAsNonRoot"},
 			{"systemInitMode", "systemInitMode value or its combination with skipDefaultSystemInit is invalid"},
 			{"SKIP_CHECK_ULIMIT", "the configuration skips BE startup checks in a mode that requires them"},

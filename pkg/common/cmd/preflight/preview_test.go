@@ -49,13 +49,13 @@ metadata:
   annotations:
     doris.apache.org/runtime-config-policy: legacy
 spec:
-  enablePrivilegedHelper: true
   feSpec:
     image: example/fe
     securityContext: {runAsUser: 0, runAsGroup: 0}
   beSpec:
     image: example/be:nonroot
     replicas: 1
+    enableWorkloadGroup: true
     systemInitMode: NodePrepared
     securityContext: {runAsUser: 10001, runAsGroup: 10001, runAsNonRoot: true}
     volumePermissionMigration:
@@ -80,7 +80,7 @@ spec:
 	if err := json.Unmarshal(raw, &old); err != nil {
 		t.Fatal(err)
 	}
-	old.Spec.EnablePrivilegedHelper = false
+	// The previous root BE keeps the same enableWorkloadGroup value.
 	old.Spec.BeSpec.Image = "example/be:root"
 	old.Spec.BeSpec.SystemInitMode = nil
 	old.Spec.BeSpec.VolumePermissionMigration = nil
@@ -90,6 +90,9 @@ spec:
 	previous, err := be.New(builder, nil).RenderStatefulSet(ctx, &old, nil)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if hasHelper(previous.Spec.Template.Spec) || !ptr.Deref(previous.Spec.Template.Spec.Containers[0].SecurityContext.Privileged, false) {
+		t.Fatal("root Workload Group did not use the privileged main container")
 	}
 	previous.UID = "old-sts"
 	previous.Status.UpdateRevision = "old"
@@ -130,6 +133,7 @@ spec:
 		t.Fatal(be.renderErr)
 	}
 	if nodeInit(be.admissionPod().Spec) != nil || !hasHelper(be.template.Spec) ||
+		ptr.Deref(be.template.Spec.Containers[0].SecurityContext.Privileged, false) ||
 		be.source == nil || be.source.UID != 0 || be.target == nil || be.target.UID != 10001 ||
 		len(be.progress) != 1 || be.progress[0].UID != claim.UID || be.progress[0].Repair {
 		t.Fatalf("incorrect final template or migration evidence: %+v", be)

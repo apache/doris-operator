@@ -28,8 +28,7 @@ adminUser: {}
 
 
 # describe the ms specification for deploying.
-# Optional cluster policy fields. Leave null to use the Operator defaults.
-enablePrivilegedHelper: null
+# Optional cluster policy field. Leave null to use the Operator default.
 runtimeConfigPersistence: null
 
 msSpec:
@@ -128,6 +127,8 @@ computeSpec:
   containerSecurityContext: {}
   skipDefaultSystemInit: false
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
+  # Workload Group CPU control. A root compute group runs privileged. A non-root group
+  # gets the privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
   enableWorkloadGroup: false
   env: []
   replicas: 2

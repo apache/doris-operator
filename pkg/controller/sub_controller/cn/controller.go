@@ -111,10 +111,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	if err != nil {
 		return err
 	}
-	if err := runtimeuser.CheckHelperAdmission(ctx, cn.K8sclient, cnStatefulSet); err != nil {
-		if cn.K8srecorder != nil {
-			cn.K8srecorder.Event(dcr, string(sub_controller.EventWarning), "WorkloadGroupHelperBlocked", err.Error())
-		}
+	if err := runtimeuser.AdmitHelper(ctx, cn.K8sclient, cn.K8srecorder, dcr, cnStatefulSet); err != nil {
 		return err
 	}
 	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {
@@ -317,12 +314,12 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	cnSpec := dcr.Spec.CnSpec
 	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
-		LegacyWorkloadGroup: false, EnableHelper: dcr.Spec.EnablePrivilegedHelper, Config: config}
+		WorkloadGroup: cnSpec.EnableWorkloadGroup, Config: config}
 	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
 		runtimeuser.ReportMigrationError(cn.K8srecorder, dcr, err)
 		return nil, fmt.Errorf("spec.cnSpec: %w", err)
 	}
-	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.EnableHelper); err != nil {
+	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.WorkloadGroup); err != nil {
 		return nil, err
 	}
 	return &cnStatefulSet, nil

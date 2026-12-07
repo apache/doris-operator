@@ -24,11 +24,6 @@ import (
 )
 
 type DorisDisaggregatedClusterSpec struct {
-	// EnablePrivilegedHelper delegates CPU cgroups to non-root BE, CN, and Compute
-	// processes through a privileged sidecar. SystemInitMode controls node initialization.
-	// +kubebuilder:default=false
-	EnablePrivilegedHelper bool `json:"enablePrivilegedHelper,omitempty"`
-
 	// RuntimeConfigPersistence preserves mutable configuration on an existing PVC.
 	// When omitted, new clusters enable it where safe storage exists; existing
 	// clusters keep their previous behavior until explicitly migrated.
@@ -130,8 +125,13 @@ type ComputeGroup struct {
 	//the unique identifier of compute group, first register in fe will use UniqueId as compute group name.
 	UniqueId string `json:"uniqueId"`
 
-	// Enable legacy workload-group CPU control for root images.
-	// Non-root images use spec.enablePrivilegedHelper for CPU delegation.
+	// EnableWorkloadGroup enables Workload Group CPU control for this compute group.
+	// Default value is 'false'. A root compute container runs in privileged mode. A non-root
+	// compute container stays unprivileged, and the Operator adds the privileged
+	// doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+	// cgroup v2, the CPU controller and a containerd systemd scope on the node.
+	// Please confirm whether the host machine and k8s cluster allow the privileged container.
+	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
 	CommonSpec `json:",inline"`

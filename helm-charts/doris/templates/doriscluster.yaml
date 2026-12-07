@@ -31,9 +31,6 @@ metadata:
     {{- toYaml .Values.dorisCluster.annotations | nindent 4 }}
   {{- end }}
 spec:
-  {{- if ne .Values.enablePrivilegedHelper nil }}
-  enablePrivilegedHelper: {{ .Values.enablePrivilegedHelper }}
-  {{- end }}
   {{- if ne .Values.runtimeConfigPersistence nil }}
   runtimeConfigPersistence:
     {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}
@@ -288,6 +285,9 @@ spec:
     {{- end }}
     {{- if and (hasKey .Values.cnSpec "systemInitMode") (ne .Values.cnSpec.systemInitMode nil) }}
     systemInitMode: {{ .Values.cnSpec.systemInitMode | quote }}
+    {{- end }}
+    {{- if hasKey .Values.cnSpec "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ .Values.cnSpec.enableWorkloadGroup }}
     {{- end }}
     {{- if .Values.cnSpec.annotations }}
     annotations:

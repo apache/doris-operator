@@ -130,20 +130,20 @@ func getConfigMap(ctx context.Context, api client.Reader, maps map[client.Object
 }
 
 type component struct {
-	name, namespace   string
-	be, workloadGroup bool
-	systemInit        resource.BESystemInitPolicy
-	template          corev1.PodTemplateSpec
-	claims            []corev1.PersistentVolumeClaim
-	statefulSet       *appsv1.StatefulSet
-	previous          *appsv1.StatefulSet
-	renderErr         error
-	migration         *v1.VolumePermissionMigration
-	nodeMode          *string
-	source, target    *runtimeuser.IdentityEvidence
-	progress          []runtimeuser.PVCMigrationProgress
-	progressErr       error
-	startupChecks     string
+	name, namespace string
+	be              bool
+	systemInit      resource.BESystemInitPolicy
+	template        corev1.PodTemplateSpec
+	claims          []corev1.PersistentVolumeClaim
+	statefulSet     *appsv1.StatefulSet
+	previous        *appsv1.StatefulSet
+	renderErr       error
+	migration       *v1.VolumePermissionMigration
+	nodeMode        *string
+	source, target  *runtimeuser.IdentityEvidence
+	progress        []runtimeuser.PVCMigrationProgress
+	progressErr     error
+	startupChecks   string
 }
 
 func (c component) admissionPod() *corev1.Pod {
