@@ -18,6 +18,7 @@
 package v1
 
 import (
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -83,6 +84,10 @@ type AdminUser struct {
 }
 
 type MetaService struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	CommonSpec `json:",inline"`
 	//specify the address of fdb that used by doris Compute-storage decoupled cluster.
 	FDB FDB `json:"fdb,omitempty"`
@@ -101,6 +106,10 @@ type NamespaceName struct {
 }
 
 type FeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
@@ -109,13 +118,19 @@ type FeSpec struct {
 
 // ComputeGroup describe the specification that a group of compute node.
 type ComputeGroup struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the unique identifier of compute group, first register in fe will use UniqueId as compute group name.
 	UniqueId string `json:"uniqueId"`
 
-	// EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-	// Default value is 'false'.
-	// Enabling it means that the container must be started in privileged mode.
-	// Please confirm whether the host machine and k8s cluster allow it.
+	// EnableWorkloadGroup enables Workload Group CPU control for this compute group.
+	// Default value is 'false'. A root compute container runs in privileged mode. A non-root
+	// compute container stays unprivileged, and the Operator adds the privileged
+	// doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+	// cgroup v2, the CPU controller and a containerd systemd scope on the node.
+	// Please confirm whether the host machine and k8s cluster allow the privileged container.
 	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 

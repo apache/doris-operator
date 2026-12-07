@@ -33,20 +33,54 @@ For Helm, render the final manifests with the installation values first and pass
 
 - `systemInitMode: Operator` uses a privileged `default-init` with UID and GID 0. It raises low `vm.max_map_count` values and disables active swap that it can reach. BE still checks node settings and its own file-descriptor limit.
 - `systemInitMode: NodePrepared` uses nodes configured by the administrator and keeps BE's startup checks enabled. For all eligible nodes, set `vm.max_map_count` to at least 2000000, disable swap and give the BE container a numeric soft file-descriptor limit of at least 60000 for the 4.1.5 startup script.
-- Omitting `systemInitMode` selects `NodePrepared` when the security context sets a nonzero UID or requires `runAsNonRoot: true`. The legacy default init applies to root and unspecified identities. Set the mode explicitly to choose a policy when the image supplies the UID.
+- Omitting `systemInitMode` selects `NodePrepared` when the main container resolves to a non-root identity: a nonzero UID from the security context or the image, or `runAsNonRoot: true`. Root identities keep the legacy default init. An existing StatefulSet that the Operator adopts keeps its current init until its image, identity, or startup settings change. When the image supplies the UID, run Preflight with `--probe` so it can resolve the identity.
 - Omitting `systemInitMode` and setting `skipDefaultSystemInit: true` retains the historical behavior. The Operator removes `default-init` and injects `SKIP_CHECK_ULIMIT=true`. The legacy flag conflicts with either explicit mode.
 
-Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. Set `enableWorkloadGroup: false` for a non-privileged BE main container using the current cgroup implementation.
+Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. `enableWorkloadGroup` on BE, CN, or a compute group requests Workload Group CPU control, and the resolved identity selects how the Operator provides it. A root main container runs privileged, as in earlier releases. A non-root main container stays unprivileged, and the Operator adds the privileged `doris-cgroup-helper` sidecar. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
 
-The integrated chart reads the security contexts from `feSpec` and `beSpec` and the initialization flags from `beSpec` and `cnSpec`. The disaggregated chart uses `msSpec`, `feSpec` and `computeSpec`. The flags in `computeSpec` apply to every rendered compute group. In a direct `DorisDisaggregatedCluster` manifest, configure the flags per `spec.computeGroups[]` entry.
+The integrated chart exposes these settings under `feSpec`, `beSpec`, and
+`cnSpec`. The disaggregated chart uses `msSpec`, `feSpec`, and
+`computeSpec`. Set per-group overrides, such as `enableWorkloadGroup`, under
+`computeGroupOverrides.<uniqueId>`. Migration and security-context objects
+replace those objects for that group. The optional top-level
+`runtimeConfigPersistence` value passes through to the cluster spec.
 
 ## Interpret the output
 
-The default check asks the API server to dry-run the cluster object and representative Pod templates. It does not persist resources. The API permissions and policy exceptions are evaluated for the requesting identity. The Operator release and the real workloads should be checked if controller-created Pods use different policies.
+Preflight dry-runs the CR and renders the StatefulSet templates through the
+same builder as the Operator. It resolves the component UID/GID, node mode,
+startup checks, Workload Group helper, and volume migration policy before
+dry-running the representative Pods. The initializers, identity sources,
+PVC UIDs, ordinals, and available progress are included in JSON output.
+The reads and dry-run admission use the CLI user's Kubernetes permissions.
+Confirm the deployed Operator and its service account separately if
+namespace policies differ.
 
-With `--probe`, temporary Pods read node settings and verify the image UID/GID. Fresh dynamic filesystem PVCs from StorageClasses with reclaim policy `Delete` are tested by writing, mounting the same disposable claim on another temporary Pod, and appending. The request size is at most 1 GiB. This can be subject to a provisioner's minimum volume size. The command cleans up its own Pods and PVCs. For a disaggregated cluster, it tests FoundationDB coordinator TCP reachability and can test an object-storage endpoint supplied via `--storage-endpoint`. These network probes use temporary Pod labels. Verify application credentials, NetworkPolicies and Storage Vault read/write permissions separately.
+Use `--probe` when the image supplies the UID/GID. The CLI uses disposable
+Pods for identity and node settings. It preserves CPU and memory requests
+and limits on probes. For dynamically provisioned filesystem probes, it
+uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
+checks a write, remount, and append. Storage-specific claim annotations
+require separate evidence. Timeout or cancellation triggers cleanup of the
+original temporary Pod or PVC. The report identifies cleanup failures.
 
-`PASS` records a verified check, `BLOCKED` reports a confirmed issue with the selected configuration, and `PENDING` identifies a check that needs live evidence or administrator input. `-o json` emits structured findings. A blocked check returns a nonzero exit code. Use `--require-verified` in automation to also stop on pending checks.
+Disaggregated network probes check FoundationDB coordinators and, with
+`--storage-endpoint`, an object store's TCP endpoint. Check application
+credentials, NetworkPolicies, and Storage Vault read/write separately.
+
+When `enableWorkloadGroup` adds the helper to a non-root component, Preflight
+reports it and lists the node requirements. API admission checks the
+helper's native sidecar and Pod security. `--probe` checks Linux cgroup v2
+and the CPU controller on every eligible node and blocks nodes that lack
+them. Only the helper can verify the containerd systemd scope when it
+starts.
+
+`PASS` records verified evidence, `BLOCKED` reports a confirmed issue,
+and `PENDING` identifies missing evidence. `-o json` emits structured
+results. An unknown Operator tag or digest, unresolved image identity,
+or unverified existing PVC contents can leave a check pending. Use
+`--require-verified` to return a nonzero exit status for pending results
+as well as blockers.
 
 ## Existing clusters
 

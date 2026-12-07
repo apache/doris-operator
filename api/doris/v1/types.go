@@ -104,8 +104,34 @@ type AdminUser struct {
 	Password string `json:"password,omitempty"`
 }
 
+// VolumePermissionMigration specifies how a workload adopts existing PVCs.
+type VolumePermissionMigration struct {
+	// Mode defaults to Auto. VerifyOnly checks prepared volumes as the target identity.
+	// +kubebuilder:validation:Enum=Auto;VerifyOnly
+	// +optional
+	Mode *string `json:"mode,omitempty"`
+
+	// Source and Target specify the direction of an externally prepared migration.
+	// +optional
+	Source *VolumePermissionIdentity `json:"source,omitempty"`
+	// +optional
+	Target *VolumePermissionIdentity `json:"target,omitempty"`
+}
+
+// VolumePermissionIdentity is the numeric owner of a workload's data.
+type VolumePermissionIdentity struct {
+	// +kubebuilder:validation:Minimum=0
+	UID int64 `json:"uid"`
+	// +kubebuilder:validation:Minimum=0
+	GID int64 `json:"gid"`
+}
+
 // FeSpec describes a template for creating copies of a fe software service.
 type FeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
@@ -115,13 +141,19 @@ type FeSpec struct {
 
 // BeSpec describes a template for creating copies of a be software service.
 type BeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the foundation spec for creating be software services.
 	BaseSpec `json:",inline"`
 
-	// EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-	// Default value is 'false'.
-	// Enabling it means that the container must be started in privileged mode.
-	// Please confirm whether the host machine and k8s cluster allow it.
+	// EnableWorkloadGroup enables Workload Group CPU control. Default value is 'false'.
+	// A root BE runs its container in privileged mode. A non-root BE keeps its unprivileged
+	// container, and the Operator adds the privileged doris-cgroup-helper sidecar. The helper
+	// requires restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd
+	// systemd scope on the node.
+	// Please confirm whether the host machine and k8s cluster allow the privileged container.
 	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
@@ -166,8 +198,19 @@ type Endpoints struct {
 
 // CnSpec describes a template for creating copies of a cn software service. cn, the service for external table.
 type CnSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the foundation spec for creating cn software services.
 	BaseSpec `json:",inline"`
+
+	// EnableWorkloadGroup enables Workload Group CPU control on CN, as it does on BE.
+	// Default value is 'false'. A root CN runs its container in privileged mode. A non-root
+	// CN keeps its unprivileged container, and the Operator adds the privileged
+	// doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+	// cgroup v2, the CPU controller and a containerd systemd scope on the node.
+	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
 	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
 	// Both explicit modes keep the BE startup checks enabled.

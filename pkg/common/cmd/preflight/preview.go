@@ -1,0 +1,144 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package preflight
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+var errIdentityEvidence = errors.New("image runtime identity requires probe evidence")
+
+// templateClient allows controller preparation to evaluate its normal policy
+// against live reads. Its write methods record hypothetical mutations only.
+type templateClient struct {
+	client.Client
+	probes         probeRunner
+	live           bool
+	manifests      map[client.ObjectKey]*corev1.ConfigMap
+	migrations     map[client.ObjectKey]*corev1.ConfigMap
+	source, target *runtimeuser.IdentityEvidence
+}
+
+var _ runtimeuser.ImageIdentityReader = (*templateClient)(nil)
+
+func (c *templateClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	if cm, ok := obj.(*corev1.ConfigMap); ok {
+		if proposed := c.migrations[key]; proposed != nil {
+			proposed.DeepCopyInto(cm)
+			return nil
+		}
+		if supplied := c.manifests[key]; supplied != nil && !strings.HasPrefix(key.Name, "doris-volume-migration-") {
+			supplied.DeepCopyInto(cm)
+			return nil
+		}
+	}
+	return c.Client.Get(ctx, key, obj, opts...)
+}
+
+func (c *templateClient) ReadImageIdentity(ctx context.Context, pod *corev1.Pod) (result corev1.ContainerStatus, err error) {
+	if !c.live {
+		return result, errIdentityEvidence
+	}
+	// Never copy the managed probe name, owner, or labels to the live probe.
+	pod = pod.DeepCopy()
+	pod.Name = ""
+	pod.OwnerReferences = nil
+	pod.Labels = map[string]string{"app.kubernetes.io/name": "doris-preflight"}
+	err = c.probes.withProbePod(ctx, pod, "identity", func(_ *corev1.Pod, status corev1.ContainerStatus) error {
+		result = status
+		return nil
+	})
+	if err != nil {
+		return result, fmt.Errorf("%w: %w", errIdentityEvidence, err)
+	}
+	return result, nil
+}
+
+func (c *templateClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+	return c.recordMigration(obj)
+}
+
+func (c *templateClient) Update(_ context.Context, obj client.Object, _ ...client.UpdateOption) error {
+	return c.recordMigration(obj)
+}
+
+func (c *templateClient) recordMigration(obj client.Object) error {
+	cm, ok := obj.(*corev1.ConfigMap)
+	if !ok || !strings.HasPrefix(cm.Name, "doris-volume-migration-") {
+		return fmt.Errorf("unexpected %T write during workload template preview", obj)
+	}
+	if c.migrations == nil {
+		c.migrations = make(map[client.ObjectKey]*corev1.ConfigMap)
+	}
+	c.migrations[client.ObjectKeyFromObject(obj)] = cm.DeepCopy()
+	return nil
+}
+
+func (c *templateClient) Patch(_ context.Context, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+	switch obj.(type) {
+	case *v1.DorisCluster, *dv1.DorisDisaggregatedCluster, *corev1.PersistentVolumeClaim:
+		// HTTP writes would change the live cluster. Preparation has already
+		// decided which local annotations or finalizers it would submit.
+		return nil
+	default:
+		return fmt.Errorf("unexpected %T patch during workload template preview", obj)
+	}
+}
+
+func (*templateClient) Delete(context.Context, client.Object, ...client.DeleteOption) error {
+	return fmt.Errorf("deletion is unavailable during workload template preview")
+}
+
+func (*templateClient) DeleteAllOf(context.Context, client.Object, ...client.DeleteAllOfOption) error {
+	return fmt.Errorf("deletion is unavailable during workload template preview")
+}
+
+func (c *templateClient) ObserveIdentities(source, target *runtimeuser.IdentityEvidence) {
+	c.source, c.target = source, target
+}
+
+func (*templateClient) Status() client.SubResourceWriter {
+	return previewSubresource{}
+}
+
+func (c *templateClient) SubResource(name string) client.SubResourceClient {
+	return previewSubresource{SubResourceReader: c.Client.SubResource(name)}
+}
+
+type previewSubresource struct{ client.SubResourceReader }
+
+func (previewSubresource) Create(context.Context, client.Object, client.Object, ...client.SubResourceCreateOption) error {
+	return fmt.Errorf("subresource writes are unavailable during workload template preview")
+}
+
+func (previewSubresource) Update(context.Context, client.Object, ...client.SubResourceUpdateOption) error {
+	return fmt.Errorf("subresource writes are unavailable during workload template preview")
+}
+
+func (previewSubresource) Patch(context.Context, client.Object, client.Patch, ...client.SubResourcePatchOption) error {
+	return fmt.Errorf("subresource writes are unavailable during workload template preview")
+}

@@ -1,0 +1,241 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
+# Non-root images, privileged CPU helper, and existing volumes
+
+This guide covers runtime identities, PVC permission migration, and Workload
+Group CPU control for non-root Doris images. For BE node initialization
+(`systemInitMode`) and `dorisctl preflight`, see
+[Preflight checks for non-root Doris on Kubernetes](non-root-k8s-preflight.md).
+
+The image supplies the process identity. Explicit existing
+`runAsUser`/`runAsGroup` settings take precedence over the image. Remove an
+explicit UID 0 override when switching to the image's non-root identity.
+`DorisCluster` and `DorisDisaggregatedCluster` change two settings:
+
+- `volumePermissionMigration` on a component selects how its existing PVCs are
+  prepared for a new identity. The default `Auto` repairs eligible dedicated
+  PVCs only for a root-to-non-root change. Other UID/GID changes, such as one
+  between two non-root images, are rejected rather than silently rewriting
+  existing data. Declare them with `VerifyOnly` after preparing the storage.
+- `enableWorkloadGroup` on BE, CN, or a compute group keeps its meaning,
+  Workload Group CPU control, for both root and non-root images. A root
+  container still runs privileged. A non-root container stays unprivileged,
+  and the Operator adds the privileged CPU helper described below. CN gains
+  the same field. The default is `false`.
+
+## Installation and upgrade
+
+| Transition | Required CR change | Operator behavior |
+| --- | --- | --- |
+| New non-root cluster | Create the normal CR | Resolve the image user; set fsGroup; check writable PVC mounts as that user. No privileged or root repair container. |
+| Root image to root image | Change image references | Preserve the existing default initializer, explicit WG policy and runtime settings; no ownership migration. |
+| Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. A component with `enableWorkloadGroup: true` replaces its privileged main container with the CPU helper. |
+| Non-root to non-root, same UID/GID | Change image references | Reuse permissions and check access; no repeated full-tree repair on subsequent image upgrades. |
+
+Upgrade the Operator before changing the workload image. The existing
+StatefulSet supplies the image, startup settings, and configured identity for
+components whose runtime settings stay the same. This adoption path can use
+running workloads whose old image can no longer be pulled. Normal changes to
+the Pod template may still replace Pods.
+
+Use immutable tags or digests. For images without a fully specified runtime
+UID/GID, the Operator runs a short image-identity Pod, using the workload's pull
+secrets, service account name, node selector and tolerations. It executes `id`,
+mounts no data or API token, drops all capabilities, and stores the numeric user
+in its termination message. Owned probe Pods are reused and removed by garbage
+collection when the CR is deleted. The Operator service account needs `create`
+on Pods in addition to its existing read permissions, and `create` and `patch`
+on Events to record migration and helper events in the cluster namespace. For
+an upgrade, the previous identity comes from the recorded runtime user,
+explicit settings, or a probe of the image digest observed on existing Pods.
+A root-to-non-root migration that probes the target image keeps the resolved
+digest for the rollout and its retries. Images scheduled on multiple
+architectures must use the same UID/GID on each platform. Set an image index
+digest or configure both numeric IDs for those workloads because the kubelet
+may report a digest specific to the probe node's architecture.
+
+In namespaces enforcing Restricted Pod Security, configure numeric UID/GID in the existing
+container security context to avoid identity probes whose user is not yet known
+to admission. Automatic root-owned volume repair still needs a policy exception
+or storage administrator preparation.
+
+### Choose a PVC permission policy
+
+Set `volumePermissionMigration` on `feSpec`, `beSpec`, or `cnSpec` in a
+`DorisCluster`. For a disaggregated cluster, set it on `metaService`,
+`feSpec`, or an individual `computeGroups` entry. Omit the field to use
+`Auto`.
+
+`Auto` can repair a root-owned PVC when an existing Pod or a previous
+migration establishes its identity and the claim is dedicated to one
+StatefulSet ordinal. The repair init uses UID 0 with `privileged: false`
+and the `CHOWN`, `FOWNER`, and `DAC_OVERRIDE` capabilities. It works within
+the eligible mounts, skips symbolic links and other filesystems, and stops
+at hard links that would require changes. Shared and external volumes
+receive permission checks. Read-only mounts are excluded from repair.
+
+Use `VerifyOnly` when a storage administrator prepared the volumes or when
+you need an explicit identity change or rollback. A change affecting
+existing PVCs requires both numeric identities. For example, configure the
+following on a BE adopting root-owned data prepared for UID and GID 10001.
+
+```yaml
+spec:
+  beSpec:
+    systemInitMode: NodePrepared
+    volumePermissionMigration:
+      mode: VerifyOnly
+      source: {uid: 0, gid: 0}
+      target: {uid: 10001, gid: 10001}
+```
+
+The verifier runs as the target user. It checks access to the actual
+existing files and tests directory writes with a temporary file. The
+Operator adds neither a repair init nor an automatic `fsGroup` in
+`VerifyOnly`. Kubernetes or a CSI driver can still apply a configured
+`fsGroup`. Use a target and a Pod template that pass namespace admission.
+
+Helm accepts the same object under the corresponding component values.
+For disaggregated compute groups, set the common object under
+`computeSpec.volumePermissionMigration`. The object under
+`computeGroupOverrides.<uniqueId>.volumePermissionMigration` replaces that
+group's entire declaration.
+
+### Monitor or reverse a migration
+
+The Operator stores progress in a ConfigMap named
+`doris-volume-migration-<hash>` in the workload namespace. The
+`progress.json` entry records the claim name, PVC UID, ordinal, migration
+direction, phase, and verified Pod revision. A claim reaches `Verified`
+after the permission init succeeds and a Pod on the target revision is
+Ready. The repair instructions omit verified claims. A PVC finalizer
+prevents name reuse while a repair is still armed.
+
+An unchanged old Pod at each affected ordinal proves that the new
+revision has not mounted those claims. In that case, restoring the
+previous image and configuration cancels the migration. Once any old
+Pod has been replaced or the state is unclear, use a reverse
+`VerifyOnly` declaration after checking every PVC and preparing the
+permissions for the old user. Stop a running repair before changing
+its direction or mode. Keep the Operator and progress record during
+rollback, and confirm the restored template before replacing any
+failed Pod. Keep the same PVCs to preserve writes made after migration.
+
+A retained claim or a claim reused by a recreated StatefulSet needs
+a matching UID and recorded identity. For an unknown claim, confirm
+its contents and ownership and declare the direction with `VerifyOnly`.
+Apply scaling and mount layout changes separately from cross-identity
+migration.
+
+`fsGroup` support depends on the volume driver. Neither root nor a privileged
+container can bypass NFS `root_squash`, server-side ACLs, read-only exports, or
+admission policies. For a restricted export, the storage administrator must
+prepare the actual exported Doris directories on the server for the target
+numeric UID/GID (or equivalent ACLs), including existing files and parent
+traversal permissions. Keep `root_squash`; the CPU helper does not solve
+this. Policies prohibiting every UID-0 container also prohibit automatic
+legacy ownership repair. Prepare storage externally in those environments.
+
+## Privileged helper
+
+`enableWorkloadGroup: true` on BE, CN, or a compute group requests Workload
+Group CPU control. For a root identity the Operator keeps the earlier
+behavior: the main container runs privileged and the image entrypoint
+prepares the cgroup. For a non-root identity the Operator adds a restartable
+init sidecar (`doris-cgroup-helper`) and a shared Pod process namespace.
+Only the helper mounts the host cgroup filesystem. The Doris container keeps
+its resolved UID and GID and runs without Linux capabilities. The Operator
+records a `WorkloadGroupHelperAttached` event when it rolls out a new or
+changed helper for a component.
+
+Before a new helper rollout, the Operator dry-runs the generated Pod with
+the API server. The server must support restartable init sidecars, enabled by
+default from Kubernetes 1.29. Namespace admission must allow the privileged
+sidecar, the host cgroup mount, and mount propagation. At startup the helper
+requires Linux cgroup v2, the CPU controller, and a containerd systemd scope
+under the current Pod. Check the kubelet on every eligible node for
+restartable-sidecar support. `dorisctl preflight --probe` checks cgroup v2
+and the CPU controller on each eligible node.
+
+The main wrapper writes its PID and process generation to a fixed file. The
+helper checks the PID generation, UID, GID, Pod scope, and shared control
+mount. It acknowledges the request only after mounting the container's
+existing memory domain as `/doris-helper/cgroup/query`. The BE process stays in
+that domain. Doris moves WG worker threads into its threaded children. The
+helper delegates cgroup directory creation and membership while keeping
+`cpu.max`, `memory.max`, and the parent `cgroup.type` under root ownership.
+The Doris container can see its own delegation view.
+
+The helper reuses the request after a helper-only restart and validates the
+new process after a main-container restart. The readiness probe checks the
+acknowledged process generation and the query mount. A node that fails
+these checks keeps the first replaced Pod from becoming ready, which stops
+the rolling update there. If a rollout stalls, check the workload event and
+the relevant container logs. To back out, set `enableWorkloadGroup: false`
+for the component or schedule it on supported nodes. A StatefulSet may need
+the stuck Pod deleted before it replaces it with the corrected template.
+
+| Diagnostic | Where to look |
+| --- | --- |
+| `HelperAdmissionBlocked` | Operator event and API admission response. |
+| `HelperPlatformUnsupported` | Operator output for API-side sidecar support, or helper logs for cgroup v2, controller, and CRI scope. |
+| `HelperHandshakeTimeout` or `HelperHandshakeRejected` | Helper and main startup logs for process identity, sidecar startup, and mount propagation. |
+| `HelperConfigInvalid` | The component security context, config mount, and effective `be.conf`. |
+
+The wrapper preserves the last explicit positive `num_cores` in the
+prepared `be.conf`. Otherwise it uses the process CPU affinity and the
+tightest finite `cpu.max` at the container or its cgroup ancestors.
+Fractional quota capacity rounds up to an integer. It reads the prepared
+config again after a main-container restart. With the helper enabled, the
+entrypoint's `BE_CPU_LIMIT` override is disabled so it cannot replace the
+explicit or calculated value.
+
+Leave `doris_cgroup_cpu_path` unset or set it to
+`/doris-helper/cgroup` for a non-root component. Keep `enableWorkloadGroup`
+when moving a component from a root image to a non-root image. Root
+components keep the original Workload Group behavior even while non-root
+components in the same cluster use the helper. An adopted legacy component
+with no recorded or explicit non-root identity keeps its current template
+until the image or identity is changed. A legacy component whose CR already
+declares a non-root identity (`runAsUser` or `runAsNonRoot`) together with
+`enableWorkloadGroup` gets the helper after the Operator upgrade. Setting
+`enableWorkloadGroup: false` removes the sidecar, its mounts, and its startup
+wrapper on the next Pod rollout.
+
+Workload Group CPU control is independent of node initialization. BE, CN,
+and Compute select node initialization with `systemInitMode`. See
+[Choose how to prepare BE nodes](non-root-k8s-preflight.md#choose-how-to-prepare-be-nodes).
+
+## CPU and memory accounting
+
+A threaded CPU child has no memory controller of its own. Some Doris images
+check only the leaf `cgroup.controllers` before looking for ancestor memory
+files; moving the whole BE process there makes them fall back to host RAM. The
+kernel limit remains enforced, but the inflated Doris budget can cause OOMs.
+
+The helper avoids that layout. BE's leader stays in its original container
+memory domain and sees the real `memory.max`; WG worker threads share that same
+memory domain while their CPU usage is controlled in threaded children. This
+requires no BE memory-reader patch and no numeric `mem_limit` override. Test the
+actual image with `enableWorkloadGroup` off and on, including memory detection,
+WG CPU quotas, Pod resource limits, and both helper and main-container restarts.
+With the field off, a non-root component has no OS-level WG resource control;
+with it on, the helper must preserve the resource behavior expected from a root
+deployment.

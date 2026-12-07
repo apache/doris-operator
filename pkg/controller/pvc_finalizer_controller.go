@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	corev1 "k8s.io/api/core/v1"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -54,7 +55,7 @@ func (r *PVCFinalizerReconciler) Init(mgr ctrl.Manager, options *Options) {
 
 func pvcDeletionRequested(obj client.Object) bool {
 	pvc, ok := obj.(*corev1.PersistentVolumeClaim)
-	return ok && !pvc.DeletionTimestamp.IsZero() && len(resource.ManagedPVCFinalizers(pvc)) != 0
+	return ok && !pvc.DeletionTimestamp.IsZero() && (len(resource.ManagedPVCFinalizers(pvc)) != 0 || runtimeuser.HasMigrationProtection(pvc))
 }
 
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=get;list;watch;patch;update
@@ -70,6 +71,15 @@ func (r *PVCFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	if !pvcDeletionRequested(&pvc) {
 		return ctrl.Result{}, nil
+	}
+	if runtimeuser.HasMigrationProtection(&pvc) {
+		released, err := runtimeuser.ReleaseMigrationProtection(ctx, r.Client, reader, &pvc)
+		if err != nil {
+			return ctrl.Result{}, client.IgnoreNotFound(err)
+		}
+		if !released {
+			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
 	}
 	lifecycle := &sc.DisaggregatedSubDefaultController{K8sclient: r.Client, APIReader: reader}
 	if err := lifecycle.FinishPVCDeletion(ctx, &pvc); err != nil {

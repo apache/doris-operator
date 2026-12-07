@@ -25,6 +25,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/tools/record"
@@ -102,11 +103,11 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return err
 	}
 
-	st := be.buildBEStatefulSet(dcr, config)
-	if _, err := resource.ApplyBESystemInit(&st.Spec.Template.Spec, beSpec.SystemInitMode, beSpec.SkipDefaultSystemInit, config); err != nil {
-		return fmt.Errorf("spec.beSpec: %w", err)
+	st, err := be.RenderStatefulSet(ctx, dcr, config)
+	if err != nil {
+		return err
 	}
-	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {
+	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
 	}
 	if !be.PrepareReconcileResources(ctx, dcr, v1.Component_BE) {
@@ -119,7 +120,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		be.useNewDefaultValuesInStatefulset(st)
 	}
 
-	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, &st, be.statefulSetsEqual, ndf); err != nil {
+	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual, ndf); err != nil {
 		klog.Errorf("fe controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			st.Name, st.Namespace, dcr.Name, err.Error())
 		return err
@@ -152,4 +153,24 @@ func (be *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) 
 	}
 
 	return true, nil
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
+	beSpec := dcr.Spec.BeSpec
+	st := be.buildBEStatefulSet(dcr, config)
+	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
+		WorkloadGroup: beSpec.EnableWorkloadGroup, Config: config}
+	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy, beSpec.VolumePermissionMigration); err != nil {
+		runtimeuser.ReportMigrationError(be.K8srecorder, dcr, err)
+		return nil, fmt.Errorf("spec.beSpec: %w", err)
+	}
+	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {
+		return nil, err
+	}
+	if err := runtimeuser.AttachHelper(&st, policy.WorkloadGroup); err != nil {
+		return nil, err
+	}
+	be.useNewDefaultValuesInStatefulset(&st)
+	return &st, nil
 }

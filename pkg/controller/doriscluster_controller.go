@@ -102,7 +102,8 @@ var (
 //+kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="core",resources=endpoints,verbs=get;watch;list
-//+kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch
+//+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+//+kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;update;watch
 //+kubebuilder:rbac:groups=admissionregistration,resources=validatingwebhookconfigurations,verbs=get;list;update;watch
 
@@ -269,6 +270,7 @@ func (r *DorisClusterReconciler) resourceClean(ctx context.Context, dcr *dorisv1
 func (r *DorisClusterReconciler) resourceBuilder(builder *ctrl.Builder) *ctrl.Builder {
 	return builder.For(&dorisv1.DorisCluster{}).
 		Owns(&appv1.StatefulSet{}, controller_builder.MatchEveryOwner).
+		Owns(&corev1.Pod{}, controller_builder.MatchEveryOwner).
 		Owns(&corev1.Service{}, controller_builder.MatchEveryOwner).
 		Owns(&autoscalingv2.HorizontalPodAutoscaler{}, controller_builder.MatchEveryOwner)
 }

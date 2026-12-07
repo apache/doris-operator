@@ -1279,10 +1279,12 @@ spec:
                     type: boolean
                   enableWorkloadGroup:
                     description: |-
-                      EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-                      Default value is 'false'.
-                      Enabling it means that the container must be started in privileged mode.
-                      Please confirm whether the host machine and k8s cluster allow it.
+                      EnableWorkloadGroup enables Workload Group CPU control. Default value is 'false'.
+                      A root BE runs its container in privileged mode. A non-root BE keeps its unprivileged
+                      container, and the Operator adds the privileged doris-cgroup-helper sidecar. The helper
+                      requires restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd
+                      systemd scope on the node.
+                      Please confirm whether the host machine and k8s cluster allow the privileged container.
                       Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
                     type: boolean
                   envVars:
@@ -2220,6 +2222,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 required:
                 - image
                 type: object
@@ -6170,6 +6216,14 @@ spec:
                             type: string
                         type: object
                     type: object
+                  enableWorkloadGroup:
+                    description: |-
+                      EnableWorkloadGroup enables Workload Group CPU control on CN, as it does on BE.
+                      Default value is 'false'. A root CN runs its container in privileged mode. A non-root
+                      CN keeps its unprivileged container, and the Operator adds the privileged
+                      doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+                      cgroup v2, the CPU controller and a containerd systemd scope on the node.
+                    type: boolean
                   envVars:
                     description: cnEnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -7105,6 +7159,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 required:
                 - image
                 type: object
@@ -9234,6 +9332,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 required:
                 - image
                 type: object
@@ -10797,10 +10939,12 @@ spec:
                       type: object
                     enableWorkloadGroup:
                       description: |-
-                        EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-                        Default value is 'false'.
-                        Enabling it means that the container must be started in privileged mode.
-                        Please confirm whether the host machine and k8s cluster allow it.
+                        EnableWorkloadGroup enables Workload Group CPU control for this compute group.
+                        Default value is 'false'. A root compute container runs in privileged mode. A non-root
+                        compute container stays unprivileged, and the Operator adds the privileged
+                        doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+                        cgroup v2, the CPU controller and a containerd systemd scope on the node.
+                        Please confirm whether the host machine and k8s cluster allow the privileged container.
                         Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
                       type: boolean
                     envVars:
@@ -11942,6 +12086,50 @@ spec:
                       description: the unique identifier of compute group, first register
                         in fe will use UniqueId as compute group name.
                       type: string
+                    volumePermissionMigration:
+                      description: VolumePermissionMigration controls the handling
+                        of previous PVC permissions.
+                      properties:
+                        mode:
+                          description: Mode defaults to Auto. VerifyOnly checks prepared
+                            volumes as the target identity.
+                          enum:
+                          - Auto
+                          - VerifyOnly
+                          type: string
+                        source:
+                          description: Source and Target specify the direction of
+                            an externally prepared migration.
+                          properties:
+                            gid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                            uid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                          required:
+                          - gid
+                          - uid
+                          type: object
+                        target:
+                          description: VolumePermissionIdentity is the numeric owner
+                            of a workload's data.
+                          properties:
+                            gid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                            uid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                          required:
+                          - gid
+                          - uid
+                          type: object
+                      type: object
                   required:
                   - uniqueId
                   type: object
@@ -14249,6 +14437,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 type: object
               kerberosInfo:
                 description: KerberosInfo contains a series of access key files, Provides
@@ -16581,6 +16813,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 type: object
               runtimeConfigPersistence:
                 description: |-

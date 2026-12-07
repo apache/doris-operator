@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -32,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/selection"
 	"k8s.io/apimachinery/pkg/util/uuid"
+	k8sversion "k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/utils/ptr"
@@ -49,9 +51,18 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	check := c.name + " Pod admission"
 	admitted := probes.api.Create(ctx, selected, client.DryRunAll)
 	if admitted != nil {
-		r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
+		if c.previous != nil && apierrors.IsForbidden(admitted) && strings.Contains(admitted.Error(), "exceeded quota:") {
+			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods; assess actual rollout capacity")
+		} else {
+			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
+		}
+	} else if hasHelper(c.template.Spec) && !hasHelper(selected.Spec) {
+		r.add(blocked, check, "API admission removed restartable init sidecars required by the Workload Group helper")
 	} else {
 		r.add(passed, check, "API server accepted the representative Pod using the CLI identity")
+	}
+	if oldOperator && (hasHelper(c.template.Spec) || (c.migration != nil && ptr.Deref(c.migration.Mode, "Auto") == "VerifyOnly")) {
+		r.add(blocked, c.name+" operator", "upgrade the installed Operator for the requested Workload Group helper or VerifyOnly behavior")
 	}
 	uid, gid := configuredRuntimeIDs(c.template.Spec)
 	if !live && (uid == nil || gid == nil) {
@@ -60,10 +71,11 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	mainSecurity := c.template.Spec.Containers[0].SecurityContext
 	privilegedMain := mainSecurity != nil && ptr.Deref(mainSecurity.Privileged, false)
 	nonRoot := uid != nil && *uid != 0
-	if nonRoot && c.workloadGroup {
-		r.add(blocked, c.name, "set enableWorkloadGroup: false for the non-privileged main container")
-	} else if nonRoot && privilegedMain {
-		r.add(blocked, c.name, "set containerSecurityContext.privileged: false for the non-privileged main container")
+	if nonRoot && privilegedMain {
+		r.add(blocked, c.name, "set containerSecurityContext.privileged: false for the non-root main container; enableWorkloadGroup provides CPU control through the helper")
+	}
+	if hasHelper(c.template.Spec) {
+		r.add(advice, c.name+" Workload Group", "enableWorkloadGroup on this non-root component adds the privileged doris-cgroup-helper sidecar; each eligible node needs restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd systemd scope")
 	}
 
 	automatic := c.systemInit.Mode == resource.SystemInitOperator
@@ -91,7 +103,14 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 		}
 	}
 	if c.be && !live {
-		r.add(pending, c.name+" BE nodes", "use --probe or verify vm.max_map_count, swap and BE nofile on every eligible node with %s", contact)
+		settings := "vm.max_map_count, swap and BE nofile"
+		if hasHelper(c.template.Spec) {
+			settings = "vm.max_map_count, swap, BE nofile, cgroup v2 and the CPU controller"
+		}
+		r.add(pending, c.name+" BE nodes", "use --probe or verify %s on every eligible node with %s", settings, contact)
+	}
+	if (c.previous != nil && len(c.previous.Spec.VolumeClaimTemplates) > 0) || len(c.progress) != 0 {
+		r.add(pending, c.name+" existing volumes", "verify existing PVC contents as the target UID/GID before upgrading; live storage probes use disposable claims")
 	}
 	if len(c.claims) != 0 && !live {
 		r.add(pending, c.name+" volumes", "use --probe to verify disposable volumes with the configured StorageClass and runtime user")
@@ -167,18 +186,22 @@ func configuredRuntimeIDs(pod corev1.PodSpec) (uid, gid *int64) {
 	return uid, gid
 }
 
-const nodeProbe = "id -u; id -g; cat /proc/sys/vm/max_map_count; ulimit -n; awk 'NR > 1 { active = 1 } END { print active + 0 }' /proc/swaps"
+// The last field reports the cgroup layout the helper checks at startup:
+// cgroup v2 and the CPU controller available to the container.
+const nodeProbe = "id -u; id -g; cat /proc/sys/vm/max_map_count; ulimit -n; awk 'NR > 1 { active = 1 } END { print active + 0 }' /proc/swaps; " +
+	"if [ ! -f /sys/fs/cgroup/cgroup.controllers ]; then echo v1; elif grep -qw cpu /sys/fs/cgroup/cgroup.controllers; then echo v2-cpu; else echo v2; fi"
 
 type nodeSettings struct {
 	uid, gid, mapCount int64
 	nofile             string
 	swap               bool
+	cgroup             string
 }
 
 func parseNodeSettings(log string) (nodeSettings, error) {
 	fields := strings.Fields(log)
-	if len(fields) != 5 {
-		return nodeSettings{}, fmt.Errorf("expected UID, GID, vm.max_map_count, nofile and swap from the probe")
+	if len(fields) != 6 {
+		return nodeSettings{}, fmt.Errorf("expected UID, GID, vm.max_map_count, nofile, swap and cgroup from the probe")
 	}
 	values := make([]int64, 3)
 	for i := range values {
@@ -196,13 +219,16 @@ func parseNodeSettings(log string) (nodeSettings, error) {
 	if fields[4] != "0" && fields[4] != "1" {
 		return nodeSettings{}, fmt.Errorf("invalid swap probe result")
 	}
-	return nodeSettings{uid: values[0], gid: values[1], mapCount: values[2], nofile: fields[3], swap: fields[4] == "1"}, nil
+	if !slices.Contains([]string{"v1", "v2", "v2-cpu"}, fields[5]) {
+		return nodeSettings{}, fmt.Errorf("invalid cgroup probe result")
+	}
+	return nodeSettings{uid: values[0], gid: values[1], mapCount: values[2], nofile: fields[3], swap: fields[4] == "1", cgroup: fields[5]}, nil
 }
 
 func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component, automatic bool, contact string) {
 	var nodes corev1.NodeList
 	if err := probes.api.List(ctx, &nodes); err != nil {
-		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes: %v", err)
+		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes (%s)", apiReason(err))
 		return
 	}
 	eligible := 0
@@ -218,19 +244,48 @@ func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component
 		pod := c.probePod(nodeProbe)
 		pinNode(&pod.Spec, node.Name)
 		log, _, err := probes.runPod(ctx, pod)
-		if err != nil {
+		var actual nodeSettings
+		var parseErr error
+		if err == nil {
+			actual, parseErr = parseNodeSettings(log)
+		}
+		if hasHelper(c.template.Spec) {
+			r.checkHelperNode(check+" helper", node, actual.cgroup)
+		}
+		switch {
+		case err != nil:
 			r.probeFailure(check, err, false)
-			continue
+		case parseErr != nil:
+			r.add(pending, check, "%v", parseErr)
+		default:
+			r.checkBENodeSettings(c, check, actual, automatic, contact)
 		}
-		actual, err := parseNodeSettings(log)
-		if err != nil {
-			r.add(pending, check, "%v", err)
-			continue
-		}
-		r.checkBENodeSettings(c, check, actual, automatic, contact)
 	}
 	if eligible == 0 {
 		r.add(pending, c.name+" BE nodes", "no Ready schedulable nodes matched the Pod's node selection and tolerations")
+	}
+}
+
+// checkHelperNode uses node status and, when available, the cgroup layout seen
+// by the node probe. Only the helper itself can verify the systemd scope.
+func (r *report) checkHelperNode(check string, node corev1.Node, cgroup string) {
+	info := node.Status.NodeInfo
+	version, err := k8sversion.ParseSemantic(info.KubeletVersion)
+	switch {
+	case info.OperatingSystem != "" && info.OperatingSystem != "linux":
+		r.add(blocked, check, "the Workload Group helper requires Linux")
+	case info.ContainerRuntimeVersion != "" && !strings.HasPrefix(info.ContainerRuntimeVersion, "containerd://"):
+		r.add(blocked, check, "the Workload Group helper requires a containerd systemd scope")
+	case err == nil && version.LessThan(k8sversion.MustParseSemantic("1.29.0")):
+		r.add(blocked, check, "kubelet version predates supported restartable init sidecars")
+	case cgroup == "v1":
+		r.add(blocked, check, "the node does not use Linux cgroup v2, which the Workload Group helper requires")
+	case cgroup == "v2":
+		r.add(blocked, check, "the cgroup v2 CPU controller is unavailable to containers on this node")
+	case cgroup == "v2-cpu":
+		r.add(pending, check, "cgroup v2 and the CPU controller are available; verify the containerd systemd scope using the actual Workload Group helper")
+	default:
+		r.add(pending, check, "verify Linux cgroup v2 and the containerd systemd scope using the actual Workload Group helper")
 	}
 }
 
@@ -368,9 +423,22 @@ func pinNode(spec *corev1.PodSpec, node string) {
 }
 
 func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node string, err error) {
+	err = p.withProbePod(ctx, pod, "probe", func(observed *corev1.Pod, status corev1.ContainerStatus) error {
+		logs, err := p.kube.CoreV1().Pods(observed.Namespace).GetLogs(observed.Name,
+			&corev1.PodLogOptions{Container: status.Name, LimitBytes: ptr.To(int64(4096))}).DoRaw(ctx)
+		if err != nil {
+			return fmt.Errorf("read probe output (%s)", apiReason(err))
+		}
+		output, node = string(logs), observed.Spec.NodeName
+		return nil
+	})
+	return output, node, err
+}
+
+func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, container string, complete func(*corev1.Pod, corev1.ContainerStatus) error) (err error) {
 	pod.Spec.ActiveDeadlineSeconds = ptr.To(int64(p.timeout.Seconds()) + 5)
 	if err = p.create(ctx, pod); err != nil {
-		return "", "", err
+		return err
 	}
 	owned := pod.DeepCopy()
 	defer func() { err = errors.Join(err, p.cleanup(ctx, owned)) }()
@@ -382,11 +450,11 @@ func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node 
 			return false, fmt.Errorf("probe Pod was replaced")
 		}
 		for _, s := range pod.Status.ContainerStatuses {
-			if s.Name == "probe" && s.State.Terminated != nil {
+			if s.Name == container && s.State.Terminated != nil {
 				if s.State.Terminated.ExitCode != 0 {
 					return false, probeExitError(s.State.Terminated.ExitCode)
 				}
-				return true, nil
+				return true, complete(pod, s)
 			}
 		}
 		if pod.Status.Phase == corev1.PodFailed {
@@ -395,13 +463,9 @@ func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node 
 		return false, nil
 	})
 	if err != nil {
-		return "", "", fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod))
+		return fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod))
 	}
-	logs, err := p.kube.CoreV1().Pods(pod.Namespace).GetLogs(pod.Name, &corev1.PodLogOptions{Container: "probe", LimitBytes: ptr.To(int64(4096))}).DoRaw(ctx)
-	if err != nil {
-		return "", "", fmt.Errorf("read probe output (%s)", apiReason(err))
-	}
-	return string(logs), pod.Spec.NodeName, nil
+	return nil
 }
 
 func probeState(pod *corev1.Pod) string {

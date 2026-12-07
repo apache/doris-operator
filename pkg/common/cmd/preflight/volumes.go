@@ -137,13 +137,13 @@ func resolveStorageClass(ctx context.Context, api client.Reader, name *string) (
 		}
 		var class storagev1.StorageClass
 		if err := api.Get(ctx, client.ObjectKey{Name: *name}, &class); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read StorageClass API (%s)", apiReason(err))
 		}
 		return &class, nil
 	}
 	var classes storagev1.StorageClassList
 	if err := api.List(ctx, &classes); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("read StorageClass API (%s)", apiReason(err))
 	}
 	var chosen *storagev1.StorageClass
 	for i := range classes.Items {
@@ -163,7 +163,7 @@ func resolveStorageClass(ctx context.Context, api client.Reader, name *string) (
 }
 
 func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms component, fdb *dv1.FDB, configMaps map[client.ObjectKey]*corev1.ConfigMap, storageEndpoint string, live bool) {
-	live = live && ms.template.Spec.Containers[0].Image != ""
+	live = live && len(ms.template.Spec.Containers) > 0 && ms.template.Spec.Containers[0].Image != ""
 	address := fdb.Address
 	if address == "" && fdb.ConfigMapNamespaceName.Name != "" {
 		ref := fdb.ConfigMapNamespaceName

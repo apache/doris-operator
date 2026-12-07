@@ -24,12 +24,20 @@ metadata:
   {{- .Values.Labels | nindent 4 }}
   {{- end }}
 spec:
+  {{- if ne .Values.runtimeConfigPersistence nil }}
+  runtimeConfigPersistence:
+    {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}
+  {{- end }}
   {{- if .Values.adminUser }}
   adminUser:
     name: {{ .Values.adminUser.name }}
     password: {{ .Values.adminUser.password }}
   {{- end }}
   metaService:
+    {{- if ne (.Values.msSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.msSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- with .Values.msSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -63,6 +71,10 @@ spec:
     {{- toYaml .Values.msSpec.nodeSelector | nindent 6 }}
     {{- end }}
   feSpec:
+    {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.feSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
     {{- with .Values.feSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -96,42 +108,54 @@ spec:
   {{- $originalContext := . -}}
   {{- range $index, $cgName := .Values.computeGroupNames }}
   - uniqueId: {{ $cgName }}
-    {{- with $originalContext.Values.computeSpec.securityContext }}
+    {{- $baseSpec := $originalContext.Values.computeSpec }}
+    {{- $groupOverride := index ($originalContext.Values.computeGroupOverrides | default dict) $cgName | default dict }}
+    {{- $compute := mergeOverwrite (deepCopy $baseSpec) (omit $groupOverride "volumePermissionMigration" "securityContext" "containerSecurityContext") }}
+    {{- range $key := list "volumePermissionMigration" "securityContext" "containerSecurityContext" }}
+      {{- if hasKey $groupOverride $key }}
+        {{- $_ := set $compute $key (index $groupOverride $key) }}
+      {{- end }}
+    {{- end }}
+    {{- if ne $compute.volumePermissionMigration nil }}
+    volumePermissionMigration:
+      {{- toYaml $compute.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- with $compute.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
     {{- end }}
-    {{- with $originalContext.Values.computeSpec.containerSecurityContext }}
+    {{- with $compute.containerSecurityContext }}
     containerSecurityContext:
       {{- toYaml . | nindent 6 }}
     {{- end }}
-    {{- if hasKey $originalContext.Values.computeSpec "skipDefaultSystemInit" }}
-    skipDefaultSystemInit: {{ $originalContext.Values.computeSpec.skipDefaultSystemInit }}
+    {{- if hasKey $compute "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ $compute.skipDefaultSystemInit }}
     {{- end }}
-    {{- if and (hasKey $originalContext.Values.computeSpec "systemInitMode") (ne $originalContext.Values.computeSpec.systemInitMode nil) }}
-    systemInitMode: {{ $originalContext.Values.computeSpec.systemInitMode | quote }}
+    {{- if and (hasKey $compute "systemInitMode") (ne $compute.systemInitMode nil) }}
+    systemInitMode: {{ $compute.systemInitMode | quote }}
     {{- end }}
-    {{- if hasKey $originalContext.Values.computeSpec "enableWorkloadGroup" }}
-    enableWorkloadGroup: {{ $originalContext.Values.computeSpec.enableWorkloadGroup }}
+    {{- if hasKey $compute "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ $compute.enableWorkloadGroup }}
     {{- end }}
-    {{- with $originalContext.Values.computeSpec.env }}
+    {{- with $compute.env }}
     envVars:
       {{- toYaml . | nindent 6 }}
     {{- end }}
-    replicas: {{ $originalContext.Values.computeSpec.replicas }}
-    image: {{ $originalContext.Values.computeSpec.image.repository }}:{{ $originalContext.Values.computeSpec.image.tag }}
-    {{- if $originalContext.Values.computeSpec.imagePullSecrets }}
+    replicas: {{ $compute.replicas }}
+    image: {{ $compute.image.repository }}:{{ $compute.image.tag }}
+    {{- if $compute.imagePullSecrets }}
     imagePullSecrets:
-    {{- toYaml $originalContext.Values.computeSpec.imagePullSecrets | nindent 6 }}
+    {{- toYaml $compute.imagePullSecrets | nindent 6 }}
     {{- end }}
-    {{- if $originalContext.Values.computeSpec.resources }}
-    {{- toYaml $originalContext.Values.computeSpec.resources | nindent 4 }}
+    {{- if $compute.resources }}
+    {{- toYaml $compute.resources | nindent 4 }}
     {{- end }}
     configMaps:
     - name: {{ include "be.configmap.name" . }}
       mountPath: {{ include "be.configmap.mountpath" . }}
-    logNotStore: {{ $originalContext.Values.computeSpec.logNotStore }}
-    {{- if $originalContext.Values.computeSpec.persistentVolumes }}
+    logNotStore: {{ $compute.logNotStore }}
+    {{- if $compute.persistentVolumes }}
     persistentVolumes:
-    {{- toYaml $originalContext.Values.computeSpec.persistentVolumes | nindent 4 }}
+    {{- toYaml $compute.persistentVolumes | nindent 4 }}
     {{- end }}
   {{- end }}

@@ -28,7 +28,11 @@ adminUser: {}
 
 
 # describe the ms specification for deploying.
+# Optional cluster policy field. Leave null to use the Operator default.
+runtimeConfigPersistence: null
+
 msSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
@@ -59,6 +63,7 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   # the electionNumber denotes the FE followers number.
@@ -112,11 +117,18 @@ computeGroupNames:
 - test-cg1
 
 # describe the compute group spec to deploy.
+# Optional per-group overrides keyed by uniqueId. Migration and security
+# contexts replace their entire value for that group.
+computeGroupOverrides: {}
+
 computeSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
   skipDefaultSystemInit: false
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
+  # Workload Group CPU control. A root compute group runs privileged. A non-root group
+  # gets the privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
   enableWorkloadGroup: false
   env: []
   replicas: 2

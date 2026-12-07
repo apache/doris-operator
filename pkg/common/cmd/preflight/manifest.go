@@ -24,17 +24,28 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"slices"
+	"strconv"
 	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	sub "github.com/apache/doris-operator/pkg/controller/sub_controller"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/cn"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/computegroups"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/disaggregated_fe"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/metaservice"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/fe"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
-	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -119,20 +130,47 @@ func getConfigMap(ctx context.Context, api client.Reader, maps map[client.Object
 }
 
 type component struct {
-	name, namespace   string
-	be, workloadGroup bool
-	systemInit        resource.BESystemInitPolicy
-	template          corev1.PodTemplateSpec
-	claims            []corev1.PersistentVolumeClaim
+	name, namespace string
+	be              bool
+	systemInit      resource.BESystemInitPolicy
+	template        corev1.PodTemplateSpec
+	claims          []corev1.PersistentVolumeClaim
+	statefulSet     *appsv1.StatefulSet
+	previous        *appsv1.StatefulSet
+	renderErr       error
+	migration       *v1.VolumePermissionMigration
+	nodeMode        *string
+	source, target  *runtimeuser.IdentityEvidence
+	progress        []runtimeuser.PVCMigrationProgress
+	progressErr     error
+	startupChecks   string
 }
 
 func (c component) admissionPod() *corev1.Pod {
+	spec := c.template.Spec.DeepCopy()
+	// The StatefulSet controller appends or replaces claim-template volumes
+	// on each Pod. Use the first ordinal's actual claim references.
+	ordinal := int32(0)
+	if c.statefulSet != nil && c.statefulSet.Spec.Ordinals != nil {
+		ordinal = c.statefulSet.Spec.Ordinals.Start
+	}
+	for _, claim := range c.claims {
+		index := slices.IndexFunc(spec.Volumes, func(v corev1.Volume) bool { return v.Name == claim.Name })
+		volume := corev1.Volume{Name: claim.Name, VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
+			ClaimName: resource.BuildPVCName(c.statefulSet.Name, strconv.FormatInt(int64(ordinal), 10), claim.Name),
+		}}}
+		if index == -1 {
+			spec.Volumes = append(spec.Volumes, volume)
+		} else {
+			spec.Volumes[index] = volume
+		}
+	}
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "doris-preflight-", Namespace: c.namespace, Labels: c.template.Labels, Annotations: c.template.Annotations,
-	}, Spec: *c.template.Spec.DeepCopy()}
+	}, Spec: *spec}
 }
 
-func buildComponents(ctx context.Context, api client.Reader, object *unstructured.Unstructured, maps map[client.ObjectKey]*corev1.ConfigMap) ([]component, *dv1.FDB, error) {
+func buildComponents(ctx context.Context, api *templateClient, object *unstructured.Unstructured) ([]component, *dv1.FDB, error) {
 	raw, err := object.MarshalJSON()
 	if err != nil {
 		return nil, nil, err
@@ -142,148 +180,159 @@ func buildComponents(ctx context.Context, api client.Reader, object *unstructure
 		if err := json.Unmarshal(raw, &cluster); err != nil {
 			return nil, nil, err
 		}
-		return disaggregatedComponents(ctx, api, maps, &cluster)
+		return disaggregatedComponents(ctx, api, &cluster)
 	}
 	var cluster v1.DorisCluster
 	if err := json.Unmarshal(raw, &cluster); err != nil {
 		return nil, nil, err
 	}
-	var components []component
 	if cluster.Spec.FeSpec == nil {
 		return nil, nil, fmt.Errorf("spec.feSpec is required for preflight")
 	}
-	type integratedItem struct {
-		kind                v1.ComponentType
-		name                string
-		base                *v1.BaseSpec
-		mode                *string
-		skip, workloadGroup bool
+	if err := prepareClusterPolicies(ctx, api, &cluster); err != nil {
+		return nil, nil, err
 	}
-	items := []integratedItem{{v1.Component_FE, "spec.feSpec", &cluster.Spec.FeSpec.BaseSpec, nil, false, false}}
+	type item struct {
+		kind      v1.ComponentType
+		key       string
+		base      *v1.BaseSpec
+		migration *v1.VolumePermissionMigration
+		nodeMode  *string
+		render    func(context.Context, *v1.DorisCluster, map[string]interface{}) (*appsv1.StatefulSet, error)
+	}
+	items := []item{{v1.Component_FE, "spec.feSpec", &cluster.Spec.FeSpec.BaseSpec, cluster.Spec.FeSpec.VolumePermissionMigration, nil,
+		fe.New(api, nil).RenderStatefulSet}}
 	if spec := cluster.Spec.BeSpec; spec != nil {
-		items = append(items, integratedItem{v1.Component_BE, "spec.beSpec", &spec.BaseSpec, spec.SystemInitMode, spec.SkipDefaultSystemInit, spec.EnableWorkloadGroup})
+		items = append(items, item{v1.Component_BE, "spec.beSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
+			be.New(api, nil).RenderStatefulSet})
 	}
 	if spec := cluster.Spec.CnSpec; spec != nil {
-		items = append(items, integratedItem{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.SystemInitMode, spec.SkipDefaultSystemInit, false})
+		items = append(items, item{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
+			cn.New(api, nil).RenderStatefulSet})
 	}
+	var components []component
 	for _, item := range items {
+		c := component{name: item.key, namespace: cluster.Namespace, be: item.kind != v1.Component_FE, migration: item.migration, nodeMode: item.nodeMode}
 		var configMaps []*corev1.ConfigMap
 		for _, ref := range resource.GetMountConfigMapInfo(item.base.ConfigMapInfo) {
-			cm, err := getConfigMap(ctx, api, maps, client.ObjectKey{Namespace: cluster.Namespace, Name: ref.ConfigMapName})
+			cm, err := getConfigMap(ctx, api, nil, client.ObjectKey{Namespace: cluster.Namespace, Name: ref.ConfigMapName})
 			if err != nil {
-				return nil, nil, fmt.Errorf("%s ConfigMap %s: %w", item.name, ref.ConfigMapName, err)
+				c.renderErr = fmt.Errorf("load referenced ConfigMap %s: %w", ref.ConfigMapName, err)
+				break
 			}
 			configMaps = append(configMaps, cm)
 		}
-		config := make(map[string]interface{})
-		if len(configMaps) != 0 {
-			var err error
-			config, err = resource.ResolveConfigMaps(configMaps, item.kind)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", item.name, err)
+		if c.renderErr == nil {
+			config := make(map[string]interface{})
+			if len(configMaps) != 0 {
+				config, c.renderErr = resource.ResolveConfigMaps(configMaps, item.kind)
+			}
+			if c.renderErr == nil {
+				api.source, api.target = nil, nil
+				c.statefulSet, c.renderErr = item.render(ctx, &cluster, config)
+				c.finish(ctx, api, &cluster, config)
+			} else {
+				c.renderErr = fmt.Errorf("could not parse the referenced Doris component configuration")
 			}
 		}
-		template := resource.NewPodTemplateSpec(&cluster, config, item.kind)
-		main := resource.NewBaseMainContainer(&cluster, config, item.kind)
-		main.Name = string(item.kind)
-		main.SecurityContext = item.base.ContainerSecurityContext.DeepCopy()
-		if item.workloadGroup {
-			if main.SecurityContext == nil {
-				main.SecurityContext = &corev1.SecurityContext{}
-			}
-			main.SecurityContext.Privileged = ptr.To(true)
-		}
-		template.Spec.Containers = []corev1.Container{main}
-		var policy resource.BESystemInitPolicy
-		if item.kind != v1.Component_FE {
-			var err error
-			policy, err = resource.ApplyBESystemInit(&template.Spec, item.mode, item.skip, config)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", item.name, err)
-			}
-		}
-		if item.kind == v1.Component_BE {
-			resource.UseNewDefaultInitContainerImage(&template)
-		}
-		_, _, sharedPaths := resource.BuildSharedVolumesAndVolumeMounts(cluster.Spec.SharedPersistentVolumeClaims, item.kind)
-		volumes, err := resource.GenerateEveryoneMountPathDorisPersistentVolume(item.base, sharedPaths, config, item.kind)
-		if err != nil {
-			return nil, nil, fmt.Errorf("%s: %w", item.name, err)
-		}
-		var claims []corev1.PersistentVolumeClaim
-		for _, volume := range volumes {
-			claims = append(claims, corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: volume.Name, Annotations: volume.Annotations}, Spec: volume.PersistentVolumeClaimSpec})
-		}
-		components = append(components, component{item.name, cluster.Namespace, item.kind != v1.Component_FE,
-			item.workloadGroup, policy, template, claims})
+		components = append(components, c)
 	}
 	return components, nil, nil
 }
 
-func disaggregatedComponents(ctx context.Context, api client.Reader, maps map[client.ObjectKey]*corev1.ConfigMap, cluster *dv1.DorisDisaggregatedCluster) ([]component, *dv1.FDB, error) {
-	var components []component
+func prepareClusterPolicies(ctx context.Context, c client.Client, cluster client.Object) error {
+	if err := feheap.EnsurePolicy(ctx, c, cluster); err != nil {
+		return fmt.Errorf("FE heap policy: %w", err)
+	}
+	if err := runtimeconfig.EnsurePolicy(ctx, c, cluster); err != nil {
+		return fmt.Errorf("runtime configuration persistence: %w", err)
+	}
+	return nil
+}
+
+func disaggregatedComponents(ctx context.Context, api *templateClient, cluster *dv1.DorisDisaggregatedCluster) ([]component, *dv1.FDB, error) {
+	if err := prepareClusterPolicies(ctx, api, cluster); err != nil {
+		return nil, nil, err
+	}
+	base := sc.DisaggregatedSubDefaultController{K8sclient: api, APIReader: api}
+	ms := &metaservice.DisaggregatedMSController{DisaggregatedSubDefaultController: base}
+	fe := &disaggregated_fe.DisaggregatedFEController{DisaggregatedSubDefaultController: base}
+	be := &computegroups.DisaggregatedComputeGroupsController{DisaggregatedSubDefaultController: base}
 	type item struct {
-		kind                           dv1.DisaggregatedComponentType
-		key, containerName, configFile string
-		spec                           *dv1.CommonSpec
-		mode                           *string
-		skip, workloadGroup            bool
+		key, configFile string
+		common          *dv1.CommonSpec
+		migration       *v1.VolumePermissionMigration
+		nodeMode        *string
+		render          func(context.Context, *dv1.DorisDisaggregatedCluster, map[string]interface{}) (*appsv1.StatefulSet, error)
 	}
 	items := []item{
-		{dv1.DisaggregatedMS, "spec.metaService", resource.DISAGGREGATED_MS_MAIN_CONTAINER_NAME, resource.MS_RESOLVEKEY, &cluster.Spec.MetaService.CommonSpec, nil, false, false},
-		{dv1.DisaggregatedFE, "spec.feSpec", resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME, resource.FE_RESOLVEKEY, &cluster.Spec.FeSpec.CommonSpec, nil, false, false},
+		{"spec.metaService", resource.MS_RESOLVEKEY, &cluster.Spec.MetaService.CommonSpec, cluster.Spec.MetaService.VolumePermissionMigration, nil, ms.RenderStatefulSet},
+		{"spec.feSpec", resource.FE_RESOLVEKEY, &cluster.Spec.FeSpec.CommonSpec, cluster.Spec.FeSpec.VolumePermissionMigration, nil, fe.RenderStatefulSet},
 	}
 	for i := range cluster.Spec.ComputeGroups {
 		group := &cluster.Spec.ComputeGroups[i]
-		items = append(items, item{dv1.DisaggregatedBE, fmt.Sprintf("spec.computeGroups[%s]", group.UniqueId),
-			resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME, resource.BE_RESOLVEKEY, &group.CommonSpec,
-			group.SystemInitMode, group.SkipDefaultSystemInit, group.EnableWorkloadGroup})
+		items = append(items, item{fmt.Sprintf("spec.computeGroups[%s]", group.UniqueId), resource.BE_RESOLVEKEY,
+			&group.CommonSpec, group.VolumePermissionMigration, group.SystemInitMode,
+			func(ctx context.Context, cluster *dv1.DorisDisaggregatedCluster, config map[string]interface{}) (*appsv1.StatefulSet, error) {
+				return be.RenderStatefulSet(ctx, cluster, group, config)
+			}})
 	}
-	builder := sub.DisaggregatedSubDefaultController{}
+	var components []component
 	for _, item := range items {
-		var config map[string]interface{}
-		for _, ref := range item.spec.ConfigMaps {
-			cm, err := getConfigMap(ctx, api, maps, client.ObjectKey{Namespace: cluster.Namespace, Name: ref.Name})
+		c := component{name: item.key, namespace: cluster.Namespace, be: item.configFile == resource.BE_RESOLVEKEY, migration: item.migration, nodeMode: item.nodeMode}
+		var values map[string]interface{}
+		for _, ref := range item.common.ConfigMaps {
+			cm, err := getConfigMap(ctx, api, nil, client.ObjectKey{Namespace: cluster.Namespace, Name: ref.Name})
 			if err != nil {
-				return nil, nil, fmt.Errorf("%s ConfigMap %s: %w", item.key, ref.Name, err)
+				c.renderErr = fmt.Errorf("load referenced ConfigMap %s: %w", ref.Name, err)
+				break
 			}
-			if content, ok := cm.Data[item.configFile]; ok && config == nil {
-				home := resource.DEFAULT_ROOT_PATH + "/" + strings.ToLower(string(item.kind))
-				config, err = resource.ParseDorisConfig([]byte(content), home, false)
+			if content, present := cm.Data[item.configFile]; present && values == nil {
+				home := resource.DEFAULT_ROOT_PATH + "/" + strings.TrimSuffix(item.configFile, ".conf")
+				if item.configFile == resource.MS_RESOLVEKEY {
+					home = resource.DEFAULT_ROOT_PATH + "/ms"
+				}
+				values, err = resource.ParseDorisConfig([]byte(content), home, false)
 				if err != nil {
-					return nil, nil, fmt.Errorf("%s could not parse %s in ConfigMap %s", item.key, item.configFile, ref.Name)
+					c.renderErr = fmt.Errorf("could not parse %s in ConfigMap %s", item.configFile, ref.Name)
+					break
 				}
 			}
 		}
-		template := resource.NewPodTemplateSpecWithCommonSpec(item.skip, item.spec, item.kind)
-		main := resource.NewContainerWithCommonSpec(item.spec)
-		main.Name = item.containerName
-		main.Env = item.spec.EnvVars
-		if item.workloadGroup {
-			main.SecurityContext = main.SecurityContext.DeepCopy()
-			if main.SecurityContext == nil {
-				main.SecurityContext = &corev1.SecurityContext{}
-			}
-			main.SecurityContext.Privileged = ptr.To(true)
+		if c.renderErr == nil {
+			api.source, api.target = nil, nil
+			c.statefulSet, c.renderErr = item.render(ctx, cluster, values)
+			c.finish(ctx, api, cluster, values)
 		}
-		volumes, mounts, claims := builder.BuildVolumesVolumeMountsAndPVCs(config, item.kind, item.spec)
-		configVolumes, configMounts := builder.BuildDefaultConfigMapVolumesVolumeMounts(item.spec.ConfigMaps)
-		template.Spec.Volumes = append(template.Spec.Volumes, volumes...)
-		template.Spec.Volumes = append(template.Spec.Volumes, configVolumes...)
-		main.VolumeMounts = append(main.VolumeMounts, mounts...)
-		main.VolumeMounts = append(main.VolumeMounts, configMounts...)
-		template.Spec.Containers = []corev1.Container{main}
-		var policy resource.BESystemInitPolicy
-		if item.kind == dv1.DisaggregatedBE {
-			var err error
-			policy, err = resource.ApplyBESystemInit(&template.Spec, item.mode, item.skip, config)
-			if err != nil {
-				return nil, nil, fmt.Errorf("%s: %w", item.key, err)
-			}
-			resource.UseNewDefaultInitContainerImage(&template)
-		}
-		components = append(components, component{item.key, cluster.Namespace, item.kind == dv1.DisaggregatedBE,
-			item.workloadGroup, policy, template, claims})
+		components = append(components, c)
 	}
 	return components, &cluster.Spec.MetaService.FDB, nil
+}
+
+func (c *component) finish(ctx context.Context, api *templateClient, owner client.Object, config map[string]interface{}) {
+	if c.statefulSet == nil || c.renderErr != nil {
+		return
+	}
+	c.template, c.claims = c.statefulSet.Spec.Template, c.statefulSet.Spec.VolumeClaimTemplates
+	var old appsv1.StatefulSet
+	if err := api.Get(ctx, client.ObjectKeyFromObject(c.statefulSet), &old); err == nil {
+		c.previous = &old
+	}
+	c.source, c.target = api.source, api.target
+	c.progress, c.progressErr = runtimeuser.ReadMigrationProgress(ctx, api, owner, c.statefulSet)
+	uid, _ := configuredRuntimeIDs(c.template.Spec)
+	if c.be {
+		c.systemInit.Mode = resource.SystemInitNodePrepared
+		for _, init := range c.template.Spec.InitContainers {
+			if init.Name == resource.DefaultSystemInitContainerName {
+				c.systemInit.Mode = resource.SystemInitOperator
+				break
+			}
+		}
+		c.startupChecks = resource.BEStartupCheckState(&c.template.Spec.Containers[0], config)
+		c.systemInit.StartupCheckUnverified = c.startupChecks == "unverified"
+		c.systemInit.LegacySkip = c.startupChecks == "skipped" && c.systemInit.Mode == resource.SystemInitNodePrepared
+		c.systemInit.IdentityUnspecified = uid == nil
+		c.systemInit.RequiresNewOperator = c.nodeMode != nil || (uid != nil && *uid != 0 && !c.systemInit.LegacySkip)
+	}
 }

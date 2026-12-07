@@ -45,7 +45,29 @@ type BESystemInitPolicy struct {
 // the CR nor an identity resolver supplies a UID, use the legacy default unless
 // runAsNonRoot requires a non-root image.
 func ApplyBESystemInit(pod *corev1.PodSpec, mode *string, skip bool, config map[string]interface{}) (BESystemInitPolicy, error) {
-	main := &pod.Containers[0]
+	return applyBESystemInit(pod, 0, nil, mode, skip, config)
+}
+
+// ApplyBESystemInitForUser applies the same policy using the resolved image identity.
+func ApplyBESystemInitForUser(pod *corev1.PodSpec, index int, uid int64, mode *string, skip bool, config map[string]interface{}) (BESystemInitPolicy, error) {
+	return applyBESystemInit(pod, index, &uid, mode, skip, config)
+}
+
+func ValidateBESystemInitMode(mode *string, skip bool) error {
+	if mode == nil {
+		return nil
+	}
+	if skip {
+		return fmt.Errorf("systemInitMode conflicts with skipDefaultSystemInit: true")
+	}
+	if *mode != SystemInitOperator && *mode != SystemInitNodePrepared {
+		return fmt.Errorf("invalid systemInitMode %q, use Operator or NodePrepared", *mode)
+	}
+	return nil
+}
+
+func applyBESystemInit(pod *corev1.PodSpec, index int, resolvedUID *int64, mode *string, skip bool, config map[string]interface{}) (BESystemInitPolicy, error) {
+	main := &pod.Containers[index]
 	var uid *int64
 	var runAsNonRoot bool
 	if sc := pod.SecurityContext; sc != nil {
@@ -57,19 +79,20 @@ func ApplyBESystemInit(pod *corev1.PodSpec, mode *string, skip bool, config map[
 		}
 		runAsNonRoot = ptr.Deref(sc.RunAsNonRoot, runAsNonRoot)
 	}
+	if resolvedUID != nil {
+		uid = resolvedUID
+	}
 	if uid != nil && *uid == 0 && runAsNonRoot {
 		return BESystemInitPolicy{}, fmt.Errorf("runAsNonRoot: true conflicts with runAsUser: 0")
 	}
 	nonRoot := runAsNonRoot || ptr.Deref(uid, 0) != 0
 	policy := BESystemInitPolicy{Mode: SystemInitOperator, LegacySkip: skip}
+	if err := ValidateBESystemInitMode(mode, skip); err != nil {
+		return policy, err
+	}
 	switch {
-	case mode != nil && skip:
-		return policy, fmt.Errorf("systemInitMode conflicts with skipDefaultSystemInit: true")
 	case mode != nil:
 		policy.Mode = *mode
-		if policy.Mode != SystemInitOperator && policy.Mode != SystemInitNodePrepared {
-			return policy, fmt.Errorf("invalid systemInitMode %q, use Operator or NodePrepared", policy.Mode)
-		}
 	case skip || nonRoot:
 		policy.Mode = SystemInitNodePrepared
 	default:
@@ -120,4 +143,16 @@ func beStartupCheckSetting(main *corev1.Container, config map[string]interface{}
 		}
 	}
 	return "", "", len(main.EnvFrom) != 0
+}
+
+// BEStartupCheckState describes the effective startup checks in a rendered BE.
+func BEStartupCheckState(main *corev1.Container, config map[string]interface{}) string {
+	_, value, unknown := beStartupCheckSetting(main, config)
+	if unknown {
+		return "unverified"
+	}
+	if value == "true" {
+		return "skipped"
+	}
+	return "enabled"
 }

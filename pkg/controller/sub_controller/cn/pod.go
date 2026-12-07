@@ -71,5 +71,9 @@ func (cn *Controller) cnContainer(dcr *v1.DorisCluster) corev1.Container {
 		Name:  resource.COMPONENT_TYPE,
 		Value: "COMPUTE",
 	})
+	// CN uses the BE entrypoint. Non-root CN replaces this with the CPU helper.
+	if dcr.Spec.CnSpec.EnableWorkloadGroup {
+		container.Env = append(container.Env, corev1.EnvVar{Name: resource.ENABLE_WORKLOAD_GROUP, Value: "true"})
+	}
 	return container
 }

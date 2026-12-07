@@ -61,6 +61,7 @@ var (
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;delete
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=create;get;list;watch;patch;update;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 type DisaggregatedClusterReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
@@ -210,6 +211,7 @@ func fdbClusterFile(obj client.Object) (string, bool) {
 func (dc *DisaggregatedClusterReconciler) resourceBuilder(builder *ctrl.Builder) *ctrl.Builder {
 	return builder.For(&dv1.DorisDisaggregatedCluster{}).
 		Owns(&appv1.StatefulSet{}, controller_builder.MatchEveryOwner).
+		Owns(&corev1.Pod{}, controller_builder.MatchEveryOwner).
 		Owns(&corev1.Service{}, controller_builder.MatchEveryOwner)
 }
 
