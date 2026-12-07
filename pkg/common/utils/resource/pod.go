@@ -30,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -81,6 +82,10 @@ const (
 	NODE_TOPOLOGYKEY = "kubernetes.io/hostname"
 
 	DEFAULT_INIT_IMAGE = "selectdb/alpine:latest"
+
+	DefaultSystemInitContainerName = "default-init"
+	MinBEMapCount                  = 2000000
+	MinBEOpenFiles                 = 60000
 
 	HEALTH_DISAGGREGATED_FE_PROBE_COMMAND = "/opt/apache-doris/fe_disaggregated_probe.sh"
 	HEALTH_DISAGGREGATED_BE_PROBE_COMMAND = "/opt/apache-doris/be_disaggregated_probe.sh"
@@ -1358,14 +1363,27 @@ func constructAffinity(dcrAffinity *corev1.Affinity, componentType v1.ComponentT
 
 // for DDC and DCR
 func constructBeDefaultInitContainer(defaultImage string) corev1.Container {
-	return newBaseInitContainer(
-		"default-init",
+	c := newBaseInitContainer(
+		DefaultSystemInitContainerName,
 		&v1.SystemInitialization{
 			Command:   []string{"/bin/sh"},
 			InitImage: defaultImage,
-			Args:      []string{"-c", "sysctl -w vm.max_map_count=2000000 && swapoff -a"},
+			Args: []string{"-c", fmt.Sprintf(`set -e
+map_count=$(cat /proc/sys/vm/max_map_count)
+if [ "$map_count" -lt %[1]d ]; then
+    sysctl -w vm.max_map_count=%[1]d
+fi
+active_swap=$(awk 'NR > 1 { print; exit }' /proc/swaps)
+if [ -n "$active_swap" ]; then
+    swapoff -a
+fi`, MinBEMapCount)},
 		},
 	)
+	// The main BE and its init container can share an image but run as different users.
+	c.SecurityContext.RunAsUser = ptr.To(int64(0))
+	c.SecurityContext.RunAsGroup = ptr.To(int64(0))
+	c.SecurityContext.RunAsNonRoot = ptr.To(false)
+	return c
 }
 
 // the default value has updated, when updated statefulset use new default value.

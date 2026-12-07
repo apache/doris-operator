@@ -19,6 +19,7 @@ package cn
 
 import (
 	"context"
+	"fmt"
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -106,6 +107,9 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	}
 
 	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
+	if _, err := resource.ApplyBESystemInit(&cnStatefulSet.Spec.Template.Spec, cnSpec.SystemInitMode, cnSpec.SkipDefaultSystemInit, config); err != nil {
+		return fmt.Errorf("spec.cnSpec: %w", err)
+	}
 	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {
 		klog.Infof("cn controller sync preparing resource for reconciling namespace %s name %s!", dcr.Namespace, dcr.Name)
 		return nil

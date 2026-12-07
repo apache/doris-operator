@@ -125,10 +125,14 @@ type BeSpec struct {
 	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
-	// SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-	// Default value is 'false'.
-	// Default System Init means that the container must be started in privileged mode.
-	// Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	//EnableFeAffinity schedule the be pod on the hosts that have fe pod. when in test situation or have 3 fe and 3 be nodes, and wants one fe and one be in same host.
@@ -165,6 +169,14 @@ type CnSpec struct {
 	//the foundation spec for creating cn software services.
 	BaseSpec `json:",inline"`
 
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	//AutoScalingPolicy auto scaling strategy

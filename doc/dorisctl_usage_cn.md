@@ -1,6 +1,8 @@
 
 # `dorisctl` 使用指南
 
+部署 Kubernetes 集群前，可以运行 `dorisctl preflight -f cluster.yaml` 检查集群配置和 Pod 准入。用 `--probe` 实测 BE 节点和临时卷权限。详见 [非 root 部署预检](non-root-k8s-preflight.md)。
+
 > 此文档由AI生成，仅供参考。
 
 `dorisctl` 是 Doris Operator 自带的命令行工具，用于从集群前端（FE）拉取节点元数据，帮助运维人员快速排查集群状态。它通过 FE 暴露的 MySQL 协议执行 `SHOW FRONTENDS` / `SHOW BACKENDS` 等语句，因此使用前需要确保能够以有权限的账号连接到 FE。

@@ -1,0 +1,224 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package preflight
+
+import (
+	"bytes"
+	"context"
+	"strings"
+	"testing"
+
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+func TestPreflightRenderIntegratedAndDisaggregatedInit(t *testing.T) {
+	for _, tc := range []struct {
+		name, yaml     string
+		wantComponents int
+	}{
+		{"integrated", `apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata:
+  name: integrated
+  namespace: doris
+spec:
+  feSpec:
+    image: doris:fe
+  beSpec:
+    image: doris:be
+    skipDefaultSystemInit: true
+    securityContext:
+      runAsUser: 10001
+      runAsNonRoot: true
+    persistentVolumes:
+    - name: data
+      mountPath: /opt/apache-doris/be/storage
+      persistentVolumeClaimSpec:
+        storageClassName: test
+`, 2},
+		{"disaggregated", `apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata:
+  name: disaggregated
+  namespace: doris
+spec:
+  metaService:
+    image: doris:ms
+  feSpec:
+    image: doris:fe
+  computeGroups:
+  - uniqueId: compute-1
+    image: doris:be
+    skipDefaultSystemInit: true
+    securityContext:
+      runAsUser: 10001
+      runAsNonRoot: true
+    persistentVolumes:
+    - persistentVolumeClaimSpec:
+        storageClassName: test
+`, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := decodeManifest(strings.NewReader(tc.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			components, _, err := buildComponents(context.Background(), nil, m.object, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(components) != tc.wantComponents {
+				t.Fatalf("got %d components", len(components))
+			}
+			be := components[len(components)-1]
+			if !be.systemInit.LegacySkip || len(be.claims) == 0 {
+				t.Fatal("lost configured skip or persistent volume")
+			}
+			withoutInit := be.admissionPod()
+			if len(withoutInit.Spec.InitContainers) != 0 || *withoutInit.Spec.SecurityContext.RunAsUser != 10001 {
+				t.Fatal("manual mode changed the main identity or left the default init")
+			}
+			env := withoutInit.Spec.Containers[0].Env
+			if len(env) == 0 || env[len(env)-1] != (corev1.EnvVar{Name: "SKIP_CHECK_ULIMIT", Value: "true"}) {
+				t.Fatal("manual mode lost the startup-check opt-out")
+			}
+
+			probe := be.probePod(nodeProbe)
+			if len(probe.Spec.Volumes)+len(probe.Spec.Containers[0].VolumeMounts)+len(probe.Spec.InitContainers) != 0 ||
+				!ptr.Deref(probe.Spec.SecurityContext.RunAsNonRoot, false) ||
+				ptr.Deref(probe.Spec.AutomountServiceAccountToken, true) {
+				t.Fatalf("probe inherited unnecessary cluster access: %+v", probe.Spec)
+			}
+			for _, mode := range []string{resource.SystemInitOperator, resource.SystemInitNodePrepared} {
+				input := strings.Replace(tc.yaml, "skipDefaultSystemInit: true", "systemInitMode: "+mode, 1)
+				m, err := decodeManifest(strings.NewReader(input))
+				if err != nil {
+					t.Fatal(err)
+				}
+				components, _, err := buildComponents(context.Background(), nil, m.object, nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				be := components[len(components)-1]
+				spec := be.admissionPod().Spec
+				if be.systemInit.Mode != mode || be.systemInit.LegacySkip {
+					t.Fatalf("unexpected system init policy: %+v", be.systemInit)
+				}
+				for _, env := range spec.Containers[0].Env {
+					if env.Name == "SKIP_CHECK_ULIMIT" {
+						t.Fatal("explicit system init mode disabled startup checks")
+					}
+				}
+				if mode == resource.SystemInitNodePrepared {
+					if len(spec.InitContainers) != 0 {
+						t.Fatal("NodePrepared injected an init container")
+					}
+					continue
+				}
+				if len(spec.InitContainers) != 1 {
+					t.Fatalf("got %d init containers", len(spec.InitContainers))
+				}
+				init := spec.InitContainers[0]
+				if init.Name != resource.DefaultSystemInitContainerName || init.Image != "doris:be" ||
+					ptr.Deref(init.SecurityContext.RunAsUser, int64(-1)) != 0 ||
+					ptr.Deref(init.SecurityContext.RunAsGroup, int64(-1)) != 0 ||
+					!ptr.Deref(init.SecurityContext.Privileged, false) {
+					t.Fatalf("unexpected init configuration: %+v", init)
+				}
+			}
+		})
+	}
+}
+
+func TestPreflightBENofile(t *testing.T) {
+	for _, tc := range []struct {
+		limit string
+		ok    bool
+	}{{"59999", false}, {"60000", true}, {"1048576", true}, {"unlimited", false}} {
+		t.Run(tc.limit, func(t *testing.T) {
+			var results report
+			spec := corev1.PodSpec{Containers: []corev1.Container{{Name: "be", Image: "apache/doris:be-4.1.5"}}}
+			c := component{template: corev1.PodTemplateSpec{Spec: spec}}
+			settings := nodeSettings{uid: 10001, gid: 0, mapCount: resource.MinBEMapCount, nofile: tc.limit}
+			results.checkBENodeSettings(c, "be node", settings, false, "admin")
+			want := blocked
+			if tc.ok {
+				want = passed
+			}
+			if len(results) != 1 || results[0].Status != want || !strings.Contains(results[0].Message, "nofile="+tc.limit) {
+				t.Fatalf("unexpected result: %+v", results)
+			}
+		})
+	}
+}
+
+func TestPreflightRecognizesReleasedOperatorTag(t *testing.T) {
+	deployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "doris-operator", Namespace: "test"},
+		Spec: appsv1.DeploymentSpec{Template: corev1.PodTemplateSpec{
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "operator", Image: "registry.example:5000/apache/doris:operator-26.0.1"},
+			}},
+		}},
+	}
+	var results report
+	api := fake.NewClientBuilder().WithObjects(deployment).Build()
+	if !checkOperator(context.Background(), api, "test", &results) {
+		t.Fatalf("release tag was not identified: %+v", results)
+	}
+}
+
+func TestPreflightNodeSettingsAndAffinity(t *testing.T) {
+	settings, err := parseNodeSettings("10001\n10001\n2000000\nunlimited\n0\n")
+	if err != nil || settings.swap || settings.nofile != "unlimited" || settings.mapCount != resource.MinBEMapCount {
+		t.Fatalf("unexpected parse result %+v, %v", settings, err)
+	}
+	for _, output := range []string{"10001 10001 2000000 60000", "10001 10001 2000000 bad 0", "10001 10001 2000000 60000 bad"} {
+		if _, err := parseNodeSettings(output); err == nil {
+			t.Fatalf("accepted incomplete node evidence %q", output)
+		}
+	}
+	spec := corev1.PodSpec{NodeSelector: map[string]string{"pool": "be"}}
+	pinNode(&spec, "worker")
+	node := corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "worker", Labels: map[string]string{"pool": "be"}},
+		Status: corev1.NodeStatus{Conditions: []corev1.NodeCondition{{Type: corev1.NodeReady, Status: corev1.ConditionTrue}}}}
+	if !eligibleNode(spec, node) {
+		t.Fatal("eligible node did not match")
+	}
+	node.Name = "other"
+	if eligibleNode(spec, node) {
+		t.Fatal("node outside required affinity matched")
+	}
+}
+
+func TestPreflightJSONAndUnknownResults(t *testing.T) {
+	var results report
+	results.add(pending, "node", "missing API access")
+	var output bytes.Buffer
+	if err := results.write(&output, "json", true); err == nil || !strings.Contains(output.String(), `"status":"PENDING"`) {
+		t.Fatalf("strict preflight did not report unverified node: %s, %v", output.String(), err)
+	}
+	if endpoint, err := normalizedEndpoint("https://example.net/my/path"); err != nil || endpoint != "example.net:443" {
+		t.Fatalf("unexpected storage endpoint: %s, %v", endpoint, err)
+	}
+}
