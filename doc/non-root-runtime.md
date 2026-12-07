@@ -1,18 +1,42 @@
+<!--
+Licensed to the Apache Software Foundation (ASF) under one
+or more contributor license agreements.  See the NOTICE file
+distributed with this work for additional information
+regarding copyright ownership.  The ASF licenses this file
+to you under the Apache License, Version 2.0 (the
+"License"); you may not use this file except in compliance
+with the License.  You may obtain a copy of the License at
+
+	http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing,
+software distributed under the License is distributed on an
+"AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+KIND, either express or implied.  See the License for the
+specific language governing permissions and limitations
+under the License.
+-->
+
 # Non-root images, privileged CPU helper, and existing volumes
 
-`DorisCluster` and `DorisDisaggregatedCluster` expose one new switch:
+This guide covers runtime identities, PVC permission migration, and Workload
+Group CPU control for non-root Doris images. For BE node initialization
+(`systemInitMode`) and `dorisctl preflight`, see
+[Preflight checks for non-root Doris on Kubernetes](non-root-k8s-preflight.md).
 
-```yaml
-spec:
-  enablePrivilegedHelper: false
-```
+The image supplies the process identity. Explicit existing
+`runAsUser`/`runAsGroup` settings take precedence over the image. Remove an
+explicit UID 0 override when switching to the image's non-root identity.
+`DorisCluster` and `DorisDisaggregatedCluster` add two settings:
 
-The default is `false`. The image supplies the process identity; this switch
-never changes the Doris process to root or makes its container privileged.
-Explicit existing `runAsUser`/`runAsGroup` settings take precedence over the
-image. Remove an explicit UID 0 override when switching to the image's non-root
-identity. UID/GID changes between two non-root images require a storage migration
-and are rejected rather than silently rewriting existing data.
+- `volumePermissionMigration` on a component selects how its existing PVCs are
+  prepared for a new identity. The default `Auto` repairs eligible dedicated
+  PVCs only for a root-to-non-root change. Other UID/GID changes, such as one
+  between two non-root images, are rejected rather than silently rewriting
+  existing data. Declare them with `VerifyOnly` after preparing the storage.
+- `spec.enablePrivilegedHelper` delegates CPU control for non-root BE, CN, and
+  Compute. The default is `false`. The switch never changes the Doris process
+  to root or makes its container privileged.
 
 ## Installation and upgrade
 
@@ -35,8 +59,9 @@ secrets, service account name, node selector and tolerations. It executes `id`,
 mounts no data or API token, drops all capabilities, and stores the numeric user
 in its termination message. Owned probe Pods are reused and removed by garbage
 collection when the CR is deleted. The Operator service account needs `create`
-on Pods in addition to its existing read permissions. For an upgrade, the previous identity comes from the recorded runtime user,
-explicit settings, or a probe of the image digest observed on existing Pods.
+on Pods in addition to its existing read permissions. For an upgrade, the
+previous identity comes from the recorded runtime user, explicit settings, or
+a probe of the image digest observed on existing Pods.
 A root-to-non-root migration that probes the target image keeps the resolved
 digest for the rollout and its retries. Images scheduled on multiple
 architectures must use the same UID/GID on each platform. Set an image index
@@ -180,13 +205,10 @@ template until the image or identity is changed. Disabling the helper
 removes the sidecar, its mounts, and its startup wrapper on the next Pod
 rollout.
 
-BE, CN, and Compute use `systemInitMode` to select node initialization.
-`Operator` runs `default-init` with root privileges. `NodePrepared` uses
-administrator-prepared nodes and retains BE startup checks. When the field is
-omitted, the resolved non-root identity selects `NodePrepared`, and root
-components follow the legacy policy. Setting `skipDefaultSystemInit: true`
-retains the historical opt-out and conflicts with either explicit mode.
-The helper switch controls CPU delegation independently.
+The helper switch controls CPU delegation independently of node
+initialization. BE, CN, and Compute select node initialization with
+`systemInitMode`. See
+[Choose how to prepare BE nodes](non-root-k8s-preflight.md#choose-how-to-prepare-be-nodes).
 
 ## CPU and memory accounting
 

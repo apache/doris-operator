@@ -33,10 +33,10 @@ For Helm, render the final manifests with the installation values first and pass
 
 - `systemInitMode: Operator` uses a privileged `default-init` with UID and GID 0. It raises low `vm.max_map_count` values and disables active swap that it can reach. BE still checks node settings and its own file-descriptor limit.
 - `systemInitMode: NodePrepared` uses nodes configured by the administrator and keeps BE's startup checks enabled. For all eligible nodes, set `vm.max_map_count` to at least 2000000, disable swap and give the BE container a numeric soft file-descriptor limit of at least 60000 for the 4.1.5 startup script.
-- Omitting `systemInitMode` selects `NodePrepared` when the security context sets a nonzero UID or requires `runAsNonRoot: true`. The legacy default init applies to root and unspecified identities. Set the mode explicitly to choose a policy when the image supplies the UID.
+- Omitting `systemInitMode` selects `NodePrepared` when the main container resolves to a non-root identity: a nonzero UID from the security context or the image, or `runAsNonRoot: true`. Root identities keep the legacy default init. An existing StatefulSet that the Operator adopts keeps its current init until its image, identity, or startup settings change. When the image supplies the UID, run Preflight with `--probe` so it can resolve the identity.
 - Omitting `systemInitMode` and setting `skipDefaultSystemInit: true` retains the historical behavior. The Operator removes `default-init` and injects `SKIP_CHECK_ULIMIT=true`. The legacy flag conflicts with either explicit mode.
 
-Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. Set `enableWorkloadGroup: false` for a non-privileged BE main container using the current cgroup implementation.
+Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. The legacy `enableWorkloadGroup` flag makes the BE main container privileged and is rejected for non-root BE and Compute. For Workload Group CPU control on non-root BE, CN, and Compute, set `enablePrivilegedHelper: true` instead. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
 
 The integrated chart exposes these settings under `feSpec`, `beSpec`, and
 `cnSpec`. The disaggregated chart uses `msSpec`, `feSpec`, and
