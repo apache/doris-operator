@@ -61,9 +61,10 @@ secrets, service account name, node selector and tolerations. It executes `id`,
 mounts no data or API token, drops all capabilities, and stores the numeric user
 in its termination message. Owned probe Pods are reused and removed by garbage
 collection when the CR is deleted. The Operator service account needs `create`
-on Pods in addition to its existing read permissions. For an upgrade, the
-previous identity comes from the recorded runtime user, explicit settings, or
-a probe of the image digest observed on existing Pods.
+on Pods in addition to its existing read permissions, and `create` and `patch`
+on Events to record migration and helper events in the cluster namespace. For
+an upgrade, the previous identity comes from the recorded runtime user,
+explicit settings, or a probe of the image digest observed on existing Pods.
 A root-to-non-root migration that probes the target image keeps the resolved
 digest for the rollout and its retries. Images scheduled on multiple
 architectures must use the same UID/GID on each platform. Set an image index
