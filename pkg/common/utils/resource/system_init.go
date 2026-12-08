@@ -115,7 +115,7 @@ func applyBESystemInit(pod *corev1.PodSpec, index int, resolvedUID *int64, mode 
 		// The normal builders already append this flag. Some callers, such as
 		// Preflight for Compute, assemble the main container from the common spec.
 		optOut := corev1.EnvVar{Name: skipBEStartupCheckEnv, Value: "true"}
-		if len(main.Env) == 0 || main.Env[len(main.Env)-1] != optOut {
+		if !slices.Contains(main.Env, optOut) {
 			main.Env = append(main.Env, optOut)
 		}
 	}
