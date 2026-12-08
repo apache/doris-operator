@@ -57,7 +57,10 @@ Confirm the deployed Operator and its service account separately if
 namespace policies differ.
 
 Use `--probe` when the image supplies the UID/GID. The CLI uses disposable
-Pods for identity and node settings. It preserves CPU and memory requests
+Pods for identity and node settings. With an explicit UID/GID, `--probe` also
+checks that the image's work directories that no volume replaces, such as
+`conf` and `log`, are writable by that identity; an image built for another
+`DORIS_UID`/`DORIS_GID` fails this check. It preserves CPU and memory requests
 and limits on probes. For dynamically provisioned filesystem probes, it
 uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
 checks a write, remount, and append. Storage-specific claim annotations
