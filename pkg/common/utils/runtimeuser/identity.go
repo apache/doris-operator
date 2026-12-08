@@ -111,7 +111,7 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 		if err != nil {
 			return resolvedIdentity{}, err
 		}
-		return readIdentityStatus(status, sc)
+		return readIdentityStatus(status, sc, main.Image)
 	}
 	var existing corev1.Pod
 	err := c.Get(ctx, client.ObjectKeyFromObject(&probe), &existing)
@@ -132,13 +132,13 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	}
 	for _, status := range existing.Status.ContainerStatuses {
 		if status.Name == "identity" {
-			return readIdentityStatus(status, sc)
+			return readIdentityStatus(status, sc, main.Image)
 		}
 	}
 	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe %s", name)
 }
 
-func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext) (resolvedIdentity, error) {
+func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext, requested string) (resolvedIdentity, error) {
 	if t := status.State.Terminated; t != nil {
 		id, err := parseIdentity(t.Message)
 		if t.ExitCode != 0 || err != nil {
@@ -148,7 +148,7 @@ func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContex
 			(id.UID == 0 && ptr.Deref(sc.RunAsNonRoot, false)) {
 			return resolvedIdentity{}, fmt.Errorf("image identity probe contradicts the configured runtime user")
 		}
-		return resolvedIdentity{id, pullableImage(status.ImageID)}, nil
+		return resolvedIdentity{id, pinnedImage(requested, status.ImageID)}, nil
 	}
 	if w := status.State.Waiting; w != nil {
 		return resolvedIdentity{}, fmt.Errorf("image identity probe is waiting (%s)", w.Reason)
@@ -179,6 +179,57 @@ func pullableImage(id string) string {
 	return id
 }
 
+// probeStuck reports a probe that cannot finish without a change: namespace
+// admission rejected it, or its image cannot be pulled or started.
+func probeStuck(err error) bool {
+	if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+		return true
+	}
+	for _, reason := range []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull", "CreateContainerConfigError", "probe failed"} {
+		if strings.Contains(err.Error(), reason) {
+			return true
+		}
+	}
+	return false
+}
+
+// imageRepository removes the tag and digest from an image reference.
+func imageRepository(image string) string {
+	if i := strings.Index(image, "@"); i >= 0 {
+		image = image[:i]
+	}
+	if colon := strings.LastIndex(image, ":"); colon > strings.LastIndex(image, "/") {
+		image = image[:colon]
+	}
+	return image
+}
+
+// imageDigest returns the "sha256:..." part of a pullable image reference.
+// A node can report the same content under another name: another registry
+// alias, or a local name that "ctr images import --digests" and "kind load"
+// give an imported archive. Such a local name refers to no registry.
+func imageDigest(id string) string {
+	ref := pullableImage(id)
+	if ref == "" || strings.HasPrefix(strings.TrimPrefix(ref, "docker.io/library/"), "import-") {
+		return ""
+	}
+	_, digest, _ := strings.Cut(ref, "@")
+	return digest
+}
+
+// pinnedImage pins the requested repository to the digest that the node
+// reported for it, so that every node pulls from the repository that the
+// cluster specifies, with its pull secrets, instead of an alias that only
+// the probe's node knows.
+func pinnedImage(requested, imageID string) string {
+	digest := imageDigest(imageID)
+	repository := imageRepository(requested)
+	if digest == "" || repository == "" {
+		return ""
+	}
+	return repository + "@" + digest
+}
+
 func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet, main corev1.Container) (string, error) {
 	if image := pullableImage(main.Image); image != "" {
 		return image, nil
@@ -194,7 +245,7 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 	if err := c.List(ctx, &pods, client.InNamespace(old.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return "", err
 	}
-	var image string
+	var digest string
 	for _, pod := range pods.Items {
 		if !metav1.IsControlledBy(&pod, old) ||
 			(old.Status.UpdateRevision != "" && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != old.Status.UpdateRevision) {
@@ -204,17 +255,21 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 			if status.Name != main.Name || status.ImageID == "" {
 				continue
 			}
-			candidate := pullableImage(status.ImageID)
-			if candidate == "" || (image != "" && image != candidate) {
+			candidate := imageDigest(status.ImageID)
+			if candidate == "" {
+				return "", fmt.Errorf("no pullable image digest observed for %s", main.Image)
+			}
+			if digest != "" && digest != candidate {
 				return "", fmt.Errorf("existing Pods have ambiguous image digests for %s", main.Image)
 			}
-			image = candidate
+			digest = candidate
 		}
 	}
-	if image == "" {
+	repository := imageRepository(main.Image)
+	if digest == "" || repository == "" {
 		return "", fmt.Errorf("no pullable image digest observed for %s", main.Image)
 	}
-	return image, nil
+	return repository + "@" + digest, nil
 }
 
 func parseIdentity(raw string) (identity, error) {
