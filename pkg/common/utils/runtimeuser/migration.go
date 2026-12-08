@@ -217,6 +217,13 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 	}
 	state.observe(inventory, old)
 	active := state.Attempt
+	staleRoot := false
+	if active != nil && active.Mode == migrationAuto && active.Target.UID == 0 {
+		// Auto adds no permission check for a root target, so such an attempt
+		// can never verify its claims. Earlier releases recorded one for the
+		// unknown shared or retained claims of a root component.
+		state.Retired, state.Attempt, active, staleRoot = active.ID, nil, nil, true
+	}
 	if canceled := state.Canceled; active == nil && canceled != nil && oldToken(old) == canceled.ID &&
 		request.mode == migrationAuto && canceled.Source != nil && target == *canceled.Source && targetImage == canceled.SourceImage {
 		if !state.unchanged(inventory, canceled.ID) {
@@ -333,6 +340,12 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 				// not need to infer ownership of a Pod that is still starting.
 				continue
 			}
+			if request.mode == migrationAuto && target.UID == 0 {
+				// A root main container keeps its default capabilities and can
+				// use files of any owner, and Auto adds no permission check for
+				// root, so an unknown claim needs neither repair nor verification.
+				continue
+			}
 			unknown = true
 			if a.dedicated && request.mode == migrationAuto {
 				return plan, fmt.Errorf("PVC %s UID %s at ordinal %d has no verified history; confirm its contents and use VerifyOnly with source and target", a.claim.Name, a.claim.UID, a.ordinal)
@@ -345,7 +358,7 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 	}
 
 	if !changing && !unknown && request.mode == migrationAuto {
-		if active != nil || bootstrapChanged {
+		if active != nil || bootstrapChanged || staleRoot {
 			// Preserve per-PVC history after the repair initializer is retired.
 			if active != nil {
 				state.Retired, state.Attempt = active.ID, nil
