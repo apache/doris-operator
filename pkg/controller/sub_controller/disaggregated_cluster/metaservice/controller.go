@@ -155,7 +155,7 @@ func New(mgr ctrl.Manager) *DisaggregatedMSController {
 		sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
 			APIReader:      mgr.GetAPIReader(),
-			K8srecorder:    mgr.GetEventRecorderFor(metaServiceController),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(metaServiceController)),
 			ControllerName: metaServiceController,
 		}}
 }
