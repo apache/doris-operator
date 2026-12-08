@@ -150,6 +150,13 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		} else if request.mode == migrationAuto && oldToken(&old) == "" && sameImage &&
 			requestedIdentity == identityRequest(oldConfig) && ptr.Deref(st.Spec.Replicas, 1) <= ptr.Deref(old.Spec.Replicas, 1) && adoptLegacy(p, main, oldPod, previous, backend) {
 			if len(st.Spec.VolumeClaimTemplates) != 0 {
+				sourceImage := previous.Image
+				if requested := old.Spec.Template.Annotations[requestedImageAnnotation]; requested != "" {
+					sourceImage = requested
+				}
+				if err := cancelUnstartedMigration(ctx, c, owner, st, &old, main, sourceImage); err != nil {
+					return err
+				}
 				return retireAdoptedBootstrap(ctx, c, owner, &old)
 			}
 			return nil
