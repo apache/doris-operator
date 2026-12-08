@@ -27,7 +27,7 @@ else
 GOBIN=$(shell go env GOBIN)
 endif
 
-LATEST_TAG=$(shell git describe --tags `git rev-list --tags --max-count=1` 2>/dev/null)
+LATEST_TAG=$(shell git describe --tags `git rev-list --tags --max-count=1 2>/dev/null` 2>/dev/null)
 #LATEST_TAG=$(shell git describe --tags --abbrev=0 2>/dev/null)
 LATEST_COMMIT=$(shell git rev-parse --short HEAD 2>/dev/null)
 
@@ -117,7 +117,11 @@ build: manifests generate vet helm ## Build manager binary.
 	go build -o bin/doris-debug cmd/doris-debug/main.go
 
 .PHONY: release-cli
-release-cli: ## Build standalone dorisctl archives and checksums.
+release-cli: ## Build standalone dorisctl archives and checksums. Pass VERSION unless HEAD has a release tag.
+	@if [ "$(origin VERSION)" = "file" ] && ! git describe --tags --exact-match HEAD >/dev/null 2>&1; then \
+		echo "HEAD $(LATEST_COMMIT) has no release tag; the latest tag $(VERSION) would mislabel this build. Run make release-cli VERSION=<version>." >&2; \
+		exit 1; \
+	fi
 	bash hack/package-dorisctl.sh "$(VERSION)" "$(LATEST_COMMIT)" "$(if $(OUTPUT_DIR),$(OUTPUT_DIR),bin/release-cli)"
 
 .PHONY: run
