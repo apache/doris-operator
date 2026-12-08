@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"slices"
@@ -34,6 +35,7 @@ import (
 	"github.com/spf13/cobra"
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sversion "k8s.io/apimachinery/pkg/util/version"
@@ -335,6 +337,14 @@ func splitImageTag(ref string) (repository, tag string) {
 // The API can echo manifest values in its free-form status message. Keep
 // diagnostic field names and reasons without emitting configuration values.
 func apiReason(err error) string {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return "timed out"
+	case errors.Is(err, context.Canceled):
+		return "canceled"
+	case meta.IsNoMatchError(err):
+		return "the API server does not serve this kind; install the matching Doris CRDs"
+	}
 	reason := apierrors.ReasonForError(err)
 	if reason == "" || reason == "Unknown" {
 		return "transport or client error"

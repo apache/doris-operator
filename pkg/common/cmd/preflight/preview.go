@@ -32,6 +32,17 @@ import (
 
 var errIdentityEvidence = errors.New("image runtime identity requires probe evidence")
 
+// identityProbeError keeps the cause of a failed live identity probe. The
+// cause is built by the probe runner from API reasons and Pod states only, so
+// it never contains supplied configuration values.
+type identityProbeError struct{ cause error }
+
+func (e identityProbeError) Error() string {
+	return errIdentityEvidence.Error() + ": " + e.cause.Error()
+}
+
+func (e identityProbeError) Unwrap() []error { return []error{errIdentityEvidence, e.cause} }
+
 // templateClient allows controller preparation to evaluate its normal policy
 // against live reads. Its write methods record hypothetical mutations only.
 type templateClient struct {
@@ -73,7 +84,7 @@ func (c *templateClient) ReadImageIdentity(ctx context.Context, pod *corev1.Pod)
 		return nil
 	})
 	if err != nil {
-		return result, fmt.Errorf("%w: %w", errIdentityEvidence, err)
+		return result, identityProbeError{err}
 	}
 	return result, nil
 }
