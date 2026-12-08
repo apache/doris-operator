@@ -306,9 +306,19 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 	}
 	unchanged := old != nil && source != nil && *source == target && sourceImage == targetImage && request.mode == migrationAuto
 	fresh, bootstrapChanged := state.reserveBootstrap(owner, old, st, inventory, mounts, targetImage, target, old == nil || unchanged)
-	var changing, unknown bool
+	var changing, unknown, recorded bool
 	for _, a := range inventory.claims {
 		r := state.Volumes[a.key()]
+		if r.UID != "" && r.UID != a.claim.UID && (active == nil || r.Attempt != active.ID) {
+			// The recorded claim was deleted and a new claim took its name
+			// outside any migration in progress, so the record is stale.
+			r = volumeRecord{}
+		}
+		if !inventory.active(a.ordinal) && (r.UID != a.claim.UID || r.Identity == nil) {
+			// A claim retained after a scale-down is not mounted by this
+			// template. It is checked when a scale-up mounts it again.
+			continue
+		}
 		if fresh[a.claim.Name] || (unchanged && r.UID == "" && unboundClaim(a.claim)) {
 			continue
 		}
@@ -329,7 +339,7 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 		} else if a.mountedByPod() && a.pod.Spec.NodeName != "" && source != nil && (old.Status.UpdateRevision == "" ||
 			a.pod.Labels[appsv1.StatefulSetRevisionLabel] == old.Status.UpdateRevision) && (r.UID == "" || r.UID == a.claim.UID) {
 			state.Volumes[a.key()] = volumeRecord{UID: a.claim.UID, Claim: a.claim.Name, Ordinal: a.ordinal, Volume: a.mount.Name, Identity: source}
-			changing = changing || *source != target
+			changing, recorded = changing || *source != target, true
 		} else {
 			first, count := int32(0), int32(0)
 			if unchanged {
@@ -358,7 +368,9 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 	}
 
 	if !changing && !unknown && request.mode == migrationAuto {
-		if active != nil || bootstrapChanged || staleRoot {
+		// Record claims that a scale-up created and the current revision now
+		// mounts, so that a later scale-down and scale-up can reuse them.
+		if active != nil || bootstrapChanged || staleRoot || recorded {
 			// Preserve per-PVC history after the repair initializer is retired.
 			if active != nil {
 				state.Retired, state.Attempt = active.ID, nil
