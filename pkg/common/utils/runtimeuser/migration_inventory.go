@@ -20,11 +20,13 @@ package runtimeuser
 import (
 	"context"
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -54,10 +56,13 @@ func (a claimAttachment) key() string {
 	return fmt.Sprintf("%s/%d/%s", a.claim.Name, a.ordinal, a.mount.Name)
 }
 
+// The runtime configuration store is a per-Pod subdirectory of another
+// writable persistent mount, so the parent mount already covers it. It is
+// added after identity preparation and must not count as a mount change.
 func writableVolumeMounts(st *appsv1.StatefulSet, main *corev1.Container) []corev1.VolumeMount {
 	var mounts []corev1.VolumeMount
 	for _, mount := range main.VolumeMounts {
-		if !mount.ReadOnly && persistent(st, mount.Name) {
+		if !mount.ReadOnly && persistent(st, mount.Name) && path.Clean(mount.MountPath) != runtimeconfig.RuntimeDir {
 			mounts = append(mounts, mount)
 		}
 	}

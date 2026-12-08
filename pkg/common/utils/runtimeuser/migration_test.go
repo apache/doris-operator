@@ -26,6 +26,7 @@ import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -319,5 +320,54 @@ func testProvisioningRetry(t *testing.T, request *dorisv1.VolumePermissionMigrat
 	}
 	if err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}, request); err == nil || !strings.Contains(err.Error(), "history") && !strings.Contains(err.Error(), "unverified identity") {
 		t.Fatalf("missing protection for a replaced claim before startup: %v", err)
+	}
+}
+
+// Runtime configuration persistence adds its store mount after identity
+// preparation. The store must not make an identity migration look like a
+// persistent mount change, neither when the migration starts nor while it
+// is in progress.
+func TestRuntimeConfigStoreMountIsNotAMountChange(t *testing.T) {
+	ctx := context.Background()
+	prepare := map[string]func(*dorisv1.DorisCluster, client.Client, *appsv1.StatefulSet) error{
+		"backend": func(owner *dorisv1.DorisCluster, c client.Client, st *appsv1.StatefulSet) error {
+			return PrepareBackend(ctx, c, owner, st, BackendPolicy{}, nil)
+		},
+		"component": func(owner *dorisv1.DorisCluster, c client.Client, st *appsv1.StatefulSet) error {
+			return Prepare(ctx, c, owner, st, nil)
+		},
+	}
+	for name, prepare := range prepare {
+		t.Run(name, func(t *testing.T) {
+			store := corev1.VolumeMount{Name: "data", MountPath: runtimeconfig.RuntimeDir, SubPathExpr: "runtime-config/$(POD_NAME)"}
+			owner, old, desired, c, pods := migrationFixture(t, 2)
+			old.Spec.Template.Spec.Containers[0].VolumeMounts = append(old.Spec.Template.Spec.Containers[0].VolumeMounts, store)
+			if err := c.Update(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			applied := desired.DeepCopy()
+			if err := prepare(owner, c, applied); err != nil {
+				t.Fatalf("the identity migration was rejected: %v", err)
+			}
+			if !hasInit(applied, permissionRepairName) || oldToken(applied) == "" {
+				t.Fatal("expected guarded repair in the target template")
+			}
+			applied.Spec.Template.Spec.Containers[0].VolumeMounts = append(applied.Spec.Template.Spec.Containers[0].VolumeMounts, store)
+			applyMigrationTemplate(t, c, old, applied, "target")
+			simulateVerifiedPod(t, c, pods[1], old)
+			next := desired.DeepCopy()
+			if err := prepare(owner, c, next); err != nil {
+				t.Fatalf("the migration in progress was rejected: %v", err)
+			}
+			if oldToken(next) != oldToken(old) {
+				t.Fatal("progress changed the Pod template revision")
+			}
+		})
+	}
+	_, old, _, _, _ := migrationFixture(t, 1)
+	moved := old.DeepCopy()
+	moved.Spec.Template.Spec.Containers[0].VolumeMounts[0].MountPath = "/opt/apache-doris/be/storage2"
+	if sameMigrationMounts(moved, writableVolumeMounts(old, &old.Spec.Template.Spec.Containers[0])) {
+		t.Fatal("a moved persistent mount must still count as a mount change")
 	}
 }
