@@ -61,6 +61,12 @@ var startScript string
 // main container. It is called after configuration initializers, so the
 // helper's prepared config includes persistent runtime configuration and user
 // ConfigMaps.
+// helperResources are both the requests and the limits of the helper. A Pod is
+// Guaranteed only when every container, including restartable init sidecars,
+// requests exactly its limits, so unequal values would demote a Pod whose main
+// container is configured for Guaranteed QoS (and CPU Manager pinning).
+var helperResources = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")}
+
 func AttachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 	if !workloadGroup {
 		return nil
@@ -151,7 +157,7 @@ func AttachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		SecurityContext:          &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0)), RunAsNonRoot: ptr.To(false), Privileged: ptr.To(true)},
 		Env:                      []corev1.EnvVar{{Name: "POD_UID", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.uid"}}}, {Name: "TARGET_UID", Value: strconv.FormatInt(*main.SecurityContext.RunAsUser, 10)}, {Name: "TARGET_GID", Value: strconv.FormatInt(*main.SecurityContext.RunAsGroup, 10)}},
-		Resources:                corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("10m"), corev1.ResourceMemory: resource.MustParse("32Mi")}, Limits: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")}},
+		Resources:                corev1.ResourceRequirements{Requests: helperResources.DeepCopy(), Limits: helperResources.DeepCopy()},
 		VolumeMounts:             []corev1.VolumeMount{{Name: "doris-helper", MountPath: controlPath, MountPropagation: ptr.To(corev1.MountPropagationBidirectional)}, {Name: "doris-host-cgroup", MountPath: "/host-cgroup"}},
 		StartupProbe:             helperProbe("initialized", 1, 120),
 		ReadinessProbe:           helperProbe("ready", 2, 1),
