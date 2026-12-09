@@ -358,6 +358,8 @@ func (r *report) checkBENodeSettings(c component, check string, actual nodeSetti
 	switch {
 	case actual.uid != wantUID || actual.gid != wantGID:
 		r.add(blocked, check, "the image ran as %d:%d, expected %d:%d", actual.uid, actual.gid, wantUID, wantGID)
+	case c.systemInit.LegacySkip && ((err == nil && nofile < resource.MinBEOpenFiles) || (actual.nofile == "unlimited" && doris415) || actual.swap || actual.mapCount < resource.MinBEMapCount):
+		r.add(pending, check, "BE startup checks are skipped; vm.max_map_count=%d, swap active=%t, nofile=%s; ask %s to verify these settings to avoid runtime problems", actual.mapCount, actual.swap, actual.nofile, contact)
 	case actual.nofile == "unlimited" && !doris415:
 		r.add(pending, check, "BE soft nofile=unlimited; verify that the image startup script accepts this value")
 	case err != nil || nofile < resource.MinBEOpenFiles:
