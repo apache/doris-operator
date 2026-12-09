@@ -24,62 +24,96 @@ permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
   cancel-in-progress: true
 
+defaults:
+  run:
+    shell: bash
+
 jobs:
-  go-basic:
-    name: Go Basic Checks
-    runs-on: ubuntu-latest
+  pr-gate:
+    name: PR Gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
         with:
-          fetch-depth: 0
+          fetch-depth: 2
+          persist-credentials: false
 
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v6
         with:
           go-version-file: go.mod
-          cache: true
+          cache-dependency-path: go.sum
 
       - name: Check gofmt
         run: |
-          files="$(git diff --name-only --diff-filter=ACMRT \
-            ${{ github.event.pull_request.base.sha }} \
-            ${{ github.event.pull_request.head.sha }} -- '*.go')"
-          if [ -z "$files" ]; then
-            exit 0
-          fi
-
-          files="$(gofmt -l $files)"
-          if [ -n "$files" ]; then
-            echo "The following files are not gofmt-formatted:"
-            echo "$files"
+          unformatted="$(git diff --name-only -z --diff-filter=ACMRT HEAD^1 HEAD -- '*.go' \
+            | xargs -0 -r gofmt -l --)"
+          if [[ -n "$unformatted" ]]; then
+            printf 'Run gofmt on these files:\n%s\n' "$unformatted"
             exit 1
           fi
 
-      - name: Run go vet
-        run: go vet ./...
+      - name: Verify generated files
+        run: |
+          make manifests generate
+          changed="$(git status --porcelain --untracked-files=all -- api config helm-charts)"
+          if [[ -n "$changed" ]]; then
+            printf 'Commit the output of make manifests generate:\n%s\n' "$changed"
+            exit 1
+          fi
 
-      - name: Build operator
-        run: go build -o /tmp/dorisoperator ./cmd/operator
+      - name: Read EnvTest version
+        id: envtest
+        run: |
+          version="$(awk '$1 == "ENVTEST_K8S_VERSION" && $2 == "=" { print $3; exit }' Makefile)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Expected a pinned ENVTEST_K8S_VERSION in Makefile"
+            exit 1
+          fi
+          printf 'version=%s\n' "$version" >> "$GITHUB_OUTPUT"
 
-  generated-artifacts:
-    name: Generated Artifacts Check
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Set up Go
-        uses: actions/setup-go@v5
+      - name: Cache EnvTest binaries
+        id: envtest-cache
+        uses: actions/cache@v5
         with:
-          go-version-file: go.mod
-          cache: true
+          path: ${{ runner.temp }}/envtest
+          key: envtest-${{ runner.os }}-${{ runner.arch }}-${{ steps.envtest.outputs.version }}
 
-      - name: Regenerate manifests and deepcopy files
-        run: make manifests generate
+      - name: Install EnvTest binaries
+        if: steps.envtest-cache.outputs.cache-hit != 'true'
+        env:
+          ENVTEST_VERSION: ${{ steps.envtest.outputs.version }}
+        run: |
+          cd "$RUNNER_TEMP"
+          archive="envtest-v${ENVTEST_VERSION}-linux-amd64.tar.gz"
+          url="https://github.com/kubernetes-sigs/controller-tools/releases/download/envtest-v${ENVTEST_VERSION}/$archive"
+          curl -fsSL --retry 2 --retry-max-time 45 --max-time 45 \
+            -o "$archive" "$url" -o "$archive.sha512" "$url.sha512"
+          checksum="$(awk 'NR == 1 { print $1 }' "$archive.sha512")"
+          printf '%s  %s\n' "$checksum" "$archive" | sha512sum --check
+          mkdir -p envtest
+          tar -xzf "$archive" -C envtest --strip-components=2
 
-      - name: Check generated artifacts are committed
-        run: git diff --exit-code
+      - name: Run Go tests and vet
+        env:
+          KUBEBUILDER_ASSETS: ${{ runner.temp }}/envtest
+        run: go test -mod=readonly -count=1 -vet=all -timeout=2m ./...
+
+      - name: Build executables
+        run: go build -mod=readonly -o "$RUNNER_TEMP/bin/" ./cmd/...
+
+      - name: Check Helm charts
+        run: |
+          charts_dir="$(mktemp -d "$RUNNER_TEMP/doris-helm.XXXXXX")"
+          cp -R helm-charts "$charts_dir/"
+          make -C "$charts_dir" -f "$GITHUB_WORKSPACE/Makefile" helm VERSION=0.0.0-ci
+          for chart in doris doris-disaggregated doris-operator doris-foundationdb; do
+            chart_path="$charts_dir/helm-charts/$chart"
+            helm lint "$chart_path"
+            helm template pr-gate "$chart_path" >/dev/null
+          done
