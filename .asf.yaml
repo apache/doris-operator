@@ -29,3 +29,13 @@ github:
       required_pull_request_reviews:
         dismiss_stale_reviews: true
         required_approving_review_count: 1
+    - name: Default Branch Required Checks
+      type: branch
+      branches:
+        includes:
+          - "~DEFAULT_BRANCH"
+      restrict_deletion: false
+      restrict_force_push: false
+      required_status_checks:
+        - name: PR Gate
+          app_slug: 15368 # GitHub Actions

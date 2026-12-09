@@ -28,7 +28,13 @@ func Test_NewStatefulset(t *testing.T) {
 	cts := []v1.ComponentType{v1.Component_FE, v1.Component_BE, v1.Component_CN, v1.Component_Broker}
 	for _, ct := range cts {
 		st := NewStatefulSet(dcr, map[string]interface{}{}, ct)
-		t.Log(st)
+		wantName := dcr.Name + "-" + string(ct)
+		if st.Name != wantName || st.Spec.Template.Name != wantName {
+			t.Errorf("%s StatefulSet and template names = %q and %q, want %q", ct, st.Name, st.Spec.Template.Name, wantName)
+		}
+		if want := v1.GenerateInternalCommunicateServiceName(dcr, ct); st.Spec.ServiceName != want {
+			t.Errorf("%s StatefulSet service name = %q, want %q", ct, st.Spec.ServiceName, want)
+		}
 	}
 }
 
