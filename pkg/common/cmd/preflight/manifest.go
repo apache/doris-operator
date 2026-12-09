@@ -45,7 +45,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -201,14 +203,14 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 		render    func(context.Context, *v1.DorisCluster, map[string]interface{}) (*appsv1.StatefulSet, error)
 	}
 	items := []item{{v1.Component_FE, "spec.feSpec", &cluster.Spec.FeSpec.BaseSpec, cluster.Spec.FeSpec.VolumePermissionMigration, nil,
-		fe.New(api, nil).RenderStatefulSet}}
+		fe.New(api, discardEvents).RenderStatefulSet}}
 	if spec := cluster.Spec.BeSpec; spec != nil {
 		items = append(items, item{v1.Component_BE, "spec.beSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
-			be.New(api, nil).RenderStatefulSet})
+			be.New(api, discardEvents).RenderStatefulSet})
 	}
 	if spec := cluster.Spec.CnSpec; spec != nil {
 		items = append(items, item{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
-			cn.New(api, nil).RenderStatefulSet})
+			cn.New(api, discardEvents).RenderStatefulSet})
 	}
 	var components []component
 	for _, item := range items {
@@ -240,6 +242,20 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 	return components, nil, nil
 }
 
+// Preflight renders templates with the Operator's controllers but must not
+// record events. Some render paths record an event before returning an
+// error, so the controllers get a recorder that drops events instead of nil.
+type discardRecorder struct{}
+
+func (discardRecorder) Event(runtime.Object, string, string, string) {}
+
+func (discardRecorder) Eventf(runtime.Object, string, string, string, ...interface{}) {}
+
+func (discardRecorder) AnnotatedEventf(runtime.Object, map[string]string, string, string, string, ...interface{}) {
+}
+
+var discardEvents record.EventRecorder = discardRecorder{}
+
 func prepareClusterPolicies(ctx context.Context, c client.Client, cluster client.Object) error {
 	if err := feheap.EnsurePolicy(ctx, c, cluster); err != nil {
 		return fmt.Errorf("FE heap policy: %w", err)
@@ -254,7 +270,7 @@ func disaggregatedComponents(ctx context.Context, api *templateClient, cluster *
 	if err := prepareClusterPolicies(ctx, api, cluster); err != nil {
 		return nil, nil, err
 	}
-	base := sc.DisaggregatedSubDefaultController{K8sclient: api, APIReader: api}
+	base := sc.DisaggregatedSubDefaultController{K8sclient: api, APIReader: api, K8srecorder: discardEvents}
 	ms := &metaservice.DisaggregatedMSController{DisaggregatedSubDefaultController: base}
 	fe := &disaggregated_fe.DisaggregatedFEController{DisaggregatedSubDefaultController: base}
 	be := &computegroups.DisaggregatedComputeGroupsController{DisaggregatedSubDefaultController: base}

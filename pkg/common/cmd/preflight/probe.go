@@ -458,24 +458,24 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 			}
 		}
 		if pod.Status.Phase == corev1.PodFailed {
-			return false, fmt.Errorf("Pod failed: %s", probeState(pod))
+			return false, fmt.Errorf("Pod failed: %s", probeState(pod, container))
 		}
 		return false, nil
 	})
 	if err != nil {
-		return fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod))
+		return fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod, container))
 	}
 	return nil
 }
 
-func probeState(pod *corev1.Pod) string {
+func probeState(pod *corev1.Pod, container string) string {
 	for _, condition := range pod.Status.Conditions {
 		if condition.Type == corev1.PodScheduled && condition.Status == corev1.ConditionFalse {
 			return condition.Reason
 		}
 	}
 	for _, s := range pod.Status.ContainerStatuses {
-		if s.Name == "probe" && s.State.Waiting != nil {
+		if s.Name == container && s.State.Waiting != nil {
 			return s.State.Waiting.Reason
 		}
 	}
@@ -519,8 +519,11 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 	return nil
 }
 
+// cleanupTimeout bounds each disposable object's deletion and confirmation.
+var cleanupTimeout = 15 * time.Second
+
 func (p probeRunner) cleanup(ctx context.Context, object client.Object) error {
-	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), 15*time.Second)
+	cleanup, cancel := context.WithTimeout(context.WithoutCancel(ctx), cleanupTimeout)
 	defer cancel()
 	if object.GetUID() == "" || object.GetLabels()[probeRunLabel] != object.GetName() {
 		return cleanupError{fmt.Errorf("refusing to delete unverified disposable object %s/%s", object.GetNamespace(), object.GetName())}
@@ -529,13 +532,17 @@ func (p probeRunner) cleanup(ctx context.Context, object client.Object) error {
 		return cleanupError{fmt.Errorf("cleanup %T %s/%s (%s)", object, object.GetNamespace(), object.GetName(), apiReason(err))}
 	}
 	current := object.DeepCopyObject().(client.Object)
-	if err := wait.PollUntilContextTimeout(cleanup, 200*time.Millisecond, 15*time.Second, true, func(ctx context.Context) (bool, error) {
+	if err := wait.PollUntilContextTimeout(cleanup, 200*time.Millisecond, cleanupTimeout, true, func(ctx context.Context) (bool, error) {
 		if err := p.api.Get(ctx, client.ObjectKeyFromObject(object), current); err != nil {
 			return apierrors.IsNotFound(err), client.IgnoreNotFound(err)
 		}
 		return current.GetUID() != object.GetUID(), nil
 	}); err != nil {
-		return cleanupError{fmt.Errorf("could not confirm deletion of %T %s/%s (%s)", object, object.GetNamespace(), object.GetName(), apiReason(err))}
+		reason := apiReason(err)
+		if current.GetUID() == object.GetUID() && current.GetDeletionTimestamp() != nil && len(current.GetFinalizers()) != 0 {
+			reason += "; still terminating with finalizers " + strings.Join(current.GetFinalizers(), ", ")
+		}
+		return cleanupError{fmt.Errorf("could not confirm deletion of %T %s/%s (%s)", object, object.GetNamespace(), object.GetName(), reason)}
 	}
 	return nil
 }

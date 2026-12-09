@@ -114,7 +114,12 @@ func (r *report) renderFailure(check string, err error) {
 	case errors.As(err, &cleanup):
 		r.add(blocked, check, "%v", cleanup)
 	case errors.Is(err, errIdentityEvidence):
-		r.add(pending, check, "image runtime identity could not be verified; supply explicit UID/GID or verify the image probe and pull access")
+		message := "image runtime identity could not be verified; supply explicit UID/GID or verify the image probe and pull access"
+		var probe identityProbeError
+		if errors.As(err, &probe) {
+			message += " (probe: " + probe.cause.Error() + ")"
+		}
+		r.add(pending, check, "%s", message)
 	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err), apierrors.IsNotFound(err):
 		r.add(pending, check, "required live configuration could not be read (%s)", apiReason(err))
 	default:
