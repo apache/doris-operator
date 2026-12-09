@@ -56,7 +56,7 @@ func New(mgr ctrl.Manager) *DisaggregatedFEController {
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
 			APIReader:      mgr.GetAPIReader(),
-			K8srecorder:    mgr.GetEventRecorderFor(disaggregatedFEController),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedFEController)),
 			ControllerName: disaggregatedFEController},
 	}
 }

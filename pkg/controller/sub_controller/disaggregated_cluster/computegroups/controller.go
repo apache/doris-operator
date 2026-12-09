@@ -65,7 +65,7 @@ func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
 			APIReader:      mgr.GetAPIReader(),
-			K8srecorder:    mgr.GetEventRecorderFor(disaggregatedComputeGroupsController),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedComputeGroupsController)),
 			ControllerName: disaggregatedComputeGroupsController,
 		},
 		RestConfig: mgr.GetConfig(),

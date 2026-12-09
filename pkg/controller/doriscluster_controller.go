@@ -334,18 +334,18 @@ func (r *DorisClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 // Init initial the DorisClusterReconciler for reconcile.
 func (r *DorisClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
 	subcs := make(map[string]sub_controller.SubController)
-	fc := fe.New(mgr.GetClient(), mgr.GetEventRecorderFor(feControllerName))
+	fc := fe.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(feControllerName)))
 	subcs[feControllerName] = fc
-	be := be.New(mgr.GetClient(), mgr.GetEventRecorderFor(beControllerName))
+	be := be.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(beControllerName)))
 	subcs[beControllerName] = be
-	cn := cn.New(mgr.GetClient(), mgr.GetEventRecorderFor(cnControllerName))
+	cn := cn.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(cnControllerName)))
 	subcs[cnControllerName] = cn
-	brk := bk.New(mgr.GetClient(), mgr.GetEventRecorderFor(brokerControllerName))
+	brk := bk.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(brokerControllerName)))
 	subcs[brokerControllerName] = brk
 
 	if err := (&DorisClusterReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor(name),
+		Recorder: k8s.NewDedupRecorder(mgr.GetEventRecorderFor(name)),
 		Scs:      subcs,
 	}).SetupWithManager(mgr); err != nil {
 		klog.Error(err, " unable to create controller ", "controller ", "DorisCluster ")
