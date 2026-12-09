@@ -58,12 +58,12 @@ func Test_buildBEPodTemplateSpec(t *testing.T) {
 	}
 
 	be := &Controller{}
-	pts := be.buildBEPodTemplateSpec(dcr, map[string]interface{}{})
+	pts := be.buildBEPodTemplateSpec(dcr, map[string]interface{}{resource.GRACE_SHUTDOWN_WAIT_SECONDS: "120", "grace_shutdown_post_delay_seconds": "45"})
 	if pts.Spec.TerminationGracePeriodSeconds == nil {
 		t.Fatalf("expected BE terminationGracePeriodSeconds")
 	}
-	if *pts.Spec.TerminationGracePeriodSeconds != resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS {
-		t.Errorf("expected BE terminationGracePeriodSeconds=%d, got %d", resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS, *pts.Spec.TerminationGracePeriodSeconds)
+	if *pts.Spec.TerminationGracePeriodSeconds != 215 {
+		t.Errorf("expected BE terminationGracePeriodSeconds=%d, got %d", 215, *pts.Spec.TerminationGracePeriodSeconds)
 	}
 }
 

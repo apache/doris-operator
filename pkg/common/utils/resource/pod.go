@@ -19,6 +19,7 @@ package resource
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"strings"
 
@@ -1201,6 +1202,32 @@ func AddTerminationGracePeriodSeconds(tplSpec *corev1.PodTemplateSpec, config ma
 	if seconds > 0 {
 		tplSpec.Spec.TerminationGracePeriodSeconds = &seconds
 	}
+}
+
+// AddBETerminationGracePeriodSeconds includes both phases of BE shutdown and a
+// 50 second allowance for the preStop hook and process exit.
+func AddBETerminationGracePeriodSeconds(tplSpec *corev1.PodTemplateSpec, config map[string]interface{}) {
+	getSeconds := func(key string, fallback int64) int64 {
+		if value, ok := config[key].(string); ok {
+			if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
+				return seconds
+			}
+		}
+		return fallback
+	}
+	wait := getSeconds(GRACE_SHUTDOWN_WAIT_SECONDS, 120)
+	delay := getSeconds("grace_shutdown_post_delay_seconds", 30)
+	// Doris passes this signed Int32 setting to sleep(unsigned int).
+	if value, ok := config["grace_shutdown_post_delay_seconds"].(string); ok {
+		if signed, err := strconv.ParseInt(value, 10, 32); err == nil {
+			delay = int64(uint32(int32(signed)))
+		}
+	}
+	seconds := int64(math.MaxInt64)
+	if wait <= math.MaxInt64-50 && delay <= math.MaxInt64-50-wait {
+		seconds = wait + delay + 50
+	}
+	tplSpec.Spec.TerminationGracePeriodSeconds = &seconds
 }
 
 // getProbe describe a health check.

@@ -575,3 +575,27 @@ func Test_BuildDisaggregatedProbe_ReadinessProbePolicy_WithPolicy(t *testing.T) 
 		t.Errorf("expected TimeoutSeconds=10, got %d", c.ReadinessProbe.TimeoutSeconds)
 	}
 }
+
+func Test_AddBETerminationGracePeriodSeconds(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		config map[string]interface{}
+		want   int64
+	}{
+		{"defaults", nil, 200},
+		{"wait only", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "60"}, 140},
+		{"delay only", map[string]interface{}{"grace_shutdown_post_delay_seconds": "10"}, 180},
+		{"both zero", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "0", "grace_shutdown_post_delay_seconds": "0"}, 50},
+		{"invalid", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "-1", "grace_shutdown_post_delay_seconds": "bad"}, 200},
+		{"negative delay", map[string]interface{}{"grace_shutdown_post_delay_seconds": "-1"}, 4294967465},
+		{"overflow", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "9223372036854775807"}, 9223372036854775807},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pts := &corev1.PodTemplateSpec{}
+			AddBETerminationGracePeriodSeconds(pts, tc.config)
+			if pts.Spec.TerminationGracePeriodSeconds == nil || *pts.Spec.TerminationGracePeriodSeconds != tc.want {
+				t.Fatalf("expected %d seconds, got %v", tc.want, pts.Spec.TerminationGracePeriodSeconds)
+			}
+		})
+	}
+}
