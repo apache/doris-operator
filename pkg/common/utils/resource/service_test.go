@@ -28,14 +28,26 @@ import (
 func Test_BuildInternalService(t *testing.T) {
 	for _, ct := range []v1.ComponentType{v1.Component_FE, v1.Component_CN, v1.Component_Broker, v1.Component_BE} {
 		svc := BuildInternalService(dcr, ct, cm)
-		t.Log(svc)
+		if svc.Spec.ClusterIP != corev1.ClusterIPNone || !svc.Spec.PublishNotReadyAddresses {
+			t.Errorf("%s internal Service must be headless and publish unready addresses", ct)
+		}
+		if got := len(svc.Spec.Ports); got != 1 {
+			t.Errorf("%s internal Service has %d ports, want 1", ct, got)
+		}
 	}
 }
 
 func Test_BuildExternalService(t *testing.T) {
 	for _, ct := range []v1.ComponentType{v1.Component_FE, v1.Component_CN, v1.Component_Broker, v1.Component_BE} {
 		svc := BuildExternalService(dcr, ct, cm)
-		t.Log(svc)
+		if want := dcr.Name + "-" + string(ct) + "-service"; svc.Name != want {
+			t.Errorf("%s external Service name = %q, want %q", ct, svc.Name, want)
+		}
+		// Broker exposes only its internal Service.
+		wantPorts := ct != v1.Component_Broker
+		if got := len(svc.Spec.Ports) > 0; got != wantPorts {
+			t.Errorf("%s external Service has ports = %t, want %t", ct, got, wantPorts)
+		}
 	}
 }
 

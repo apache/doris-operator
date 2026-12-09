@@ -31,10 +31,14 @@ import (
 )
 
 func Test_NewPodTemplateSpec(t *testing.T) {
-	for _, ct := range []v1.ComponentType{"fe", "be", "cn", "broker"} {
-		config := map[string]interface{}{}
-		pt := NewPodTemplateSpec(dcr, config, ct)
-		t.Log(pt)
+	for _, ct := range []v1.ComponentType{v1.Component_FE, v1.Component_BE, v1.Component_CN, v1.Component_Broker} {
+		pt := NewPodTemplateSpec(dcr, nil, ct)
+		if want := dcr.Name + "-" + string(ct); pt.Name != want {
+			t.Errorf("%s template name = %q, want %q", ct, pt.Name, want)
+		}
+		if got := pt.Labels[v1.ComponentLabelKey]; got != string(ct) {
+			t.Errorf("%s template component label = %q", ct, got)
+		}
 	}
 }
 
@@ -304,7 +308,16 @@ func Test_NewPodTemplateSpecWithCommonSpec(t *testing.T) {
 
 	for dct, cs := range tm {
 		pts := NewPodTemplateSpecWithCommonSpec(false, cs, dct)
-		t.Log(pts)
+		if want := strings.ToLower(string(dct)); pts.Name != want {
+			t.Errorf("%s template name = %q, want %q", dct, pts.Name, want)
+		}
+		wantInitContainers := 0
+		if dct == dv1.DisaggregatedBE {
+			wantInitContainers = 2
+		}
+		if got := len(pts.Spec.InitContainers); got != wantInitContainers {
+			t.Errorf("%s template init container count = %d, want %d", dct, got, wantInitContainers)
+		}
 	}
 }
 
