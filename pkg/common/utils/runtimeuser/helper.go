@@ -19,10 +19,12 @@ package runtimeuser
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -38,11 +40,14 @@ import (
 )
 
 const (
-	helperName  = "doris-cgroup-helper"
-	configName  = "prepare-helper-config"
-	controlPath = "/doris-helper"
-	configPath  = "/var/lib/doris/helper-config"
+	helperName        = "doris-cgroup-helper"
+	configName        = "prepare-helper-config"
+	controlPath       = "/doris-helper"
+	configPath        = "/var/lib/doris/helper-config"
+	helperCheckPrefix = "doris-helper-check-"
 )
+
+var generatedHelperCheckPodName = regexp.MustCompile(helperCheckPrefix + `[a-z0-9]+`)
 
 //go:embed helper-common.sh
 var helperCommon string
@@ -233,9 +238,27 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 	} else if !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("check previous CPU helper configuration: %w", err)
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: "doris-helper-check-",
-		Labels: template.Labels, Annotations: template.Annotations}, Spec: *template.Spec.DeepCopy()}
-	if err := c.Create(ctx, pod, client.DryRunAll); err != nil {
+	podName := helperCheckPodName(st.Name)
+	newCheckPod := func(name, generateName string) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace:    st.Namespace,
+				Name:         name,
+				GenerateName: generateName,
+				Labels:       maps.Clone(template.Labels),
+				Annotations:  maps.Clone(template.Annotations),
+			},
+			Spec: *template.Spec.DeepCopy(),
+		}
+	}
+	pod := newCheckPod(podName, "")
+	err := c.Create(ctx, pod, client.DryRunAll)
+	if apierrors.IsAlreadyExists(err) {
+		retryPod := newCheckPod("", helperCheckPrefix)
+		err = normalizeHelperCheckError(c.Create(ctx, retryPod, client.DryRunAll), podName)
+		pod = retryPod
+	}
+	if err != nil {
 		// Dry-run counts this as one more Pod. A normal rolling update
 		// releases the old Pod's quota before creating its replacement.
 		if old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
@@ -270,6 +293,31 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 		return false, fmt.Errorf("HelperAdmissionBlocked for %s: admission changed the Doris identity, privilege, or mount propagation", st.Name)
 	}
 	return true, nil
+}
+
+func helperCheckPodName(stName string) string {
+	sum := sha256.Sum256([]byte(stName))
+	return fmt.Sprintf("%s%x", helperCheckPrefix, sum[:6])
+}
+
+type normalizedError struct {
+	msg string
+	err error
+}
+
+func (e normalizedError) Error() string { return e.msg }
+func (e normalizedError) Unwrap() error { return e.err }
+
+func normalizeHelperCheckError(err error, podName string) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	msg := generatedHelperCheckPodName.ReplaceAllLiteralString(orig, podName)
+	if msg == orig {
+		return err
+	}
+	return normalizedError{msg: msg, err: err}
 }
 
 func hasPropagatingMount(c *corev1.Container, propagation corev1.MountPropagationMode) bool {

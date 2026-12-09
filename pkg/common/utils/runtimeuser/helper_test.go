@@ -37,6 +37,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -226,8 +227,12 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 				if !slices.Contains(args.DryRun, metav1.DryRunAll) {
 					t.Fatal("helper admission created a live Pod")
 				}
+				pod := obj.(*corev1.Pod)
+				if pod.Name != helperCheckPodName(st.Name) || pod.GenerateName != "" {
+					t.Fatalf("unexpected dry-run Pod identity: name=%q generateName=%q", pod.Name, pod.GenerateName)
+				}
 				checked = true
-				return test.mutate(obj.(*corev1.Pod))
+				return test.mutate(pod)
 			}}).Build()
 			if err := AttachHelper(st, true); err != nil {
 				t.Fatal(err)
@@ -266,6 +271,325 @@ func TestHelperAdmissionSkipsUnchangedHelper(t *testing.T) {
 	if err := AdmitHelper(ctx, c, recorder, owner, st); err != nil || len(recorder.Events) != 0 {
 		t.Fatalf("rolled-out helper was reported again: %v, %d events", err, len(recorder.Events))
 	}
+}
+
+func TestHelperCheckPodName(t *testing.T) {
+	longName := strings.Join([]string{
+		strings.Repeat("a", 63),
+		strings.Repeat("b", 63),
+		strings.Repeat("c", 63),
+		strings.Repeat("d", 61),
+	}, "-")
+	names := []string{
+		"doris-be",
+		"doris-cn",
+		"ddc-cg1",
+		"ddc-cg2",
+		"cluster.with.dots-be",
+		"",
+		longName,
+	}
+	seen := make(map[string]string, len(names))
+	for _, stName := range names {
+		got := helperCheckPodName(stName)
+		if !strings.HasPrefix(got, helperCheckPrefix) {
+			t.Fatalf("helperCheckPodName(%q) = %q, missing prefix %q", stName, got, helperCheckPrefix)
+		}
+		if len(got) > 31 {
+			t.Fatalf("helperCheckPodName(%q) = %q (len %d), want <= 31", stName, got, len(got))
+		}
+		if errs := validation.IsDNS1123Label(got); len(errs) != 0 {
+			t.Fatalf("helperCheckPodName(%q) = %q is not a valid DNS-1123 label: %v", stName, got, errs)
+		}
+		suffix := strings.TrimPrefix(got, helperCheckPrefix)
+		if suffix == "" {
+			t.Fatalf("helperCheckPodName(%q) = %q has empty hash suffix", stName, got)
+		}
+		for _, ch := range suffix {
+			if (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') {
+				t.Fatalf("helperCheckPodName(%q) suffix %q contains non-lowercase-alphanumeric rune %q", stName, suffix, ch)
+			}
+		}
+		if again := helperCheckPodName(stName); again != got {
+			t.Fatalf("helperCheckPodName(%q) not stable: %q vs %q", stName, got, again)
+		}
+		if prev, collision := seen[got]; collision {
+			t.Fatalf("helperCheckPodName collision between %q and %q: %q", prev, stName, got)
+		}
+		seen[got] = stName
+	}
+}
+
+func TestHelperAdmissionRejectionDeduplicatesEvents(t *testing.T) {
+	ctx := context.Background()
+	owner, st, _ := fixture(t, 10001)
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	blocked := true
+	var calls int
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(_ context.Context, _ client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			var args client.CreateOptions
+			args.ApplyOptions(opts)
+			if !slices.Contains(args.DryRun, metav1.DryRunAll) {
+				t.Fatal("helper admission created a live Pod")
+			}
+			calls++
+			pod := obj.(*corev1.Pod)
+			name := pod.Name
+			if name == "" {
+				name = fmt.Sprintf("%srnd%d", pod.GenerateName, calls)
+			}
+			if blocked {
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, name, fmt.Errorf(`violates PodSecurity "restricted:latest"`))
+			}
+			return nil
+		},
+	}).Build()
+
+	fakeRecorder := record.NewFakeRecorder(10)
+	recorder := k8s.NewDedupRecorder(fakeRecorder)
+
+	var firstErr string
+	for i := 0; i < 5; i++ {
+		err := AdmitHelper(ctx, c, recorder, owner, st)
+		if err == nil {
+			t.Fatal("expected admission rejection")
+		}
+		if i == 0 {
+			firstErr = err.Error()
+		} else if err.Error() != firstErr {
+			t.Fatalf("reconcile %d error %q != first error %q", i, err.Error(), firstErr)
+		}
+	}
+	if len(fakeRecorder.Events) != 1 {
+		t.Fatalf("expected 1 deduplicated warning event across 5 reconciles, got %d", len(fakeRecorder.Events))
+	}
+	event := <-fakeRecorder.Events
+	wantEvent := "Warning WorkloadGroupHelperBlocked " + firstErr
+	if event != wantEvent {
+		t.Fatalf("got event %q, want %q", event, wantEvent)
+	}
+
+	// Once the cluster admission policy is relaxed, the attached event is still emitted immediately.
+	blocked = false
+	if err := AdmitHelper(ctx, c, recorder, owner, st); err != nil {
+		t.Fatalf("unexpected error once admission passes: %v", err)
+	}
+	if len(fakeRecorder.Events) != 1 {
+		t.Fatalf("expected 1 attached event after recovery, got %d", len(fakeRecorder.Events))
+	}
+	if got := <-fakeRecorder.Events; !strings.HasPrefix(got, "Normal WorkloadGroupHelperAttached ") {
+		t.Fatalf("expected WorkloadGroupHelperAttached event, got %q", got)
+	}
+}
+
+func TestHelperAdmissionAlreadyExistsFallback(t *testing.T) {
+	ctx := context.Background()
+
+	newCollidingPod := func(st *appsv1.StatefulSet) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{
+				Namespace: st.Namespace,
+				Name:      helperCheckPodName(st.Name),
+			},
+			Spec: corev1.PodSpec{
+				Containers: []corev1.Container{{Name: "occupant", Image: "busybox"}},
+			},
+		}
+	}
+
+	// controller-runtime's fake client short-circuits DryRunAll before checking
+	// existing objects, whereas a real API server returns 409 AlreadyExists on
+	// dry-run Create when a Pod with the same name already exists.
+	checkDryRunCollision := func(ctx context.Context, ww client.WithWatch, pod *corev1.Pod, opts []client.CreateOption) error {
+		var args client.CreateOptions
+		args.ApplyOptions(opts)
+		if !slices.Contains(args.DryRun, metav1.DryRunAll) {
+			t.Fatal("helper admission created a live Pod")
+		}
+		if pod.Name != "" {
+			if err := ww.Get(ctx, client.ObjectKeyFromObject(pod), &corev1.Pod{}); err == nil {
+				return apierrors.NewAlreadyExists(schema.GroupResource{Resource: "pods"}, pod.Name)
+			}
+		}
+		return nil
+	}
+
+	t.Run("fallback succeeds when admission passes", func(t *testing.T) {
+		owner, st, _ := fixture(t, 10001)
+		if err := AttachHelper(st, true); err != nil {
+			t.Fatal(err)
+		}
+		fixedName := helperCheckPodName(st.Name)
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = appsv1.AddToScheme(scheme)
+		var attempts []metav1.ObjectMeta
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCollidingPod(st)).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, ww client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				pod := obj.(*corev1.Pod)
+				attempts = append(attempts, *pod.ObjectMeta.DeepCopy())
+				if err := checkDryRunCollision(ctx, ww, pod, opts); err != nil {
+					return err
+				}
+				return ww.Create(ctx, obj, opts...)
+			},
+		}).Build()
+
+		recorder := record.NewFakeRecorder(2)
+		if err := AdmitHelper(ctx, c, recorder, owner, st); err != nil {
+			t.Fatalf("expected 409 fallback to succeed, got %v", err)
+		}
+		if len(attempts) != 2 {
+			t.Fatalf("expected 2 dry-run Create attempts, got %d", len(attempts))
+		}
+		if attempts[0].Name != fixedName || attempts[0].GenerateName != "" {
+			t.Fatalf("first attempt should use fixed Name %q, got name=%q generateName=%q", fixedName, attempts[0].Name, attempts[0].GenerateName)
+		}
+		if attempts[1].Name != "" || attempts[1].GenerateName != helperCheckPrefix {
+			t.Fatalf("second attempt should use GenerateName %q with empty Name, got name=%q generateName=%q", helperCheckPrefix, attempts[1].Name, attempts[1].GenerateName)
+		}
+		if len(recorder.Events) != 1 || !strings.HasPrefix(<-recorder.Events, "Normal WorkloadGroupHelperAttached ") {
+			t.Fatal("expected one WorkloadGroupHelperAttached event")
+		}
+	})
+
+	t.Run("fallback inspects admitted retryPod spec", func(t *testing.T) {
+		owner, st, _ := fixture(t, 10001)
+		if err := AttachHelper(st, true); err != nil {
+			t.Fatal(err)
+		}
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = appsv1.AddToScheme(scheme)
+		var calls int
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCollidingPod(st)).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, ww client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				calls++
+				pod := obj.(*corev1.Pod)
+				if err := checkDryRunCollision(ctx, ww, pod, opts); err != nil {
+					return err
+				}
+				pod.Spec.ShareProcessNamespace = ptr.To(false)
+				return nil
+			},
+		}).Build()
+
+		recorder := record.NewFakeRecorder(2)
+		err := AdmitHelper(ctx, c, recorder, owner, st)
+		if calls != 2 {
+			t.Fatalf("expected 2 dry-run Create attempts, got %d", calls)
+		}
+		if err == nil || !strings.Contains(err.Error(), "admission changed") {
+			t.Fatalf("expected post-admission spec mutation on retryPod to be caught, got %v", err)
+		}
+	})
+
+	t.Run("fallback normalizes generated pod name and deduplicates across reconciles", func(t *testing.T) {
+		owner, st, _ := fixture(t, 10001)
+		if err := AttachHelper(st, true); err != nil {
+			t.Fatal(err)
+		}
+		fixedName := helperCheckPodName(st.Name)
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = appsv1.AddToScheme(scheme)
+		suffixes := []string{"xjcw9", "56l9f", "9k2m7"}
+		var retryIdx int
+		var calls int
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(newCollidingPod(st)).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, ww client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				calls++
+				pod := obj.(*corev1.Pod)
+				if err := checkDryRunCollision(ctx, ww, pod, opts); err != nil {
+					return err
+				}
+				generated := pod.GenerateName + suffixes[retryIdx%len(suffixes)]
+				retryIdx++
+				return apierrors.NewForbidden(
+					schema.GroupResource{Resource: "pods"},
+					generated,
+					fmt.Errorf(`webhook rejected pod %s/%s: violates PodSecurity "baseline:latest"`, pod.Namespace, generated),
+				)
+			},
+		}).Build()
+
+		fakeRecorder := record.NewFakeRecorder(10)
+		recorder := k8s.NewDedupRecorder(fakeRecorder)
+		wantDirectErr := fmt.Sprintf(
+			"HelperAdmissionBlocked for %s: %v",
+			st.Name,
+			apierrors.NewForbidden(
+				schema.GroupResource{Resource: "pods"},
+				fixedName,
+				fmt.Errorf(`webhook rejected pod %s/%s: violates PodSecurity "baseline:latest"`, st.Namespace, fixedName),
+			),
+		)
+
+		for i, suffix := range suffixes {
+			err := AdmitHelper(ctx, c, recorder, owner, st)
+			if err == nil {
+				t.Fatalf("reconcile %d: expected admission failure", i)
+			}
+			if !apierrors.IsForbidden(err) {
+				t.Fatalf("reconcile %d: expected wrapped error to preserve IsForbidden, got %v", i, err)
+			}
+			if strings.Contains(err.Error(), suffix) {
+				t.Fatalf("reconcile %d: random suffix %q leaked into error %q", i, suffix, err.Error())
+			}
+			if err.Error() != wantDirectErr {
+				t.Fatalf("reconcile %d: got %q, want %q", i, err.Error(), wantDirectErr)
+			}
+		}
+		if calls != len(suffixes)*2 {
+			t.Fatalf("expected %d dry-run Create calls, got %d", len(suffixes)*2, calls)
+		}
+		if len(fakeRecorder.Events) != 1 {
+			t.Fatalf("expected 1 deduplicated warning event across %d reconciles, got %d", len(suffixes), len(fakeRecorder.Events))
+		}
+		if got := <-fakeRecorder.Events; got != "Warning WorkloadGroupHelperBlocked "+wantDirectErr {
+			t.Fatalf("unexpected warning event: %q", got)
+		}
+	})
+
+	t.Run("fallback preserves rolling-update quota bypass", func(t *testing.T) {
+		owner, st, _ := fixture(t, 10001)
+		old := st.DeepCopy()
+		old.UID = "old"
+		if err := AttachHelper(st, true); err != nil {
+			t.Fatal(err)
+		}
+		scheme := runtime.NewScheme()
+		_ = corev1.AddToScheme(scheme)
+		_ = appsv1.AddToScheme(scheme)
+		var calls int
+		c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(old, newCollidingPod(st)).WithInterceptorFuncs(interceptor.Funcs{
+			Create: func(ctx context.Context, ww client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				calls++
+				pod := obj.(*corev1.Pod)
+				if err := checkDryRunCollision(ctx, ww, pod, opts); err != nil {
+					return err
+				}
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, helperCheckPrefix+"xjcw9", fmt.Errorf("exceeded quota: pods"))
+			},
+		}).Build()
+
+		recorder := record.NewFakeRecorder(2)
+		if err := AdmitHelper(ctx, c, recorder, owner, st); err != nil {
+			t.Fatalf("expected rolling-update quota error on fallback to pass, got %v", err)
+		}
+		if calls != 2 {
+			t.Fatalf("expected 2 dry-run Create attempts, got %d", calls)
+		}
+		if len(recorder.Events) != 1 || !strings.HasPrefix(<-recorder.Events, "Normal WorkloadGroupHelperAttached ") {
+			t.Fatal("expected WorkloadGroupHelperAttached event")
+		}
+	})
 }
 
 func TestHelperInvalidTemplateIsUnchanged(t *testing.T) {
