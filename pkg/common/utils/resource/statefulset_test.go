@@ -17,11 +17,13 @@
 package resource
 
 import (
+	"slices"
+	"testing"
+
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"testing"
 )
 
 func Test_NewStatefulset(t *testing.T) {
@@ -101,5 +103,92 @@ func TestLegacyCompatibilityDoesNotHideNewConfigEnv(t *testing.T) {
 	desired.Spec.Template.Spec.Containers[0].Env = append(desired.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{Name: config_env_name, Value: config_env_path})
 	if StatefulSetDeepEqual(desired, old, false) {
 		t.Fatal("legacy compatibility hid a newly configured environment variable")
+	}
+}
+
+func TestLegacyReadinessProbe(t *testing.T) {
+	const dns = `host=$(hostname -f); (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && `
+	const curl = "curl --fail --silent --output /dev/null "
+	const tls = "--cacert /ca --cert /cert --key /key "
+	config := map[string]interface{}{TLS_CA_CERTIFICATE_PATH_KEY: "/ca", TLS_CERTIFICATE_PATH_KEY: "/cert", TLS_PRIVATE_KEY_PATH_KEY: "/key"}
+	cases := []struct {
+		name   string
+		probe  *corev1.Probe
+		script string
+	}{
+		{"fqdn", buildFQDNReadinessExecProbe("false", nil, 8030, "/health"), dns + curl + "http://$host:8030/health"},
+		{"fqdn_tls", buildFQDNReadinessExecProbe("true", config, 8030, "/health"), dns + curl + tls + "https://$host:8030/health"},
+		{"localhost_tls", buildTLSReadinessExecProbe(config, 8030, "/health"), curl + tls + "https://localhost:8030/health"},
+	}
+	for _, tc := range cases {
+		for _, scenario := range []struct {
+			name             string
+			scale, duplicate bool
+		}{
+			{"upgrade", false, false}, {"scale", true, false}, {"upgrade_with_duplicates", false, true}, {"scale_with_duplicates", true, true},
+		} {
+			t.Run(tc.name+"/"+scenario.name, func(t *testing.T) {
+				desired := NewStatefulSet(dcr, nil, v1.Component_FE)
+				desired.Spec.Template.Spec.Containers = []corev1.Container{{Name: string(v1.Component_FE)}}
+				env := corev1.EnvVar{Name: config_env_name, Value: config_env_path}
+				c := &desired.Spec.Template.Spec.Containers[0]
+				c.Env = []corev1.EnvVar{env}
+				c.ReadinessProbe = tc.probe.DeepCopy()
+				live := desired.DeepCopy()
+				old := &live.Spec.Template.Spec.Containers[0]
+				old.ReadinessProbe.Exec.Command = []string{"bash", "-c", tc.script}
+				if scenario.duplicate {
+					old.Env = append(old.Env, env)
+				}
+				if scenario.scale {
+					live.Spec.Replicas = GetInt32Pointer(1)
+					desired.Spec.Replicas = GetInt32Pointer(2)
+				}
+				if got := StatefulSetDeepEqual(&desired, live, false); got == scenario.scale {
+					t.Fatalf("equal = %v, scaling = %v", got, scenario.scale)
+				}
+				c = &desired.Spec.Template.Spec.Containers[0]
+				if !slices.Equal(c.ReadinessProbe.Exec.Command, old.ReadinessProbe.Exec.Command) || !slices.Equal(c.Env, old.Env) {
+					t.Fatal("live probe and env were not preserved")
+				}
+			})
+		}
+	}
+}
+
+func TestLegacyReadinessProbeWithTemplateChange(t *testing.T) {
+	const script = `host=$(hostname -f); (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && curl --fail --silent --output /dev/null --cacert /ca --cert /cert --key /key https://$host:8030/health`
+	config := map[string]interface{}{TLS_CA_CERTIFICATE_PATH_KEY: "/ca", TLS_CERTIFICATE_PATH_KEY: "/cert", TLS_PRIVATE_KEY_PATH_KEY: "/key"}
+	for _, tc := range []struct {
+		name   string
+		change func(c, live *corev1.Container)
+	}{
+		{"port", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[7] = "8040" }},
+		{"path", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[8] = "/other" }},
+		{"ca", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[4] = "/new-ca" }},
+		{"cert", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[5] = "/new-cert" }},
+		{"key", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[6] = "/new-key" }},
+		{"image", func(c, l *corev1.Container) { c.Image = "changed" }},
+		{"probe_period", func(c, l *corev1.Container) { c.ReadinessProbe.PeriodSeconds++ }},
+		{"live_command", func(c, l *corev1.Container) { l.ReadinessProbe.Exec.Command[2] += " " }},
+		{"desired_command", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[2] += " " }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired := NewStatefulSet(dcr, nil, v1.Component_BE)
+			desired.Spec.Template.Spec.Containers = []corev1.Container{{Name: string(v1.Component_BE)}}
+			c := &desired.Spec.Template.Spec.Containers[0]
+			c.ReadinessProbe = buildFQDNReadinessExecProbe("true", config, 8030, "/health")
+			live := desired.DeepCopy()
+			old := &live.Spec.Template.Spec.Containers[0]
+			old.ReadinessProbe.Exec.Command = []string{"bash", "-c", script}
+			tc.change(c, old)
+			want := slices.Clone(c.ReadinessProbe.Exec.Command)
+			if StatefulSetDeepEqual(&desired, live, false) {
+				t.Fatal("template change must trigger update")
+			}
+			if got := desired.Spec.Template.Spec.Containers[0].ReadinessProbe.Exec.Command; !slices.Equal(got, want) {
+				t.Fatalf("desired probe changed to %q", got)
+			}
+		})
 	}
 }
