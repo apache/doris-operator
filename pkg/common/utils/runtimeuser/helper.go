@@ -29,6 +29,7 @@ import (
 	"strconv"
 	"strings"
 
+	operatorresource "github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -147,7 +148,7 @@ func attachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 		corev1.Volume{Name: "doris-helper", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
 		corev1.Volume{Name: "doris-helper-config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{Name: "doris-host-cgroup", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/cgroup", Type: ptr.To(corev1.HostPathDirectory)}}})
-	config := corev1.Container{Name: configName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy, SecurityContext: main.SecurityContext.DeepCopy(), Resources: main.Resources,
+	config := corev1.Container{Name: configName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy, SecurityContext: operatorresource.UnprivilegedInitSecurityContext(main.SecurityContext), Resources: main.Resources,
 		Command:                  []string{"/bin/bash", "-ec", shellCommand(helperCommon + "\n" + helperConfigScript), "prepare-helper-config", source},
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 		VolumeMounts:             []corev1.VolumeMount{{Name: "doris-helper-config", MountPath: "/helper-config"}},

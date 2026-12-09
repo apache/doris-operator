@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -120,7 +121,7 @@ func Prepare(owner client.Object, st *appsv1.StatefulSet) error {
 				{Name: "FE_HEAP_PRESERVE_JDK8", Value: strconv.FormatBool(preserve8)},
 				{Name: "FE_HEAP_PRESERVE_JDK17", Value: strconv.FormatBool(preserve17)},
 			},
-			Resources: main.Resources, SecurityContext: main.SecurityContext,
+			Resources: main.Resources, SecurityContext: resource.UnprivilegedInitSecurityContext(main.SecurityContext),
 			VolumeMounts: []corev1.VolumeMount{{Name: configVolume, MountPath: "/heap-prepared"}},
 		}
 		found := false

@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -404,4 +405,89 @@ func TestShellImageDefaultsAndConfigMapSeed(t *testing.T) {
 	if string(value) != "seed=changed\n" {
 		t.Fatal("runtime override replaced by seed")
 	}
+}
+
+func TestPrepareInitSecurityContext(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("root privileged and capabilities add stripped to nil when empty", func(t *testing.T) {
+		obj := owner()
+		obj.Annotations = map[string]string{PolicyAnnotation: Auto}
+		st := workload("be")
+		st.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
+			Privileged:   ptr.To(true),
+			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}},
+		}
+		if err := Prepare(ctx, fakeClient(), nil, obj, st, nil); err != nil {
+			t.Fatal(err)
+		}
+		init := st.Spec.Template.Spec.InitContainers[0]
+		if init.Name != initName {
+			t.Fatalf("unexpected init container %q", init.Name)
+		}
+		if init.SecurityContext != nil {
+			t.Fatalf("expected nil SecurityContext after stripping privileged/add, got %#v", init.SecurityContext)
+		}
+		// Main container keeps its original SecurityContext intact.
+		mainSC := st.Spec.Template.Spec.Containers[0].SecurityContext
+		if !ptr.Deref(mainSC.Privileged, false) || len(mainSC.Capabilities.Add) != 1 {
+			t.Fatalf("main SecurityContext was mutated: %#v", mainSC)
+		}
+	})
+
+	t.Run("root with explicit uid/gid strips privilege and preserves identity", func(t *testing.T) {
+		obj := owner()
+		obj.Annotations = map[string]string{PolicyAnnotation: Auto}
+		st := workload("be")
+		st.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{
+			RunAsUser:    ptr.To(int64(0)),
+			RunAsGroup:   ptr.To(int64(0)),
+			Privileged:   ptr.To(true),
+			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}},
+		}
+		if err := Prepare(ctx, fakeClient(), nil, obj, st, nil); err != nil {
+			t.Fatal(err)
+		}
+		want := &corev1.SecurityContext{
+			RunAsUser:  ptr.To(int64(0)),
+			RunAsGroup: ptr.To(int64(0)),
+		}
+		if got := st.Spec.Template.Spec.InitContainers[0].SecurityContext; !reflect.DeepEqual(got, want) {
+			t.Fatalf("init SecurityContext = %#v, want %#v", got, want)
+		}
+	})
+
+	t.Run("restricted PSA security context preserved and deep copied", func(t *testing.T) {
+		obj := owner()
+		obj.Annotations = map[string]string{PolicyAnnotation: Auto}
+		st := workload("be")
+		restricted := &corev1.SecurityContext{
+			RunAsUser:                ptr.To(int64(10001)),
+			RunAsGroup:               ptr.To(int64(10001)),
+			RunAsNonRoot:             ptr.To(true),
+			Privileged:               ptr.To(false),
+			AllowPrivilegeEscalation: ptr.To(false),
+			ReadOnlyRootFilesystem:   ptr.To(true),
+			SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+			SELinuxOptions:           &corev1.SELinuxOptions{Level: "s0:c123,c456"},
+			Capabilities:             &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+		}
+		want := restricted.DeepCopy()
+		st.Spec.Template.Spec.Containers[0].SecurityContext = restricted
+		if err := Prepare(ctx, fakeClient(), nil, obj, st, nil); err != nil {
+			t.Fatal(err)
+		}
+		initSC := st.Spec.Template.Spec.InitContainers[0].SecurityContext
+		if !reflect.DeepEqual(initSC, want) {
+			t.Fatalf("init SecurityContext = %#v, want %#v", initSC, want)
+		}
+		// Mutating main.SecurityContext afterwards must not mutate init.SecurityContext.
+		*restricted.RunAsUser = 0
+		*restricted.Privileged = true
+		restricted.Capabilities.Drop[0] = "NET_RAW"
+		restricted.SeccompProfile.Type = corev1.SeccompProfileTypeUnconfined
+		if !reflect.DeepEqual(initSC, want) {
+			t.Fatalf("mutating main SecurityContext mutated init SecurityContext: got %#v, want %#v", initSC, want)
+		}
+	})
 }
