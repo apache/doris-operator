@@ -20,9 +20,11 @@ package runtimeuser
 import (
 	"context"
 	_ "embed"
+	"errors"
 	"fmt"
 	"maps"
 	"path"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -35,6 +37,8 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 )
 
 const (
@@ -68,6 +72,10 @@ var startScript string
 var helperResources = corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("100m"), corev1.ResourceMemory: resource.MustParse("64Mi")}
 
 func AttachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
+	return condition.Block(condition.ReasonWorkloadGroupHelperBlocked, attachHelper(st, workloadGroup))
+}
+
+func attachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 	if !workloadGroup {
 		return nil
 	}
@@ -196,17 +204,17 @@ func findHelper(pod *corev1.PodSpec) *corev1.Container {
 	return &pod.InitContainers[i]
 }
 
-// AdmitHelper checks a new or changed CPU helper before its rollout and
-// records the outcome on the owner. The Normal event tells users that
-// enableWorkloadGroup added a privileged sidecar to a non-root component.
+// AdmitHelper checks a new or changed CPU helper before its rollout. The
+// Normal event tells users that enableWorkloadGroup added a privileged sidecar
+// to a non-root component. A rejection is returned as a blocking error with
+// the WorkloadGroupHelperBlocked reason, which the cluster reconciler records
+// in the status and as a Warning event.
 func AdmitHelper(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet) error {
 	rollout, err := CheckHelperAdmission(ctx, c, st)
 	if recorder == nil {
 		return err
 	}
-	if err != nil {
-		recorder.Event(owner, corev1.EventTypeWarning, "WorkloadGroupHelperBlocked", err.Error())
-	} else if rollout {
+	if err == nil && rollout {
 		recorder.Eventf(owner, corev1.EventTypeNormal, "WorkloadGroupHelperAttached",
 			"%s runs as a non-root user with enableWorkloadGroup, so the Operator adds the privileged %s sidecar; nodes need Linux cgroup v2, the CPU controller and a containerd systemd scope",
 			st.Name, helperName)
@@ -233,7 +241,7 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 	} else if !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("check previous CPU helper configuration: %w", err)
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: "doris-helper-check-",
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: helperCheckName + "-",
 		Labels: template.Labels, Annotations: template.Annotations}, Spec: *template.Spec.DeepCopy()}
 	if err := c.Create(ctx, pod, client.DryRunAll); err != nil {
 		// Dry-run counts this as one more Pod. A normal rolling update
@@ -241,11 +249,19 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 		if old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
 			return true, nil
 		}
-		return false, fmt.Errorf("HelperAdmissionBlocked for %s: %w", st.Name, err)
+		err = fmt.Errorf("HelperAdmissionBlocked for %s: %w", st.Name, withoutGeneratedName(err))
+		if rejectedByAPI(err) {
+			return false, condition.Block(condition.ReasonWorkloadGroupHelperBlocked, err)
+		}
+		// Other failures, such as a timeout, can pass on retry.
+		return false, err
+	}
+	blocked := func(format string, args ...any) (bool, error) {
+		return false, condition.Block(condition.ReasonWorkloadGroupHelperBlocked, fmt.Errorf(format, args...))
 	}
 	admitted := findHelper(&pod.Spec)
 	if admitted == nil || ptr.Deref(admitted.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways {
-		return false, fmt.Errorf("HelperPlatformUnsupported for %s: the API server removed restartable init sidecars; check SidecarContainers support", st.Name)
+		return blocked("HelperPlatformUnsupported for %s: the API server removed restartable init sidecars; check SidecarContainers support", st.Name)
 	}
 	if admitted.SecurityContext == nil || !ptr.Deref(admitted.SecurityContext.Privileged, false) ||
 		pod.Spec.HostPID || !ptr.Deref(pod.Spec.ShareProcessNamespace, false) ||
@@ -256,20 +272,42 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 		!slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
 			return v.Name == "doris-host-cgroup" && v.HostPath != nil && v.HostPath.Path == "/sys/fs/cgroup"
 		}) {
-		return false, fmt.Errorf("HelperAdmissionBlocked for %s: admission changed helper privilege, process namespace, or cgroup mounts", st.Name)
+		return blocked("HelperAdmissionBlocked for %s: admission changed helper privilege, process namespace, or cgroup mounts", st.Name)
 	}
 	i, j := mainIndex(&template.Spec), mainIndex(&pod.Spec)
 	if i < 0 || j < 0 {
-		return false, fmt.Errorf("HelperAdmissionBlocked for %s: missing Doris main container", st.Name)
+		return blocked("HelperAdmissionBlocked for %s: missing Doris main container", st.Name)
 	}
 	want := configuredIdentity(&template.Spec, template.Spec.Containers[i])
 	main := &pod.Spec.Containers[j]
 	actual := configuredIdentity(&pod.Spec, *main)
 	if !ptr.Equal(want.RunAsUser, actual.RunAsUser) || !ptr.Equal(want.RunAsGroup, actual.RunAsGroup) ||
 		ptr.Deref(actual.Privileged, false) || !hasPropagatingMount(main, corev1.MountPropagationHostToContainer) {
-		return false, fmt.Errorf("HelperAdmissionBlocked for %s: admission changed the Doris identity, privilege, or mount propagation", st.Name)
+		return blocked("HelperAdmissionBlocked for %s: admission changed the Doris identity, privilege, or mount propagation", st.Name)
 	}
 	return true, nil
+}
+
+// helperCheckName prefixes the name that the API server generates for the
+// dry-run Pod of the helper admission check.
+const helperCheckName = "doris-helper-check"
+
+var generatedHelperCheckName = regexp.MustCompile(regexp.QuoteMeta(helperCheckName) + `-[a-z0-9]+`)
+
+// withoutGeneratedName removes the generated name of the dry-run Pod from an
+// API error. The same rejection then has the same message on every reconcile,
+// so that its events are merged and the status does not change.
+func withoutGeneratedName(err error) error {
+	var status *apierrors.StatusError
+	if !errors.As(err, &status) {
+		return err
+	}
+	stable := status.ErrStatus.DeepCopy()
+	stable.Message = generatedHelperCheckName.ReplaceAllString(stable.Message, helperCheckName)
+	if stable.Details != nil {
+		stable.Details.Name = generatedHelperCheckName.ReplaceAllString(stable.Details.Name, helperCheckName)
+	}
+	return &apierrors.StatusError{ErrStatus: *stable}
 }
 
 func hasPropagatingMount(c *corev1.Container, propagation corev1.MountPropagationMode) bool {

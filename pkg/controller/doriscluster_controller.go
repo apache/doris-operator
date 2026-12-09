@@ -34,9 +34,14 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
@@ -62,6 +67,8 @@ import (
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -81,6 +88,7 @@ type DorisClusterReconciler struct {
 	Recorder record.EventRecorder
 	Scheme   *runtime.Scheme
 	Scs      map[string]sub_controller.SubController
+	held     heldStates
 }
 
 var (
@@ -137,51 +145,161 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 
 	if err := feheap.EnsurePolicy(ctx, r.Client, dcr); err != nil {
-		return ctrl.Result{}, err
+		return r.stop(ctx, dcr, []componentResult{{err: err}})
 	}
 
 	if err := runtimeconfig.EnsurePolicy(ctx, r.Client, dcr); err != nil {
-		r.Recorder.Event(dcr, corev1.EventTypeWarning, "RuntimeConfigPersistenceBlocked", err.Error())
-		return ctrl.Result{}, err
+		return r.stop(ctx, dcr, []componentResult{{err: runtimeConfigError(err)}})
 	}
 
 	//subControllers reconcile for create or update sub resource.
+	// The sub-controllers run in a fixed order. A component that waits, is
+	// blocked or fails does not stop the others: the Reconciled condition
+	// reports it, and a failure is returned after the status update.
+	subControllers := r.subControllers()
 	upgradePending := false
-	for _, rc := range r.Scs {
-		if err := rc.Sync(ctx, dcr); err != nil {
-			if sub_controller.IsBackendUpgradePending(err) {
-				upgradePending = true
-				continue
-			}
-			klog.Error("DorisClusterReconciler reconcile ", " sub resource reconcile failed ", "namespace: ", dcr.Namespace, " name: ", dcr.Name, " controller: ", rc.GetControllerName(), " error: ", err)
-			return requeueIfError(err)
+	var failed error
+	// The cluster steps above passed.
+	results := []componentResult{{}}
+	for _, rc := range subControllers {
+		err := rc.Sync(ctx, dcr)
+		results = append(results, componentResults(rc.GetControllerName(), err)...)
+		if err == nil {
+			continue
+		}
+		if sub_controller.IsBackendUpgradePending(err) {
+			upgradePending = true
+			continue
+		}
+		if _, held := heldError(err); held {
+			continue
+		}
+		klog.Error("DorisClusterReconciler reconcile ", " sub resource reconcile failed ", "namespace: ", dcr.Namespace, " name: ", dcr.Name, " controller: ", rc.GetControllerName(), " error: ", err)
+		if failed == nil {
+			failed = err
 		}
 	}
+	reconciled, heldRequeue := r.held.report(dcr, r.Recorder, results)
+	migration := r.held.migrationCondition(ctx, r.Client, r.Recorder, dcr, dcr.Status.Conditions, dorisClusterMigrationTargets(dcr))
 
 	//generate the dcr status.
-	if err := r.clearNoEffectResources(ctx, dcr); err != nil {
-		return requeueIfError(err)
+	// An unfinished component skips the cleanup and keeps its stored status,
+	// as every component did when an error stopped the reconcile: its replicas
+	// and PVCs may still differ from the spec, and its stored configuration
+	// hash restarts it for a configuration change once it reconciles. The
+	// other components clean up and record their status, so that a restart
+	// that they applied is not applied again.
+	unfinished := unfinishedComponents(results)
+	if err := r.clearNoEffectResources(ctx, dcr, unfinished); err != nil {
+		err = errors.Join(failed, err)
+		return r.fail(ctx, dcr, err, failedCondition(reconciled, err, dcr.Generation), migration)
 	}
-	for _, rc := range r.Scs {
+	for _, rc := range subControllers {
 		//update component status.
 
 		if err := rc.UpdateComponentStatus(dcr); err != nil {
 			klog.Errorf("DorisClusterReconciler reconcile update component %s status failed.err=%s\n", rc.GetControllerName(), err.Error())
-			return requeueIfError(err)
+			err = errors.Join(failed, err)
+			return r.fail(ctx, dcr, err, failedCondition(reconciled, err, dcr.Generation), migration)
 		}
+	}
+	keepStoredStatus(dcr, &edcr, unfinished)
+	setConditions(&dcr.Status.Conditions, reconciled, migration)
+	if failed != nil {
+		// Record the other components; the failed one is retried.
+		if _, err := r.updateDorisClusterStatus(ctx, dcr); err != nil {
+			klog.Errorf("DorisClusterReconciler update the status of dorisCluster namespace=%s, name=%s failed, err=%s", dcr.Namespace, dcr.Name, err.Error())
+		}
+		return requeueIfError(failed)
 	}
 
 	//if dcr has updated by doris operator, should update it in apiserver. if not ignore it.
 	if err = r.revertDorisClusterSomeFields(ctx, &edcr, dcr); err != nil {
 		klog.Errorf("DorisClusterReconciler updateDorisClusterToOld update dorisCluster namespace=%s, name=%s failed, err=%s", dcr.Namespace, dcr.Name, err.Error())
-		return requeueIfError(err)
+		return r.fail(ctx, dcr, err, failedCondition(reconciled, err, dcr.Generation), migration)
 	}
 
 	result, err := r.updateDorisClusterStatus(ctx, dcr)
 	if err == nil && upgradePending {
 		result = ctrl.Result{RequeueAfter: sub_controller.UpgradeRequeueAfter}
 	}
+	if err == nil {
+		result = requeueSoonest(result, heldRequeue)
+	}
 	return result, err
+}
+
+// stop ends a reconcile that a cluster step stopped before the
+// sub-controllers. It writes the conditions, and returns the error that
+// failed the reconcile, or requeues a cluster that waits or is blocked.
+func (r *DorisClusterReconciler) stop(ctx context.Context, dcr *dorisv1.DorisCluster, results []componentResult) (ctrl.Result, error) {
+	reconciled, requeue := r.held.report(dcr, r.Recorder, results)
+	migration := r.held.migrationCondition(ctx, r.Client, r.Recorder, dcr, dcr.Status.Conditions, dorisClusterMigrationTargets(dcr))
+	if err := failedResult(results); err != nil {
+		return r.fail(ctx, dcr, err, reconciled, migration)
+	}
+	setConditions(&dcr.Status.Conditions, reconciled, migration)
+	r.saveConditions(ctx, dcr)
+	return ctrl.Result{RequeueAfter: requeue}, nil
+}
+
+// fail ends a failed reconcile. It writes only the conditions, because the
+// other status fields would be partial, and returns err.
+func (r *DorisClusterReconciler) fail(ctx context.Context, dcr *dorisv1.DorisCluster, err error, conditions ...*metav1.Condition) (ctrl.Result, error) {
+	setConditions(&dcr.Status.Conditions, conditions...)
+	r.saveConditions(ctx, dcr)
+	return requeueIfError(err)
+}
+
+// subControllers returns the sub-controllers in a fixed order: FE, BE, CN,
+// Broker. The order of a map changes on every reconcile.
+func (r *DorisClusterReconciler) subControllers() []sub_controller.SubController {
+	keys := slices.Collect(maps.Keys(r.Scs))
+	rank := func(key string) int { return componentRank(componentLabel(r.Scs[key].GetControllerName())) }
+	slices.SortFunc(keys, func(a, b string) int { return cmp.Or(cmp.Compare(rank(a), rank(b)), strings.Compare(a, b)) })
+	controllers := make([]sub_controller.SubController, 0, len(keys))
+	for _, key := range keys {
+		controllers = append(controllers, r.Scs[key])
+	}
+	return controllers
+}
+
+// keepStoredStatus restores the stored status of each listed component that
+// has one.
+func keepStoredStatus(dcr, stored *dorisv1.DorisCluster, components map[string]bool) {
+	if components["spec.feSpec"] && stored.Status.FEStatus != nil {
+		dcr.Status.FEStatus = stored.Status.FEStatus.DeepCopy()
+	}
+	if components["spec.beSpec"] && stored.Status.BEStatus != nil {
+		dcr.Status.BEStatus = stored.Status.BEStatus.DeepCopy()
+	}
+	if components["spec.cnSpec"] && stored.Status.CnStatus != nil {
+		dcr.Status.CnStatus = stored.Status.CnStatus.DeepCopy()
+	}
+	if components["spec.brokerSpec"] && stored.Status.BrokerStatus != nil {
+		dcr.Status.BrokerStatus = stored.Status.BrokerStatus.DeepCopy()
+	}
+}
+
+// saveConditions writes only the conditions of dcr, for a reconcile that
+// ends before the status update. The other status fields would be partial.
+func (r *DorisClusterReconciler) saveConditions(ctx context.Context, dcr *dorisv1.DorisCluster) {
+	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var latest dorisv1.DorisCluster
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(dcr), &latest); err != nil {
+			return err
+		}
+		changed := false
+		for _, c := range dcr.Status.Conditions {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, c) || changed
+		}
+		if !changed {
+			return nil
+		}
+		return r.Client.Status().Update(ctx, &latest)
+	}); err != nil {
+		klog.Errorf("DorisClusterReconciler update the conditions of dorisCluster namespace=%s, name=%s failed, err=%s", dcr.Namespace, dcr.Name, err.Error())
+	}
 }
 
 // if cluster spec be reverted, doris operator should revert to old.
@@ -198,11 +316,14 @@ func (r *DorisClusterReconciler) updateDorisCluster(ctx context.Context, dcr *do
 	return k8s.ApplyDorisCluster(ctx, r.Client, dcr)
 }
 
-func (r *DorisClusterReconciler) clearNoEffectResources(ctx context.Context, cluster *dorisv1.DorisCluster) error {
+func (r *DorisClusterReconciler) clearNoEffectResources(ctx context.Context, cluster *dorisv1.DorisCluster, skip map[string]bool) error {
 	//calculate the status of doris cluster by subresource's status.
 	//clear resources when sub resource deleted. example: deployed fe,be,cn, when cn spec is deleted we should delete cn resources.
 	var errs []error
-	for _, rc := range r.Scs {
+	for _, rc := range r.subControllers() {
+		if skip[componentLabel(rc.GetControllerName())] {
+			continue
+		}
 		if done, err := rc.ClearResources(ctx, cluster); err != nil {
 			errs = append(errs, fmt.Errorf("%s cleanup: %w", rc.GetControllerName(), err))
 		} else if !done {
@@ -264,7 +385,7 @@ func (r *DorisClusterReconciler) reconcile(dcr *dorisv1.DorisCluster) bool {
 
 // clean all resource deploy by DorisCluster
 func (r *DorisClusterReconciler) resourceClean(ctx context.Context, dcr *dorisv1.DorisCluster) error {
-	return r.clearNoEffectResources(ctx, dcr)
+	return r.clearNoEffectResources(ctx, dcr, nil)
 }
 
 func (r *DorisClusterReconciler) resourceBuilder(builder *ctrl.Builder) *ctrl.Builder {

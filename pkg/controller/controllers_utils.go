@@ -20,6 +20,7 @@ package controller
 import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/api/doris/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"reflect"
 	"sort"
 )
@@ -32,7 +33,8 @@ func inconsistentStatus(status *v1.DorisClusterStatus, dcr *v1.DorisCluster) boo
 	return inconsistentFEStatus(status.FEStatus, dcr.Status.FEStatus) ||
 		inconsistentBEStatus(status.BEStatus, dcr.Status.BEStatus) ||
 		inconsistentCnStatus(status.CnStatus, dcr.Status.CnStatus) ||
-		inconsistentBrokerStatus(status.BrokerStatus, dcr.Status.BrokerStatus)
+		inconsistentBrokerStatus(status.BrokerStatus, dcr.Status.BrokerStatus) ||
+		!equality.Semantic.DeepEqual(status.Conditions, dcr.Status.Conditions)
 }
 
 func inconsistentCnStatus(eStatus *v1.CnStatus, nStatus *v1.CnStatus) bool {

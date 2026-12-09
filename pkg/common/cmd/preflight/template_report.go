@@ -24,11 +24,31 @@ import (
 	"strings"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 )
+
+// addClusterConditions repeats what the Operator reports in the status of
+// the existing cluster: a component that waits or is blocked, and a PVC
+// permission migration in progress. The Operator writes these messages
+// without manifest values.
+func (r *report) addClusterConditions(cluster *unstructured.Unstructured) {
+	conditions, _, _ := unstructured.NestedSlice(cluster.Object, "status", "conditions")
+	for _, raw := range conditions {
+		c, _ := raw.(map[string]interface{})
+		kind, _ := c["type"].(string)
+		status, _ := c["status"].(string)
+		if (kind == condition.Reconciled && status == "False") || (kind == condition.VolumePermissionMigration && status == "True") {
+			reason, _ := c["reason"].(string)
+			message, _ := c["message"].(string)
+			r.add(advice, "cluster status", "the Operator reports %s=%s (%s): %s", kind, status, reason, message)
+		}
+	}
+}
 
 type initializerDetails struct {
 	Name        string `json:"name"`

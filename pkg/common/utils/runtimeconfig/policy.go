@@ -49,18 +49,24 @@ func EnsurePolicy(ctx context.Context, c client.Client, obj client.Object) error
 		return nil
 	}
 	var explicit *bool
+	// Conditions are no evidence of an earlier Operator: this one can record
+	// them before it saves the policy, when a policy check fails.
 	var hasStatus bool
 	switch o := obj.(type) {
 	case *v1.DorisCluster:
 		if o.Spec.RuntimeConfigPersistence != nil {
 			explicit = &o.Spec.RuntimeConfigPersistence.Enabled
 		}
-		hasStatus = !reflect.ValueOf(o.Status).IsZero()
+		status := o.Status
+		status.Conditions = nil
+		hasStatus = !reflect.ValueOf(status).IsZero()
 	case *dv1.DorisDisaggregatedCluster:
 		if o.Spec.RuntimeConfigPersistence != nil {
 			explicit = &o.Spec.RuntimeConfigPersistence.Enabled
 		}
-		hasStatus = !reflect.ValueOf(o.Status).IsZero()
+		status := o.Status
+		status.Conditions = nil
+		hasStatus = !reflect.ValueOf(status).IsZero()
 	default:
 		return fmt.Errorf("unsupported runtime configuration owner %T", obj)
 	}

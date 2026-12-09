@@ -128,6 +128,14 @@ after the permission init succeeds and a Pod on the target revision is
 Ready. The repair instructions omit verified claims. A PVC finalizer
 prevents name reuse while a repair is still armed.
 
+The `VolumePermissionMigration` condition in the cluster status counts the
+verified claims of each migrating component. When a Pod of the migration
+revision cannot start, for example because of `ImagePullBackOff` or a failed
+permission check, the condition reason is `PodWaiting`, the message names the
+Pod and the container, and the Operator records a
+`VolumePermissionMigrationWaiting` Warning event. See
+[Status conditions](#status-conditions).
+
 An unchanged old Pod at each affected ordinal proves that the new
 revision has not mounted those claims. In that case, restoring the
 previous image and configuration cancels the migration. Once any old
@@ -152,6 +160,46 @@ numeric UID/GID (or equivalent ACLs), including existing files and parent
 traversal permissions. Keep `root_squash`; the CPU helper does not solve
 this. Policies prohibiting every UID-0 container also prohibit automatic
 legacy ownership repair. Prepare storage externally in those environments.
+
+## Status conditions
+
+`status.conditions` of a `DorisCluster` or a `DorisDisaggregatedCluster`
+reports what keeps the Operator from applying the desired state. The message
+names each affected component by its field, such as `spec.beSpec` or
+`spec.computeGroups[cg1]`.
+
+| Condition | Status and reason | Meaning |
+| --- | --- | --- |
+| `Reconciled` | `True`, `Reconciled` | Every component reconciled without an error. The component statuses report whether the Pods are ready. |
+| `Reconciled` | `False`, `ImageIdentityPending` | The image identity Pod has not finished, or the Pods of an existing workload have not reported their image yet. This is a normal step, and the Operator checks again within seconds. |
+| `Reconciled` | `False`, `ImageIdentityBlocked` | The image identity Pod cannot finish: admission or quota rejects it, it cannot be scheduled, or its image cannot be pulled or started. It is also used when the image of an existing workload cannot be identified for a migration. |
+| `Reconciled` | `False`, `VolumePermissionMigrationBlocked` | The PVC permission migration rejects the requested change. |
+| `Reconciled` | `False`, `WorkloadGroupHelperBlocked` | The CPU helper cannot be added, or admission rejects or changes it. |
+| `Reconciled` | `False`, `InvalidConfiguration` | The Operator rejects a field or an annotation of the CR, such as an invalid `doris.apache.org/fe-heap-policy`. |
+| `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | Runtime configuration persistence cannot be prepared as requested. |
+| `Reconciled` | `False`, `WaitBackendUpgrade` | An FE image update waits for the backends to finish their update. |
+| `Reconciled` | `False`, `ReconcileFailed` | Another error. The message gives only the error category, and the Operator log has the error. |
+| `VolumePermissionMigration` | `True`, `InProgress` or `PodWaiting` | A PVC permission migration is in progress. See [Monitor or reverse a migration](#monitor-or-reverse-a-migration). |
+| `VolumePermissionMigration` | `False`, `Idle` | The last migration has ended. A cluster that never migrated has no such condition. |
+
+When several components are held, the reason is that of the first blocked
+component, and the message lists every component. A component that
+waits, is blocked or fails does not stop the others. In a `DorisCluster`,
+such a component keeps its last component status and skips its own cleanup
+until it reconciles, and the components reconcile in the order FE, BE, CN,
+Broker. In a `DorisDisaggregatedCluster`, the cleanup of removed compute
+groups waits until every component reconciles. The Operator logs a blocked state and records a
+Warning event with the same reason when the state appears or changes, and
+again every 10 minutes while it lasts. It checks a blocked component again
+after a delay that doubles from 10 seconds to 5 minutes, at once when the CR,
+its StatefulSets or its Pods change, and at the usual interval while the
+cluster is not healthy. Messages keep the reasons of admission and
+authorization, but not the values that other API errors can echo from the
+manifest.
+
+```shell
+kubectl get dcr <name> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
 
 ## Privileged helper
 
@@ -194,7 +242,7 @@ the stuck Pod deleted before it replaces it with the corrected template.
 
 | Diagnostic | Where to look |
 | --- | --- |
-| `HelperAdmissionBlocked` | Operator event and API admission response. |
+| `HelperAdmissionBlocked` | The `Reconciled` condition and the Warning event with the reason `WorkloadGroupHelperBlocked`, which quote the API admission response. |
 | `HelperPlatformUnsupported` | Operator output for API-side sidecar support, or helper logs for cgroup v2, controller, and CRI scope. |
 | `HelperHandshakeTimeout` or `HelperHandshakeRejected` | Helper and main startup logs for process identity, sidecar startup, and mount propagation. |
 | `HelperConfigInvalid` | The component security context, config mount, and effective `be.conf`. |

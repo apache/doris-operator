@@ -1,0 +1,268 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package runtimeuser
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+func classification(t *testing.T, err error) (string, bool) {
+	t.Helper()
+	classified, ok := condition.From(err)
+	if !ok {
+		t.Fatalf("error is not classified: %v", err)
+	}
+	return classified.Reason, classified.Waiting
+}
+
+// A probe that is still starting is a normal wait, which the Operator must
+// not report as a reconcile error. A probe that cannot finish without a
+// change blocks the component.
+func TestIdentityProbeStatesAreClassified(t *testing.T) {
+	ctx := context.Background()
+	owner, st, c := fixture(t, 10001)
+	st.Spec.Template.Spec.Containers[0].SecurityContext = nil
+	err := PrepareBackend(ctx, c, owner, st.DeepCopy(), BackendPolicy{}, nil)
+	if reason, waiting := classification(t, err); reason != condition.ReasonImageIdentityPending || !waiting {
+		t.Fatalf("a new probe is not a normal wait: %v", err)
+	}
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods); err != nil || len(pods.Items) != 1 {
+		t.Fatalf("probes=%d err=%v", len(pods.Items), err)
+	}
+	probe := &pods.Items[0]
+	for _, tc := range []struct {
+		name    string
+		status  corev1.PodStatus
+		waiting bool
+	}{
+		{"no container status yet", corev1.PodStatus{}, true},
+		{"container creating", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "identity",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}}, true},
+		{"image pull back-off", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "identity",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}, false},
+		{"unschedulable", corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled,
+			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}, false},
+		{"failed", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "identity",
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}}}}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			probe.Status = tc.status
+			if err := c.Status().Update(ctx, probe); err != nil {
+				t.Fatal(err)
+			}
+			err := PrepareBackend(ctx, c, owner, st.DeepCopy(), BackendPolicy{}, nil)
+			reason, waiting := classification(t, err)
+			want := condition.ReasonImageIdentityBlocked
+			if tc.waiting {
+				want = condition.ReasonImageIdentityPending
+			}
+			if reason != want || waiting != tc.waiting {
+				t.Fatalf("reason=%s waiting=%v for %v", reason, waiting, err)
+			}
+		})
+	}
+}
+
+func TestRejectedTargetProbeExplainsTheWayOut(t *testing.T) {
+	owner, st, c := fixture(t, 10001)
+	st.Spec.Template.Spec.Containers[0].SecurityContext = nil
+	c = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, probe := obj.(*corev1.Pod); probe {
+			return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, obj.GetName(),
+				errors.New(`violates PodSecurity "restricted:latest": runAsNonRoot != true`))
+		}
+		return c.Create(ctx, obj, opts...)
+	}})
+	err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil)
+	if reason, waiting := classification(t, err); reason != condition.ReasonImageIdentityBlocked || waiting {
+		t.Fatalf("a rejected probe does not block: %v", err)
+	}
+	if !apierrors.IsForbidden(err) || !strings.Contains(err.Error(), "violates PodSecurity") ||
+		!strings.Contains(err.Error(), "declare runAsUser and runAsGroup") || !strings.Contains(err.Error(), "runAsNonRoot: true") {
+		t.Fatalf("the rejection does not keep the admission reason and the way out: %v", err)
+	}
+}
+
+// A webhook that denies the probe without a status code gets 400.
+func TestProbeRejectedByWebhookBlocks(t *testing.T) {
+	owner, st, c := fixture(t, 10001)
+	st.Spec.Template.Spec.Containers[0].SecurityContext = nil
+	denied := &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: 400,
+		Message: `admission webhook "validate.kyverno.svc-fail" denied the request: policy require-run-as-nonroot`}}
+	c = interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+		if _, probe := obj.(*corev1.Pod); probe {
+			return denied
+		}
+		return c.Create(ctx, obj, opts...)
+	}})
+	err := PrepareBackend(context.Background(), c, owner, st, BackendPolicy{}, nil)
+	if reason, waiting := classification(t, err); reason != condition.ReasonImageIdentityBlocked || waiting ||
+		!strings.Contains(condition.Message(err), "denied the request: policy require-run-as-nonroot") {
+		t.Fatalf("a webhook denial is not a blocking rejection: %v", err)
+	}
+}
+
+// The identity of a running image is read from its Pods. A Pod that starts
+// and has not reported its image yet is a wait. Without a Pod that can start,
+// for example at zero replicas, or with an image that the nodes cannot pull by
+// digest, the component needs VerifyOnly.
+func TestPreviousImageWaitsForPodsToReportTheirImage(t *testing.T) {
+	ctx := context.Background()
+	_, st, c := fixture(t, 10001)
+	old := st.DeepCopy()
+	old.UID = "old"
+	old.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "doris-be"}}
+	main := old.Spec.Template.Spec.Containers[0]
+	expect := func(what, reason string, waiting bool) {
+		t.Helper()
+		_, err := previousImage(ctx, c, old, main)
+		if got, gotWaiting := classification(t, err); got != reason || gotWaiting != waiting {
+			t.Fatalf("%s: %v", what, err)
+		}
+	}
+	expect("no Pod", condition.ReasonImageIdentityBlocked, false)
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "doris-be-0", Namespace: old.Namespace, Labels: map[string]string{"app": "doris-be"},
+		OwnerReferences: []metav1.OwnerReference{{Name: old.Name, UID: old.UID, Controller: ptr.To(true)}}}}
+	if err := c.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	expect("a starting Pod", condition.ReasonImageIdentityPending, true)
+	for _, tc := range []struct {
+		what   string
+		status corev1.ContainerStatus
+	}{
+		{"a Pod that cannot pull its image", corev1.ContainerStatus{Name: main.Name,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}},
+		{"an image imported on the node", corev1.ContainerStatus{Name: main.Name,
+			ImageID: "docker.io/library/import-2026-12-08@sha256:" + strings.Repeat("a", 64)}},
+	} {
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{tc.status}
+		if err := c.Status().Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		expect(tc.what, condition.ReasonImageIdentityBlocked, false)
+	}
+}
+
+func TestMigrationErrorKeepsAPIErrorsRetryable(t *testing.T) {
+	st := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "doris-be"}}
+	blocked := migrationError(st, errors.New("finish the existing PVC migration before changing replicas or persistent mounts"))
+	if reason, waiting := classification(t, blocked); reason != condition.ReasonVolumePermissionMigrationBlocked || waiting ||
+		!errors.Is(blocked, errVolumeMigration) || blocked.Error() != "PVC permission migration for doris-be: finish the existing PVC migration before changing replicas or persistent mounts" {
+		t.Fatalf("rejection: %v", blocked)
+	}
+	conflict := migrationError(st, fmt.Errorf("record PVC migration progress: %w",
+		apierrors.NewConflict(schema.GroupResource{Resource: "configmaps"}, "ledger", errors.New("stale"))))
+	if _, classified := condition.From(conflict); classified || !apierrors.IsConflict(conflict) {
+		t.Fatalf("an API error became a blocking state: %v", conflict)
+	}
+}
+
+func TestReadMigrationStatusReportsProgressAndStuckPods(t *testing.T) {
+	ctx := context.Background()
+	owner, live, desired, c, pods := migrationFixture(t, 3)
+	if status, err := ReadMigrationStatus(ctx, c, owner, live.Name); err != nil || status != nil {
+		t.Fatalf("no migration: status=%+v err=%v", status, err)
+	}
+	applied := desired.DeepCopy()
+	if err := PrepareBackend(ctx, c, owner, applied, BackendPolicy{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	applyMigrationTemplate(t, c, live, applied, "target")
+	status, err := ReadMigrationStatus(ctx, c, owner, live.Name)
+	if err != nil || status == nil || status.Claims != 3 || status.Verified != 0 || len(status.Waiting) != 0 {
+		t.Fatalf("started migration: status=%+v err=%v", status, err)
+	}
+
+	simulateVerifiedPod(t, c, pods[2], live)
+	if err := PrepareBackend(ctx, c, owner, desired.DeepCopy(), BackendPolicy{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	// The next replaced Pod cannot pull the image of its repair init.
+	if err := c.Delete(ctx, pods[1]); err != nil {
+		t.Fatal(err)
+	}
+	stuck := pods[1].DeepCopy()
+	stuck.ResourceVersion, stuck.UID = "", stuck.UID+"-replacement"
+	stuck.Annotations = map[string]string{migrationAnnotation: oldToken(live)}
+	if err := c.Create(ctx, stuck); err != nil {
+		t.Fatal(err)
+	}
+	stuck.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: permissionRepairName,
+		State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}
+	if err := c.Status().Update(ctx, stuck); err != nil {
+		t.Fatal(err)
+	}
+	status, err = ReadMigrationStatus(ctx, c, owner, live.Name)
+	want := "Pod doris-be-1 init container migrate-volume-permissions is waiting (ImagePullBackOff)"
+	if err != nil || status == nil || status.Claims != 3 || status.Verified != 1 || len(status.Waiting) != 1 || status.Waiting[0] != want {
+		t.Fatalf("stuck migration: status=%+v err=%v", status, err)
+	}
+
+	other := owner.DeepCopy()
+	other.UID = "other"
+	if status, err := ReadMigrationStatus(ctx, c, other, live.Name); err != nil || status != nil {
+		t.Fatalf("read a StatefulSet of another cluster: status=%+v err=%v", status, err)
+	}
+}
+
+func TestStuckPodReason(t *testing.T) {
+	ready := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+	for _, tc := range []struct {
+		name   string
+		status corev1.PodStatus
+		want   string
+	}{
+		{"ready", ready, ""},
+		{"starting", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}}}, ""},
+		{"unschedulable", corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled,
+			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}, "is unschedulable"},
+		{"failed check", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName,
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}},
+			"init container check-volume-permissions is waiting (CrashLoopBackOff)"},
+		{"main container", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "be",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}}}}},
+			"container be is waiting (CreateContainerConfigError)"},
+	} {
+		pod := &corev1.Pod{Status: tc.status}
+		if got := stuckPodReason(pod); got != tc.want {
+			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
+		}
+	}
+	terminating := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: ptr.To(metav1.Now())}, Status: corev1.PodStatus{
+		ContainerStatuses: []corev1.ContainerStatus{{Name: "be", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}}
+	if got := stuckPodReason(terminating); got != "" {
+		t.Errorf("a terminating Pod is reported as stuck: %q", got)
+	}
+}

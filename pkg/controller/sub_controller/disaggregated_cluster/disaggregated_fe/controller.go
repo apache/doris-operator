@@ -458,7 +458,6 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 	}
 	st := dfc.NewStatefulset(ddc, confMap)
 	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(dfc.K8srecorder, ddc, err)
 		return nil, err
 	}
 	if err := feheap.Prepare(ddc, st); err != nil {

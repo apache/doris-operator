@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
@@ -237,14 +238,53 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 			if !checked || test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
 				t.Fatalf("checked=%v, want %q, got %v", checked, test.want, err)
 			}
-			want := "Normal WorkloadGroupHelperAttached "
 			if test.want != "" {
-				want = "Warning WorkloadGroupHelperBlocked "
+				// The cluster reconciler reports a blocked helper in the
+				// status and records its Warning event.
+				if classified, ok := condition.From(err); !ok || classified.Waiting || classified.Reason != condition.ReasonWorkloadGroupHelperBlocked {
+					t.Fatalf("rejection is not classified as WorkloadGroupHelperBlocked: %v", err)
+				}
+				if len(recorder.Events) != 0 {
+					t.Fatalf("AdmitHelper recorded %q", <-recorder.Events)
+				}
+				return
 			}
+			want := "Normal WorkloadGroupHelperAttached "
 			if len(recorder.Events) != 1 || !strings.HasPrefix(<-recorder.Events, want) {
 				t.Fatalf("want one %q event", want)
 			}
 		})
+	}
+}
+
+func TestHelperAdmissionMessageOmitsGeneratedName(t *testing.T) {
+	ctx := context.Background()
+	_, st, _ := fixture(t, 10001)
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	suffixes := []string{"bwv7v", "x8k2p"}
+	calls := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+		name := obj.GetGenerateName() + suffixes[calls%len(suffixes)]
+		calls++
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, name,
+			fmt.Errorf(`violates PodSecurity "baseline:latest": privileged (container "doris-cgroup-helper" must not set securityContext.privileged=true)`))
+	}}).Build()
+	var messages []string
+	for range suffixes {
+		_, err := CheckHelperAdmission(ctx, c, st)
+		if !apierrors.IsForbidden(err) {
+			t.Fatalf("lost the API status of the rejection: %v", err)
+		}
+		messages = append(messages, err.Error())
+	}
+	if messages[0] != messages[1] || strings.Contains(messages[0], suffixes[0]) ||
+		!strings.Contains(messages[0], `pods "doris-helper-check" is forbidden: violates PodSecurity`) {
+		t.Fatalf("admission messages are not stable: %q", messages)
 	}
 }
 

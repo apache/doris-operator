@@ -25,6 +25,7 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	appsv1 "k8s.io/api/apps/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -46,14 +47,20 @@ func EnsurePolicy(ctx context.Context, c client.Client, owner client.Object) err
 		return nil
 	case "":
 	default:
-		return fmt.Errorf("invalid %s value %q: expected auto or legacy", PolicyAnnotation, policy)
+		return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("invalid %s value %q: expected auto or legacy", PolicyAnnotation, policy))
 	}
+	// Conditions are no evidence of an earlier Operator: this one can record
+	// them before it saves the policy, when a policy check fails.
 	var hasStatus bool
 	switch o := owner.(type) {
 	case *v1.DorisCluster:
-		hasStatus = !reflect.ValueOf(o.Status).IsZero()
+		status := o.Status
+		status.Conditions = nil
+		hasStatus = !reflect.ValueOf(status).IsZero()
 	case *dv1.DorisDisaggregatedCluster:
-		hasStatus = !reflect.ValueOf(o.Status).IsZero()
+		status := o.Status
+		status.Conditions = nil
+		hasStatus = !reflect.ValueOf(status).IsZero()
 	default:
 		return fmt.Errorf("unsupported FE heap owner %T", owner)
 	}

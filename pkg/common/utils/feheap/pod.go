@@ -27,6 +27,8 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 )
 
 const (
@@ -59,7 +61,7 @@ func Prepare(owner client.Object, st *appsv1.StatefulSet) error {
 		const bytesPerMiB = 1 << 20
 		heapMiB := limit.Value() / (bytesPerMiB * 5 / 4)
 		if heapMiB < 1 {
-			return fmt.Errorf("FE memory limit is too small to allocate a heap")
+			return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("FE memory limit is too small to allocate a heap"))
 		}
 		preserve8, preserve17 := false, false
 		source := "/etc/doris"

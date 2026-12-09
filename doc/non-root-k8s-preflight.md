@@ -79,8 +79,11 @@ them. Only the helper can verify the containerd systemd scope when it
 starts.
 
 `PASS` records verified evidence, `BLOCKED` reports a confirmed issue,
-and `PENDING` identifies missing evidence. `-o json` emits structured
-results. An unknown Operator tag or digest, unresolved image identity,
+and `PENDING` identifies missing evidence. For an existing cluster, a
+`cluster status` advice repeats a `Reconciled=False` or a
+`VolumePermissionMigration=True` condition that the Operator reports. See
+[Status conditions](non-root-runtime.md#status-conditions). `-o json` emits
+structured results. An unknown Operator tag or digest, unresolved image identity,
 or unverified existing PVC contents can leave a check pending. Use
 `--require-verified` to return a nonzero exit status for pending results
 as well as blockers.

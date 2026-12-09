@@ -24,6 +24,7 @@ package v1
 import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
@@ -345,6 +346,13 @@ func (in *DorisDisaggregatedClusterStatus) DeepCopyInto(out *DorisDisaggregatedC
 	if in.ComputeGroupStatuses != nil {
 		in, out := &in.ComputeGroupStatuses, &out.ComputeGroupStatuses
 		*out = make([]ComputeGroupStatus, len(*in))
+		for i := range *in {
+			(*in)[i].DeepCopyInto(&(*out)[i])
+		}
+	}
+	if in.Conditions != nil {
+		in, out := &in.Conditions, &out.Conditions
+		*out = make([]metav1.Condition, len(*in))
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}

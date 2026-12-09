@@ -28,6 +28,7 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -57,7 +58,7 @@ func testOwner(ddc bool) client.Object {
 
 func TestPolicySurvivesWorkloadRecreation(t *testing.T) {
 	for _, ddc := range []bool{false, true} {
-		for _, scenario := range []string{"new", "status", "legacy-owner", "foreign-owner"} {
+		for _, scenario := range []string{"new", "status", "conditions", "legacy-owner", "foreign-owner"} {
 			t.Run(map[bool]string{false: "dcr/", true: "ddc/"}[ddc]+scenario, func(t *testing.T) {
 				owner := testOwner(ddc)
 				st := testWorkload("8Gi")
@@ -72,6 +73,16 @@ func TestPolicySurvivesWorkloadRecreation(t *testing.T) {
 						o.Status.FEStatus = dv1.FEStatus{ClusterId: "existing"}
 					}
 					want = Legacy
+				case "conditions":
+					// The Operator records conditions when a policy check
+					// fails, before it saves the policy of a new cluster.
+					blocked := []metav1.Condition{{Type: "Reconciled", Status: metav1.ConditionFalse, Reason: "InvalidConfiguration"}}
+					switch o := owner.(type) {
+					case *v1.DorisCluster:
+						o.Status.Conditions = blocked
+					case *dv1.DorisDisaggregatedCluster:
+						o.Status.Conditions = blocked
+					}
 				case "legacy-owner", "foreign-owner":
 					uid := owner.GetUID()
 					if scenario == "foreign-owner" {
@@ -117,6 +128,9 @@ func TestExplicitPolicy(t *testing.T) {
 		err := EnsurePolicy(context.Background(), testClient(owner), owner)
 		if (err != nil) != (policy == "invalid") {
 			t.Fatalf("policy %s: %v", policy, err)
+		}
+		if classified, ok := condition.From(err); err != nil && (!ok || classified.Waiting || classified.Reason != condition.ReasonInvalidConfiguration) {
+			t.Fatalf("an invalid policy must block reconciliation as InvalidConfiguration: %v", err)
 		}
 	}
 }

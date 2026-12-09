@@ -32,6 +32,7 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -100,20 +101,16 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 			if event != nil {
 				dcgs.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
 			}
-			errs = append(errs, err)
-			klog.Errorf("disaggregatedComputeGroupsController computeGroups sync failed, compute group Uniqueid %s  sync failed, err=%s", cgs[i].UniqueId, err.Error())
+			// The cluster reconciler reports each compute group, and logs a
+			// waiting or blocked group only when its state changes.
+			errs = append(errs, &sc.ComponentError{Label: fmt.Sprintf("spec.computeGroups[%s]", cgs[i].UniqueId), Err: err})
+			if _, held := condition.From(err); !held {
+				klog.Errorf("disaggregatedComputeGroupsController computeGroups sync failed, compute group Uniqueid %s  sync failed, err=%s", cgs[i].UniqueId, err.Error())
+			}
 		}
 	}
 
-	if len(errs) != 0 {
-		msg := fmt.Sprintf("disaggregatedComputeGroupsController sync namespace: %s ,ddc name: %s, compute group has the following error: ", ddc.Namespace, ddc.Name)
-		for _, err := range errs {
-			msg += err.Error()
-		}
-		return errors.New(msg)
-	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // validate compute group config information.
@@ -959,7 +956,6 @@ func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cg.SystemInitMode, SkipDefaultSystemInit: cg.SkipDefaultSystemInit,
 		WorkloadGroup: cg.EnableWorkloadGroup, Config: cvs}
 	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy, cg.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(dcgs.K8srecorder, ddc, err)
 		return nil, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err)
 	}
 	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {
