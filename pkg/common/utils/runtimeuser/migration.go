@@ -467,6 +467,41 @@ func (m *volumeMigration) reserveBootstrap(owner client.Object, old, st *appsv1.
 	return fresh, changed
 }
 
+// cancelUnstartedMigration handles a restored original image and identity on
+// a component that the Operator adopts without a recorded identity. Adoption
+// returns before migration planning, where the same restore cancels an
+// unstarted attempt for components with a recorded identity. Repeat that
+// check here: the StatefulSet never received the attempt's revision, and each
+// affected ordinal still runs the Pod recorded when the attempt was planned,
+// so no PVC was mounted by the new revision. Otherwise keep the attempt for an
+// explicit reverse VerifyOnly declaration.
+func cancelUnstartedMigration(ctx context.Context, c client.Client, owner client.Object, st, old *appsv1.StatefulSet, main *corev1.Container, sourceImage string) error {
+	cm, state, err := loadVolumeMigration(ctx, c, owner, st)
+	if err != nil || state.Attempt == nil {
+		return err
+	}
+	active := state.Attempt
+	if oldToken(old) == active.ID || active.SourceImage != sourceImage {
+		return nil
+	}
+	inventory, err := inventoryVolumes(ctx, c, st, old, writableVolumeMounts(st, main))
+	if err != nil {
+		return err
+	}
+	if state.Volumes == nil {
+		state.Volumes = make(map[string]volumeRecord)
+	}
+	state.observe(inventory, old)
+	if !state.unchanged(inventory, active.ID) {
+		return nil
+	}
+	state.Retired, state.Canceled, state.Attempt = active.ID, active, nil
+	if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+		return fmt.Errorf("cancel unstarted PVC migration: %w", err)
+	}
+	return nil
+}
+
 func retireAdoptedBootstrap(ctx context.Context, c client.Client, owner client.Object, old *appsv1.StatefulSet) error {
 	cm, state, err := loadVolumeMigration(ctx, c, owner, old)
 	if err != nil || state.Bootstrap == nil {
