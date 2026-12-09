@@ -222,7 +222,9 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 				return fmt.Errorf("source runtime identity for %s: %w; use VerifyOnly with a confirmed source when the old image cannot be identified", previous.Image, err)
 			}
 			resolved, err := resolve(ctx, c, owner, &old.Spec.Template.Spec, sourceContainer)
-			if err != nil {
+			if err != nil && probeStuck(err) {
+				return fmt.Errorf("source runtime identity for %s: %w; use VerifyOnly with a confirmed source when the old image cannot be identified", previous.Image, err)
+			} else if err != nil {
 				return fmt.Errorf("source runtime identity for %s: %w", previous.Image, err)
 			}
 			source = &resolved.identity

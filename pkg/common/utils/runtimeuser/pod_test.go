@@ -385,12 +385,13 @@ func TestMigrationUsesLiveSourceAndPinsTargetImage(t *testing.T) {
 	st.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "be"}}
 	main := &st.Spec.Template.Spec.Containers[0]
 	main.SecurityContext = nil
+	main.Image = "registry.example/be:new"
 	target := main.Image
 	targetDigest := "registry.example/be@sha256:" + strings.Repeat("a", 64)
 	sourceDigest := "registry.example/be@sha256:" + strings.Repeat("b", 64)
 
 	old := st.DeepCopy()
-	old.Spec.Template.Spec.Containers[0].Image = "be:old"
+	old.Spec.Template.Spec.Containers[0].Image = "registry.example/be:old"
 	old.Status.UpdateRevision = "old"
 	if err := c.Create(ctx, old); err != nil {
 		t.Fatal(err)
