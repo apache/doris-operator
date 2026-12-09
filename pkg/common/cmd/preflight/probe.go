@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -138,9 +139,66 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 			r.add(passed, check, "image ran as %d:%d", id.uid, id.gid)
 		}
 	}
+	if uid != nil && gid != nil {
+		r.probeImagePaths(ctx, probes, c, *uid, *gid)
+	}
 	for _, claim := range c.claims {
 		r.checkVolume(ctx, probes, c, claim)
 	}
+}
+
+// imagePathProbe prints each existing directory that the probe user cannot
+// write to or enter.
+const imagePathProbe = `for d in "$@"; do [ -d "$d" ] || continue; { [ -w "$d" ] && [ -x "$d" ]; } || echo "$d"; done`
+
+// imageWorkPaths lists the image directories that Doris writes at startup and
+// that the template does not replace with a volume. A volume's permissions are
+// checked separately.
+func imageWorkPaths(c component) []string {
+	homes := []string{"/opt/apache-doris/fe", "/opt/apache-doris/ms"}
+	dirs := map[string][]string{"/opt/apache-doris/fe": {"conf", "log", "doris-meta"}, "/opt/apache-doris/ms": {"conf", "log"},
+		"/opt/apache-doris/be": {"conf", "log", "storage"}}
+	if c.be {
+		homes = []string{"/opt/apache-doris/be"}
+	}
+	var paths []string
+	for _, home := range homes {
+		for _, dir := range dirs[home] {
+			p := path.Join(home, dir)
+			if !slices.ContainsFunc(c.template.Spec.Containers[0].VolumeMounts, func(m corev1.VolumeMount) bool {
+				mounted := path.Clean(m.MountPath)
+				return mounted == p || strings.HasPrefix(p, mounted+"/")
+			}) {
+				paths = append(paths, p)
+			}
+		}
+	}
+	return paths
+}
+
+// An explicit UID/GID that differs from the image's owner of its work
+// directories passes the identity check but fails in the entrypoint.
+func (r *report) probeImagePaths(ctx context.Context, probes probeRunner, c component, uid, gid int64) {
+	paths := imageWorkPaths(c)
+	if len(paths) == 0 {
+		return
+	}
+	check := c.name + " image paths"
+	output, _, err := probes.runPod(ctx, c.probePod(imagePathProbe, paths...))
+	if err != nil {
+		r.probeFailure(check, err, false)
+		return
+	}
+	status, message := imagePathFinding(output, uid, gid)
+	r.add(status, check, "%s", message)
+}
+
+func imagePathFinding(output string, uid, gid int64) (string, string) {
+	if denied := strings.Fields(output); len(denied) != 0 {
+		return blocked, fmt.Sprintf("%s not writable by the configured UID/GID %d:%d; build the image with the same DORIS_UID and DORIS_GID, or use the image's identity",
+			strings.Join(denied, ", "), uid, gid)
+	}
+	return passed, fmt.Sprintf("image work directories are writable by %d:%d", uid, gid)
 }
 
 func hasClaimTemplate(claims []corev1.PersistentVolumeClaim, name string) bool {
