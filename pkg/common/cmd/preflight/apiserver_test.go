@@ -24,18 +24,24 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
 // startAPIServer starts a test API server with the Doris CRDs of this
 // repository. edit can change a CRD before the server installs it.
-func startAPIServer(t *testing.T, edit func(file string, crd map[string]interface{})) client.Client {
+func startAPIServer(t *testing.T, edit func(file string, crd map[string]interface{})) (client.Client, *rest.Config) {
 	t.Helper()
 	dir := t.TempDir()
 	for _, file := range []string{"doris.selectdb.com_dorisclusters.yaml", "disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml"} {
@@ -78,7 +84,7 @@ func startAPIServer(t *testing.T, edit func(file string, crd map[string]interfac
 	if err != nil {
 		t.Fatal(err)
 	}
-	return api
+	return api, cfg
 }
 
 func createNamespace(t *testing.T, api client.Client, name string, labels map[string]string) {
@@ -92,7 +98,7 @@ func createNamespace(t *testing.T, api client.Client, name string, labels map[st
 // does not upgrade CRDs. The dry-run then rejects the fields that the
 // installed CRD does not declare instead of dropping them.
 func TestDryRunRejectsFieldsThatTheInstalledCRDDoesNotDeclare(t *testing.T) {
-	api := startAPIServer(t, func(file string, crd map[string]interface{}) {
+	api, _ := startAPIServer(t, func(file string, crd map[string]interface{}) {
 		if file != "doris.selectdb.com_dorisclusters.yaml" {
 			return
 		}
@@ -149,5 +155,144 @@ spec:
 	}
 	if _, found, _ := unstructured.NestedString(m.object.Object, "spec", "beSpec", "systemInitMode"); found {
 		t.Fatal("the test CRD declares systemInitMode")
+	}
+}
+
+// The API server's own messages for Pod Security, ResourceQuota and RBAC
+// rejections, and the identity probes of the Operator's code.
+func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
+	api, cfg := startAPIServer(t, nil)
+	ctx := context.Background()
+	createNamespace(t, api, "restricted", map[string]string{"pod-security.kubernetes.io/enforce": "restricted"})
+	createNamespace(t, api, "quota", nil)
+	createNamespace(t, api, "limits", nil)
+	for namespace, hard := range map[string]corev1.ResourceList{
+		"quota":  {corev1.ResourceRequestsCPU: resource.MustParse("1")},
+		"limits": {corev1.ResourceLimitsMemory: resource.MustParse("1Gi")},
+	} {
+		quota := &corev1.ResourceQuota{ObjectMeta: metav1.ObjectMeta{Name: "compute", Namespace: namespace}, Spec: corev1.ResourceQuotaSpec{Hard: hard}}
+		if err := api.Create(ctx, quota); err != nil {
+			t.Fatal(err)
+		}
+		// No quota controller runs: record the usage that admission reads.
+		quota.Status = corev1.ResourceQuotaStatus{Hard: hard, Used: corev1.ResourceList{}}
+		for name := range hard {
+			quota.Status.Used[name] = resource.MustParse("0")
+		}
+		if err := api.Status().Update(ctx, quota); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The shape of the Operator's image identity probe.
+	probe := func(namespace string) *corev1.Pod {
+		return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "probe", Namespace: namespace}, Spec: corev1.PodSpec{RestartPolicy: corev1.RestartPolicyNever,
+			Containers: []corev1.Container{{Name: "identity", Image: "example/fe", SecurityContext: &corev1.SecurityContext{
+				AllowPrivilegeEscalation: ptr.To(false), Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}},
+				SeccompProfile: &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}},
+				Resources: corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: resource.MustParse("2")}}}}}}
+	}
+	user := rest.CopyConfig(cfg)
+	user.Impersonate = rest.ImpersonationConfig{UserName: "preflight-user"}
+	unprivileged, err := client.New(user, client.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		api       client.Client
+		namespace string
+		want      string
+	}{
+		{api, "restricted", `Forbidden: violates Pod Security "restricted:latest": runAsNonRoot != true`},
+		{api, "quota", "Forbidden: exceeded ResourceQuota compute: requests.cpu"},
+		{api, "limits", "Forbidden: ResourceQuota compute requires limits.memory"},
+		{unprivileged, "quota", "Forbidden: the CLI user cannot create pods"},
+	} {
+		err := tc.api.Create(ctx, probe(tc.namespace))
+		if got := apiReason(err); got != tc.want {
+			t.Errorf("%s: apiReason = %q, want %q (%v)", tc.namespace, got, tc.want, err)
+		}
+	}
+
+	// render previews a manifest with live probes, as --probe does.
+	render := func(manifest string) (report, []component) {
+		t.Helper()
+		m, err := decodeManifest(strings.NewReader(manifest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var results report
+		if _, _, err := dryRunCluster(ctx, api, m.object); err != nil {
+			t.Fatal(err)
+		}
+		preview := &templateClient{Client: api, probes: probeRunner{api: api, timeout: 10 * time.Second}, live: true}
+		components, _, err := buildComponents(ctx, preview, m.object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range components {
+			if c.renderErr != nil {
+				results.renderFailure(c.name+" template preparation", c.renderErr)
+			}
+		}
+		return results, components
+	}
+	// A new cluster without an explicit identity: Pod Security rejects the
+	// identity probe of the image.
+	results, _ := render("apiVersion: doris.selectdb.com/v1\nkind: DorisCluster\nmetadata: {name: fresh, namespace: restricted}\nspec:\n  feSpec: {image: example/fe, replicas: 1}\n")
+	want := `the image identity probe violates Pod Security "restricted:latest" (runAsNonRoot != true), and so does the Operator's probe; ` +
+		"for a non-root image, set Pod-level runAsNonRoot: true or declare runAsUser and runAsGroup; a root image cannot run where Pod Security enforces restricted"
+	if len(results) != 1 || results[0].Status != blocked || results[0].Message != want {
+		t.Errorf("new cluster: %+v", results)
+	}
+
+	// An existing FE that ran its image's root user moves to a non-root
+	// image: Pod Security rejects the identity probe of the previous image.
+	live := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "demo", Namespace: "restricted"},
+		Spec: v1.DorisClusterSpec{FeSpec: &v1.FeSpec{BaseSpec: v1.BaseSpec{Image: "example/fe", Replicas: ptr.To(int32(1))}}}}
+	if err := api.Create(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	labels := map[string]string{"app": "demo-fe"}
+	old := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: v1.GenerateComponentStatefulSetName(live, v1.Component_FE), Namespace: "restricted",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: v1.GroupVersion.String(), Kind: "DorisCluster", Name: live.Name, UID: live.UID, Controller: ptr.To(true)}}},
+		Spec: appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}, ServiceName: "demo-fe", Template: corev1.PodTemplateSpec{
+			ObjectMeta: metav1.ObjectMeta{Labels: labels},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Image: "example/fe@sha256:" + strings.Repeat("a", 64)}}}}}}
+	if err := api.Create(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	results, _ = render(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: demo, namespace: restricted}
+spec:
+  feSpec:
+    image: example/fe:nonroot
+    replicas: 1
+    securityContext: {runAsUser: 10001, runAsGroup: 10001, runAsNonRoot: true}
+`)
+	want = `the identity probe of the previous image violates Pod Security "restricted:latest" (runAsNonRoot != true), and so does the Operator's probe; ` +
+		"declare the previous identity as volumePermissionMigration.source with mode VerifyOnly, or use a less strict Pod Security level"
+	if len(results) != 1 || results[0].Status != blocked || results[0].Message != want {
+		t.Errorf("previous image: %+v", results)
+	}
+
+	// A new cluster whose representative Pod exceeds the quota.
+	results, components := render(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: sized, namespace: quota}
+spec:
+  feSpec:
+    image: example/fe
+    replicas: 1
+    requests: {cpu: "2"}
+    securityContext: {runAsUser: 10001, runAsGroup: 10001}
+`)
+	if len(results) != 0 {
+		t.Fatalf("explicit identity needs no probe: %+v", results)
+	}
+	results.checkComponent(ctx, probeRunner{api: api}, components[0], false, true, false, "the administrator")
+	want = "API dry-run using the CLI identity failed (Forbidden: exceeded ResourceQuota compute: requests.cpu)"
+	if len(results) == 0 || results[0].Status != blocked || results[0].Message != want {
+		t.Errorf("quota: %+v", results)
 	}
 }

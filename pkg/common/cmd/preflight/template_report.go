@@ -136,12 +136,7 @@ func (r *report) renderFailure(check string, err error) {
 	case errors.As(err, &cleanup):
 		r.add(blocked, check, "%v", cleanup)
 	case errors.Is(err, errIdentityEvidence):
-		message := "image runtime identity could not be verified; supply explicit UID/GID or verify the image probe and pull access"
-		var probe identityProbeError
-		if errors.As(err, &probe) {
-			message += " (probe: " + probe.cause.Error() + ")"
-		}
-		r.add(pending, check, "%s", message)
+		r.identityFailure(check, err)
 	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err), apierrors.IsNotFound(err):
 		r.add(pending, check, "required live configuration could not be read (%s)", apiReason(err))
 	default:
@@ -170,6 +165,44 @@ func (r *report) renderFailure(check string, err error) {
 		}
 		r.add(blocked, check, "the Operator rejected the candidate template; inspect the component configuration")
 	}
+}
+
+// identityFailure reports an image identity probe that did not finish. The
+// Operator runs its own probe with the same image and security context in
+// the same namespace, so a Pod Security rejection or a runAsNonRoot conflict
+// blocks the cluster as well.
+func (r *report) identityFailure(check string, err error) {
+	// The Operator names the probe of the previous image of a migration.
+	previous := strings.Contains(err.Error(), "source runtime identity for ")
+	probe := "image identity probe"
+	if previous {
+		probe = "identity probe of the previous image"
+	}
+	var status apierrors.APIStatus
+	var conflict nonRootConflict
+	if errors.As(err, &status) && apierrors.IsForbidden(err) {
+		if level, controls, ok := podSecurityViolation(status.Status().Message); ok {
+			fix := "for a non-root image, set Pod-level runAsNonRoot: true or declare runAsUser and runAsGroup"
+			switch {
+			case previous:
+				fix = "declare the previous identity as volumePermissionMigration.source with mode VerifyOnly, or use a less strict Pod Security level"
+			case strings.HasPrefix(level, "restricted"):
+				fix += "; a root image cannot run where Pod Security enforces restricted"
+			}
+			r.add(blocked, check, "the %s violates Pod Security %q (%s), and so does the Operator's probe; %s", probe, level, strings.Join(controls, ", "), fix)
+			return
+		}
+	}
+	if errors.As(err, &conflict) {
+		r.add(blocked, check, "the %s did not start: %v", probe, conflict)
+		return
+	}
+	message := "image runtime identity could not be verified; supply explicit UID/GID or verify the image probe and pull access"
+	var failed identityProbeError
+	if errors.As(err, &failed) {
+		message += " (probe: " + failed.cause.Error() + ")"
+	}
+	r.add(pending, check, "%s", message)
 }
 
 func hasHelper(spec corev1.PodSpec) bool {

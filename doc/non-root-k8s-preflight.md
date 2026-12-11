@@ -50,16 +50,18 @@ replace those objects for that group. The optional top-level
 ## Interpret the output
 
 Preflight dry-runs the CR and renders the StatefulSet templates through the
-same builder as the Operator. The dry-run uses strict field validation, as
-`kubectl apply` does by default, so a field that the installed CRD does not
-declare is BLOCKED instead of being dropped. Helm does not upgrade CRDs:
-upgrade them before an Operator release whose fields the manifest uses. It resolves the component UID/GID, node mode,
+same builder as the Operator. It resolves the component UID/GID, node mode,
 startup checks, Workload Group helper, and volume migration policy before
 dry-running the representative Pods. The initializers, identity sources,
 PVC UIDs, ordinals, and available progress are included in JSON output.
 The reads and dry-run admission use the CLI user's Kubernetes permissions.
 Confirm the deployed Operator and its service account separately if
 namespace policies differ.
+
+The dry-run of the CR uses strict field validation, as `kubectl apply` does
+by default, so a field that the installed CRD does not declare is BLOCKED
+instead of being dropped. Helm does not upgrade CRDs: upgrade them before
+you use the fields of a newer Operator release.
 
 Use `--probe` when the image supplies the UID/GID. The CLI uses disposable
 Pods for identity and node settings. With an explicit UID/GID, `--probe` also
@@ -71,16 +73,29 @@ uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
 checks a write, remount, and append. Storage-specific claim annotations
 require separate evidence. Timeout or cancellation triggers cleanup of the
 original temporary Pod or PVC. The report identifies cleanup failures.
-The probes of different components, nodes, volumes and dependencies run in
-parallel, with at most `--probe-concurrency` probe Pods (4 by default) at
-the same time; the report keeps its order. Each probe Pod keeps the CPU
-and memory requests of its component. When a ResourceQuota rejects a probe
-Pod while other probe Pods exist, the probe waits for them and tries again.
-Lower `--probe-concurrency` when the nodes cannot fit several probe Pods.
+
+The probes of different components, nodes, volumes, and dependencies run in
+parallel, with at most `--probe-concurrency` probe Pods (4 by default) at the
+same time, and the report keeps its order. Because each probe Pod keeps the
+CPU and memory requests of its component, a probe Pod that a ResourceQuota
+rejects while other probe Pods exist waits for them and tries again. Lower
+`--probe-concurrency` when the nodes cannot fit several probe Pods.
 `--timeout` bounds each probe. A probe Pod that the scheduler reports as
-unschedulable for a quarter of that time, for example because every node
-is cordoned, ends early with PENDING and the scheduler's reason. Raise
+unschedulable for a quarter of that time, for example because every node is
+cordoned, ends early with PENDING and the scheduler's reason. Raise
 `--timeout` when a node autoscaler needs longer to add a node.
+
+A Forbidden result names its cause when the API server reports it in a
+known form: the Pod Security level and the controls that a Pod violates, the
+ResourceQuota and the resources that it limits, or the permission that the
+CLI user lacks. The details, which can quote Pod fields and amounts, are
+left out. Where Pod Security enforces `restricted`, the image identity probe
+needs Pod-level `runAsNonRoot: true` or an explicit UID/GID, and a root image
+cannot run at all. An identity probe that Pod Security rejects, or that the
+kubelet does not start because of `runAsNonRoot`, is BLOCKED: the Operator's
+own probe fails the same way. To migrate from a root image in such a
+namespace, declare the previous identity in `volumePermissionMigration.source`
+with mode `VerifyOnly`.
 
 Disaggregated network probes check FoundationDB coordinators and, with
 `--storage-endpoint`, an object store's TCP endpoint. Check application
@@ -102,9 +117,8 @@ structured results. An unknown Operator release, unresolved image identity,
 or unverified existing PVC contents can leave a check pending. Preflight
 reads the Operator release from the image tag, also when the image is
 pinned as `name:tag@sha256:...`; a reference with only a digest leaves the
-release unknown. Use
-`--require-verified` to return a nonzero exit status for pending results
-as well as blockers.
+release unknown. Use `--require-verified` to return a nonzero exit status
+for pending results as well as blockers.
 
 ## Existing clusters
 

@@ -479,6 +479,9 @@ func apiReason(err error) string {
 			result += ": " + strings.Join(slices.Compact(causes), ", ")
 		}
 	}
+	if cause := forbiddenCause(err); cause != "" {
+		result += ": " + cause
+	}
 	return result
 }
 

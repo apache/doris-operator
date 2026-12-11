@@ -55,7 +55,7 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	admitted := probes.api.Create(ctx, selected, client.DryRunAll)
 	if admitted != nil {
 		if c.previous != nil && exceededQuota(admitted) {
-			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods; assess actual rollout capacity")
+			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods (%s); assess actual rollout capacity", apiReason(admitted))
 		} else {
 			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
 		}
@@ -564,6 +564,11 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 				}
 				return true, complete(pod, s)
 			}
+			if w := s.State.Waiting; s.Name == container && w != nil && w.Reason == "CreateContainerConfigError" {
+				if err := runAsNonRootConflict(w.Message); err != nil {
+					return false, err
+				}
+			}
 		}
 		if pod.Status.Phase == corev1.PodFailed {
 			return false, fmt.Errorf("Pod failed: %s", probeState(pod, container))
@@ -643,7 +648,7 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 	labels[probeRunLabel] = name
 	object.SetLabels(labels)
 	if err := p.submit(ctx, object); err != nil {
-		createErr := fmt.Errorf("create disposable %T (%s)", object, apiReason(err))
+		createErr := apiError{fmt.Sprintf("create disposable %T (%s)", object, apiReason(err)), err}
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsAlreadyExists(err) {
 			return createErr
 		}
@@ -723,7 +728,8 @@ func (r *report) probeFailure(check string, err error, confirmed bool) {
 		return
 	}
 	var cleanup cleanupError
-	if errors.As(err, &cleanup) || confirmed {
+	var conflict nonRootConflict
+	if errors.As(err, &cleanup) || errors.As(err, &conflict) || confirmed {
 		r.add(blocked, check, "%v", err)
 		return
 	}
