@@ -25,6 +25,8 @@ import (
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -147,6 +149,9 @@ func (r *report) renderFailure(check string, err error) {
 		// include supplied values. Report only known safe failure categories.
 		message := err.Error()
 		for _, reason := range []struct{ keyword, text string }{
+			// These errors quote the annotation value, which can contain a later keyword.
+			{"invalid " + feheap.PolicyAnnotation, "the " + feheap.PolicyAnnotation + " annotation must be auto or legacy"},
+			{"invalid " + runtimeconfig.PolicyAnnotation, "the " + runtimeconfig.PolicyAnnotation + " annotation must be auto, legacy, enabled or disabled"},
 			{"volumePermissionMigration.", "volumePermissionMigration conflicts with the resolved identity or contains an invalid direction"},
 			{"VerifyOnly", "the PVC direction or ownership evidence is incompatible with the requested migration; check the migration ledger and VerifyOnly fields"},
 			{"PVC permission migration", "PVC ownership evidence or migration progress rejects the requested template; check the Operator migration ledger"},

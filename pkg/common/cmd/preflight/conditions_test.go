@@ -55,7 +55,7 @@ spec:
 				Message: "spec.beSpec: 1 of 3 PVCs verified; Pod demo-be-1 init container migrate-volume-permissions is waiting (ImagePullBackOff)"},
 		}}}
 	api := fake.NewClientBuilder().WithScheme(scheme).WithObjects(live).WithStatusSubresource(live).Build()
-	existing, err := dryRunCluster(ctx, api, manifest.object)
+	existing, _, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil || !existing {
 		t.Fatalf("existing=%v err=%v", existing, err)
 	}

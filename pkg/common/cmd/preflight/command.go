@@ -34,8 +34,10 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/spf13/cobra"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sversion "k8s.io/apimachinery/pkg/util/version"
@@ -167,7 +169,7 @@ func (opts options) run(cmd *cobra.Command) error {
 		operatorNamespace = namespace
 	}
 	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
-	existing, err := dryRunCluster(ctx, api, manifest.object)
+	existing, kept, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
 		status := blocked
 		if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
@@ -177,6 +179,10 @@ func (opts options) run(cmd *cobra.Command) error {
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	} else {
 		results.add(passed, "cluster manifest", "%s %s/%s accepted by the API server", manifest.object.GetKind(), namespace, manifest.object.GetName())
+	}
+	if len(kept) != 0 {
+		results.add(advice, "cluster manifest", "the preview keeps %s from the live cluster: the manifest omits it, and applying the manifest keeps it",
+			strings.Join(kept, " and "))
 	}
 	if existing {
 		results.addClusterConditions(manifest.object)
@@ -235,43 +241,103 @@ func preflightScheme() (*runtime.Scheme, error) {
 	return scheme, nil
 }
 
-func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.Unstructured) (bool, error) {
+// dryRunCluster dry-runs the manifest against the live cluster object. For
+// an existing cluster it also returns the policy annotations that it kept
+// from the live object.
+func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.Unstructured) (existing bool, kept []string, err error) {
 	old := &unstructured.Unstructured{}
 	old.SetGroupVersionKind(object.GroupVersionKind())
 	next := object.DeepCopy()
 	switch err := api.Get(ctx, client.ObjectKeyFromObject(object), old); {
 	case apierrors.IsNotFound(err):
 		if err := api.Create(ctx, next, client.DryRunAll); err != nil {
-			return false, err
+			return false, nil, err
 		}
 		*object = *next
-		return false, nil
+		return false, nil, nil
 	case err != nil:
-		return false, err
+		return false, nil, err
 	default:
 		next.SetResourceVersion(old.GetResourceVersion())
 		next.SetUID(old.GetUID())
-		// These controller annotations choose compatibility paths on existing
-		// installations even if the supplied desired YAML omits them.
-		for _, key := range []string{runtimeconfig.PolicyAnnotation, feheap.PolicyAnnotation} {
-			if value := old.GetAnnotations()[key]; value != "" {
-				annotations := next.GetAnnotations()
-				if annotations == nil {
-					annotations = make(map[string]string)
-				}
-				annotations[key] = value
-				next.SetAnnotations(annotations)
-			}
-		}
+		kept = keepPolicyRecords(old, next)
 		if status, present := old.Object["status"]; present {
 			next.Object["status"] = status
 		}
 		if err := api.Update(ctx, next, client.DryRunAll); err != nil {
-			return true, err
+			return true, nil, err
 		}
 		*object = *next
-		return true, nil
+		return true, kept, nil
 	}
+}
+
+// policyAnnotations record the compatibility choices that the Operator makes
+// for a cluster, for example to keep the layout of an installation that an
+// earlier Operator created. A desired manifest usually omits them.
+var policyAnnotations = []string{feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation}
+
+// keepPolicyRecords copies to the candidate the policy annotations that
+// applying the manifest leaves on the live cluster, and describes them. A
+// value in the manifest wins. An apply also removes an annotation that the
+// applying tool set earlier and the manifest now omits, so only other
+// values, such as the Operator's records, are kept.
+func keepPolicyRecords(live, next *unstructured.Unstructured) []string {
+	var kept []string
+	for _, key := range policyAnnotations {
+		value := live.GetAnnotations()[key]
+		if _, set := next.GetAnnotations()[key]; set || value == "" || appliedAnnotation(live, key) {
+			continue
+		}
+		annotations := next.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[key] = value
+		next.SetAnnotations(annotations)
+		if slices.Contains([]string{runtimeconfig.Auto, runtimeconfig.Legacy, runtimeconfig.Enabled, runtimeconfig.Disabled}, value) {
+			kept = append(kept, key+"="+value)
+		} else {
+			kept = append(kept, key+" (an unsupported value)")
+		}
+	}
+	return kept
+}
+
+// appliedAnnotation reports whether a tool that applies manifests owns the
+// annotation, so that applying a manifest without it removes it: kubectl
+// client-side apply records it in its last-applied configuration,
+// server-side apply in an Apply entry of managedFields, and Helm 3 in an
+// entry of its own.
+func appliedAnnotation(live *unstructured.Unstructured, key string) bool {
+	if raw := live.GetAnnotations()[corev1.LastAppliedConfigAnnotation]; raw != "" {
+		var applied struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if json.Unmarshal([]byte(raw), &applied) == nil {
+			if _, present := applied.Metadata.Annotations[key]; present {
+				return true
+			}
+		}
+	}
+	for _, entry := range live.GetManagedFields() {
+		if entry.FieldsV1 == nil || entry.Operation != metav1.ManagedFieldsOperationApply && !strings.HasPrefix(entry.Manager, "helm") {
+			continue
+		}
+		var owned struct {
+			Metadata struct {
+				Annotations map[string]json.RawMessage `json:"f:annotations"`
+			} `json:"f:metadata"`
+		}
+		if json.Unmarshal(entry.FieldsV1.Raw, &owned) == nil {
+			if _, present := owned.Metadata.Annotations["f:"+key]; present {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkOperator(ctx context.Context, api client.Client, namespace string, results *report) bool {
