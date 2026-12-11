@@ -50,7 +50,10 @@ replace those objects for that group. The optional top-level
 ## Interpret the output
 
 Preflight dry-runs the CR and renders the StatefulSet templates through the
-same builder as the Operator. It resolves the component UID/GID, node mode,
+same builder as the Operator. The dry-run uses strict field validation, as
+`kubectl apply` does by default, so a field that the installed CRD does not
+declare is BLOCKED instead of being dropped. Helm does not upgrade CRDs:
+upgrade them before an Operator release whose fields the manifest uses. It resolves the component UID/GID, node mode,
 startup checks, Workload Group helper, and volume migration policy before
 dry-running the representative Pods. The initializers, identity sources,
 PVC UIDs, ordinals, and available progress are included in JSON output.

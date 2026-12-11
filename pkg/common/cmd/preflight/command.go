@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -171,11 +172,7 @@ func (opts options) run(cmd *cobra.Command) error {
 	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
 	existing, kept, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
-		status := blocked
-		if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
-			status = pending
-		}
-		results.add(status, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
+		results.manifestRejected(manifest.object.GetKind(), err)
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	} else {
 		results.add(passed, "cluster manifest", "%s %s/%s accepted by the API server", manifest.object.GetKind(), namespace, manifest.object.GetName())
@@ -250,7 +247,7 @@ func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.
 	next := object.DeepCopy()
 	switch err := api.Get(ctx, client.ObjectKeyFromObject(object), old); {
 	case apierrors.IsNotFound(err):
-		if err := api.Create(ctx, next, client.DryRunAll); err != nil {
+		if err := api.Create(ctx, next, client.DryRunAll, strictFields); err != nil {
 			return false, nil, err
 		}
 		*object = *next
@@ -264,12 +261,43 @@ func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.
 		if status, present := old.Object["status"]; present {
 			next.Object["status"] = status
 		}
-		if err := api.Update(ctx, next, client.DryRunAll); err != nil {
+		if err := api.Update(ctx, next, client.DryRunAll, strictFields); err != nil {
 			return true, nil, err
 		}
 		*object = *next
 		return true, kept, nil
 	}
+}
+
+// strictFields makes the API server reject a manifest field that the
+// installed CRD does not declare, as kubectl apply does by default. Without
+// it the server drops the field and the preview evaluates a field that the
+// cluster never stores. Helm does not upgrade CRDs, so a new Operator can run
+// with the CRDs of an earlier release.
+var strictFields = client.FieldValidation(metav1.FieldValidationStrict)
+
+// unknownFieldPattern matches a field that a strict request names: the API
+// server reports its path, not its value.
+var unknownFieldPattern = regexp.MustCompile(`unknown field "([^"]+)"`)
+
+func (r *report) manifestRejected(kind string, err error) {
+	if apierrors.IsBadRequest(err) {
+		var fields []string
+		for _, match := range unknownFieldPattern.FindAllStringSubmatch(err.Error(), -1) {
+			fields = append(fields, match[1])
+		}
+		slices.Sort(fields)
+		if fields = slices.Compact(fields); len(fields) != 0 {
+			r.add(blocked, "cluster manifest", "the installed %s CRD does not declare %s; correct the field names, or upgrade the Doris CRDs to the Operator's release first (Helm does not upgrade CRDs)",
+				kind, strings.Join(fields, ", "))
+			return
+		}
+	}
+	status := blocked
+	if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
+		status = pending
+	}
+	r.add(status, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
 }
 
 // policyAnnotations record the compatibility choices that the Operator makes
