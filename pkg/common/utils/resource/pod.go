@@ -1365,6 +1365,36 @@ func constructAffinity(dcrAffinity *corev1.Affinity, componentType v1.ComponentT
 	return affinity
 }
 
+// defaultInitScript raises vm.max_map_count to the minimum that the BE startup
+// check requires and turns active swap off. It prints what it finds and does,
+// and when the node cannot be changed from the container, what the node needs.
+const defaultInitScript = `set -eu
+target=%[1]d
+fail() {
+    echo "$1 $2 on the node; this init container is retried until it succeeds. On nodes that are prepared in advance, systemInitMode: NodePrepared leaves it out." >&2
+    exit 1
+}
+map_count=$(cat /proc/sys/vm/max_map_count)
+if [ "$map_count" -lt "$target" ]; then
+    echo "vm.max_map_count is $map_count, raising it to $target"
+    sysctl -w vm.max_map_count="$target" || fail "sysctl exited with code $?." "Set vm.max_map_count to at least $target"
+    map_count=$(cat /proc/sys/vm/max_map_count)
+    [ "$map_count" -ge "$target" ] || fail "vm.max_map_count is still $map_count." "Set vm.max_map_count to at least $target"
+else
+    echo "vm.max_map_count is $map_count, at least $target"
+fi
+active_swaps() {
+    awk 'NR > 1 { s = s " " $1 } END { print substr(s, 2) }' /proc/swaps
+}
+swaps=$(active_swaps)
+if [ -n "$swaps" ]; then
+    echo "swap is active on the node ($swaps), turning it off"
+    swapoff -a || fail "swapoff -a exited with code $?: swap cannot be turned off from this container." "Turn swap off"
+    swaps=$(active_swaps)
+    [ -z "$swaps" ] || fail "swap is still active ($swaps)." "Turn swap off"
+fi
+echo "vm.max_map_count is $map_count and swap is off"`
+
 // for DDC and DCR
 func constructBeDefaultInitContainer(defaultImage string) corev1.Container {
 	c := newBaseInitContainer(
@@ -1372,21 +1402,16 @@ func constructBeDefaultInitContainer(defaultImage string) corev1.Container {
 		&v1.SystemInitialization{
 			Command:   []string{"/bin/sh"},
 			InitImage: defaultImage,
-			Args: []string{"-c", fmt.Sprintf(`set -e
-map_count=$(cat /proc/sys/vm/max_map_count)
-if [ "$map_count" -lt %[1]d ]; then
-    sysctl -w vm.max_map_count=%[1]d
-fi
-active_swap=$(awk 'NR > 1 { print; exit }' /proc/swaps)
-if [ -n "$active_swap" ]; then
-    swapoff -a
-fi`, MinBEMapCount)},
+			Args:      []string{"-c", fmt.Sprintf(defaultInitScript, MinBEMapCount)},
 		},
 	)
 	// The main BE and its init container can share an image but run as different users.
 	c.SecurityContext.RunAsUser = ptr.To(int64(0))
 	c.SecurityContext.RunAsGroup = ptr.To(int64(0))
 	c.SecurityContext.RunAsNonRoot = ptr.To(false)
+	// The log of a failed attempt is often gone when someone looks. Kubelet
+	// keeps its end as the termination message in the Pod status.
+	c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
 	return c
 }
 
