@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"slices"
 	"strconv"
@@ -167,8 +168,9 @@ func (c component) admissionPod() *corev1.Pod {
 			spec.Volumes[index] = volume
 		}
 	}
+	// The dry-run decodes its response into the Pod: copy the template's maps.
 	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
-		GenerateName: "doris-preflight-", Namespace: c.namespace, Labels: c.template.Labels, Annotations: c.template.Annotations,
+		GenerateName: "doris-preflight-", Namespace: c.namespace, Labels: maps.Clone(c.template.Labels), Annotations: maps.Clone(c.template.Annotations),
 	}, Spec: *spec}
 }
 

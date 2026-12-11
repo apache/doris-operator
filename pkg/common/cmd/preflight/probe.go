@@ -45,6 +45,8 @@ type probeRunner struct {
 	api     client.Client
 	kube    kubernetes.Interface
 	timeout time.Duration
+	// limits bounds the probe Pods of the run; nil means no limit.
+	limits *probeLimits
 }
 
 func (r *report) checkComponent(ctx context.Context, probes probeRunner, c component, live, preferAutomatic, oldOperator bool, contact string) {
@@ -52,7 +54,7 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	check := c.name + " Pod admission"
 	admitted := probes.api.Create(ctx, selected, client.DryRunAll)
 	if admitted != nil {
-		if c.previous != nil && apierrors.IsForbidden(admitted) && strings.Contains(admitted.Error(), "exceeded quota:") {
+		if c.previous != nil && exceededQuota(admitted) {
 			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods; assess actual rollout capacity")
 		} else {
 			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
@@ -131,26 +133,33 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	if !live || (nonRoot && privilegedMain) || c.template.Spec.Containers[0].Image == "" {
 		return
 	}
+	// The live probes of a component are independent of each other.
+	var probesOf []func(*report)
 	if c.be {
-		r.probeNodes(ctx, probes, c, useAutomatic, contact)
+		probesOf = append(probesOf, func(r *report) { r.probeNodes(ctx, probes, c, useAutomatic, contact) })
 	} else {
-		log, _, err := probes.runPod(ctx, c.probePod("id -u; id -g"))
-		check := c.name + " image identity"
-		if err != nil {
-			r.probeFailure(check, err, false)
-		} else if id, err := parseRuntimeID(log); err != nil {
-			r.add(pending, check, "%v", err)
-		} else if !id.matches(uid, gid) {
-			r.add(blocked, check, "observed UID/GID %d:%d differs from an explicitly configured identity", id.uid, id.gid)
-		} else {
-			r.add(passed, check, "image ran as %d:%d", id.uid, id.gid)
-		}
+		probesOf = append(probesOf, func(r *report) { r.probeImageIdentity(ctx, probes, c, uid, gid) })
 	}
 	if uid != nil && gid != nil {
-		r.probeImagePaths(ctx, probes, c, *uid, *gid)
+		probesOf = append(probesOf, func(r *report) { r.probeImagePaths(ctx, probes, c, *uid, *gid) })
 	}
 	for _, claim := range c.claims {
-		r.checkVolume(ctx, probes, c, claim)
+		probesOf = append(probesOf, func(r *report) { r.checkVolume(ctx, probes, c, claim) })
+	}
+	r.parallel(probesOf...)
+}
+
+func (r *report) probeImageIdentity(ctx context.Context, probes probeRunner, c component, uid, gid *int64) {
+	log, _, err := probes.runPod(ctx, c.probePod("id -u; id -g"))
+	check := c.name + " image identity"
+	if err != nil {
+		r.probeFailure(check, err, false)
+	} else if id, err := parseRuntimeID(log); err != nil {
+		r.add(pending, check, "%v", err)
+	} else if !id.matches(uid, gid) {
+		r.add(blocked, check, "observed UID/GID %d:%d differs from an explicitly configured identity", id.uid, id.gid)
+	} else {
+		r.add(passed, check, "image ran as %d:%d", id.uid, id.gid)
 	}
 }
 
@@ -296,38 +305,42 @@ func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component
 		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes (%s)", apiReason(err))
 		return
 	}
-	eligible := 0
+	var probesOf []func(*report)
 	for _, node := range nodes.Items {
-		if ctx.Err() != nil {
-			return
-		}
-		if !eligibleNode(c.template.Spec, node) {
-			continue
-		}
-		eligible++
-		check := c.name + " node " + node.Name
-		pod := c.probePod(nodeProbe)
-		pinNode(&pod.Spec, node.Name)
-		log, _, err := probes.runPod(ctx, pod)
-		var actual nodeSettings
-		var parseErr error
-		if err == nil {
-			actual, parseErr = parseNodeSettings(log)
-		}
-		if hasHelper(c.template.Spec) {
-			r.checkHelperNode(check+" helper", node, actual.cgroup)
-		}
-		switch {
-		case err != nil:
-			r.probeFailure(check, err, false)
-		case parseErr != nil:
-			r.add(pending, check, "%v", parseErr)
-		default:
-			r.checkBENodeSettings(c, check, actual, automatic, contact)
+		if eligibleNode(c.template.Spec, node) {
+			probesOf = append(probesOf, func(r *report) { r.probeNode(ctx, probes, c, node, automatic, contact) })
 		}
 	}
-	if eligible == 0 {
+	if len(probesOf) == 0 {
 		r.add(pending, c.name+" BE nodes", "no Ready schedulable nodes matched the Pod's node selection and tolerations")
+		return
+	}
+	r.parallel(probesOf...)
+}
+
+func (r *report) probeNode(ctx context.Context, probes probeRunner, c component, node corev1.Node, automatic bool, contact string) {
+	check := c.name + " node " + node.Name
+	pod := c.probePod(nodeProbe)
+	pinNode(&pod.Spec, node.Name)
+	log, _, err := probes.runPod(ctx, pod)
+	if errors.Is(err, errProbeNotStarted) {
+		return
+	}
+	var actual nodeSettings
+	var parseErr error
+	if err == nil {
+		actual, parseErr = parseNodeSettings(log)
+	}
+	if hasHelper(c.template.Spec) {
+		r.checkHelperNode(check+" helper", node, actual.cgroup)
+	}
+	switch {
+	case err != nil:
+		r.probeFailure(check, err, false)
+	case parseErr != nil:
+		r.add(pending, check, "%v", parseErr)
+	default:
+		r.checkBENodeSettings(c, check, actual, automatic, contact)
 	}
 }
 
@@ -453,7 +466,9 @@ func matchRequirements(requirements []corev1.NodeSelectorRequirement, values lab
 }
 
 func (c component) probePod(script string, args ...string) *corev1.Pod {
-	original := c.template.Spec
+	// Requests decode their response into the Pod, so it must not share
+	// fields with the template, which other probes read at the same time.
+	original := *c.template.Spec.DeepCopy()
 	main := original.Containers[0]
 	main.Name = "probe"
 	main.Command = append([]string{"/bin/sh", "-ec", script, "doris-preflight"}, args...)
@@ -520,12 +535,20 @@ func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node 
 }
 
 func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, container string, complete func(*corev1.Pod, corev1.ContainerStatus) error) (err error) {
+	release, err := p.limits.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
 	pod.Spec.ActiveDeadlineSeconds = ptr.To(int64(p.timeout.Seconds()) + 5)
 	if err = p.create(ctx, pod); err != nil {
 		return err
 	}
 	owned := pod.DeepCopy()
-	defer func() { err = errors.Join(err, p.cleanup(ctx, owned)) }()
+	defer func() {
+		err = errors.Join(err, p.cleanup(ctx, owned))
+		p.limits.removed()
+	}()
 	var unschedulableSince time.Time
 	err = wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true, func(ctx context.Context) (bool, error) {
 		if err := p.api.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
@@ -619,7 +642,7 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 	}
 	labels[probeRunLabel] = name
 	object.SetLabels(labels)
-	if err := p.api.Create(ctx, object); err != nil {
+	if err := p.submit(ctx, object); err != nil {
 		createErr := fmt.Errorf("create disposable %T (%s)", object, apiReason(err))
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsAlreadyExists(err) {
 			return createErr
@@ -636,6 +659,35 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 		return createErr
 	}
 	return nil
+}
+
+// submit creates the object. A probe Pod that a ResourceQuota rejects while
+// other probe Pods of the run hold part of the quota is created again once
+// they are gone, until the probe times out.
+func (p probeRunner) submit(ctx context.Context, object client.Object) error {
+	_, pod := object.(*corev1.Pod)
+	deadline := time.Now().Add(p.timeout)
+	for {
+		err := p.api.Create(ctx, object)
+		if err == nil {
+			if pod {
+				p.limits.created()
+			}
+			return nil
+		}
+		if !pod || !exceededQuota(err) || !p.limits.othersHoldQuota() || time.Now().After(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(quotaRetryInterval):
+		}
+	}
+}
+
+func exceededQuota(err error) bool {
+	return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:")
 }
 
 // cleanupTimeout bounds each disposable object's deletion and confirmation.
@@ -667,6 +719,9 @@ func (p probeRunner) cleanup(ctx context.Context, object client.Object) error {
 }
 
 func (r *report) probeFailure(check string, err error, confirmed bool) {
+	if errors.Is(err, errProbeNotStarted) {
+		return
+	}
 	var cleanup cleanupError
 	if errors.As(err, &cleanup) || confirmed {
 		r.add(blocked, check, "%v", err)

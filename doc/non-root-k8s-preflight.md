@@ -71,6 +71,12 @@ uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
 checks a write, remount, and append. Storage-specific claim annotations
 require separate evidence. Timeout or cancellation triggers cleanup of the
 original temporary Pod or PVC. The report identifies cleanup failures.
+The probes of different components, nodes, volumes and dependencies run in
+parallel, with at most `--probe-concurrency` probe Pods (4 by default) at
+the same time; the report keeps its order. Each probe Pod keeps the CPU
+and memory requests of its component. When a ResourceQuota rejects a probe
+Pod while other probe Pods exist, the probe waits for them and tries again.
+Lower `--probe-concurrency` when the nodes cannot fit several probe Pods.
 `--timeout` bounds each probe. A probe Pod that the scheduler reports as
 unschedulable for a quarter of that time, for example because every node
 is cordoned, ends early with PENDING and the scheduler's reason. Raise

@@ -72,6 +72,7 @@ type options struct {
 	filename, namespace, kubeconfig, context, operatorNamespace, output, storageEndpoint string
 	probe, interactive, requireVerified                                                  bool
 	timeout                                                                              time.Duration
+	concurrency                                                                          int
 }
 
 func NewCommand() *cobra.Command {
@@ -95,6 +96,7 @@ func NewCommand() *cobra.Command {
 	flags.StringVarP(&opts.output, "output", "o", "text", "Output format: text or json")
 	flags.DurationVar(&opts.timeout, "timeout", 2*time.Minute, "Maximum time for each live probe; a probe Pod that stays unschedulable for a quarter of it ends early")
 	flags.StringVar(&opts.storageEndpoint, "storage-endpoint", "", "Disaggregated object storage URL or host:port for the optional reachability probe")
+	flags.IntVar(&opts.concurrency, "probe-concurrency", defaultProbeConcurrency, "Maximum number of probe Pods that run at the same time")
 	_ = cmd.MarkFlagRequired("filename")
 	return cmd
 }
@@ -105,6 +107,9 @@ func (opts options) run(cmd *cobra.Command) error {
 	}
 	if opts.timeout <= 0 {
 		return fmt.Errorf("timeout must be positive")
+	}
+	if opts.concurrency < 1 {
+		return fmt.Errorf("probe-concurrency must be at least 1")
 	}
 	manifest, err := readManifest(opts.filename)
 	if err != nil {
@@ -185,27 +190,37 @@ func (opts options) run(cmd *cobra.Command) error {
 		results.addClusterConditions(manifest.object)
 	}
 	configMaps := manifest.configMaps(namespace)
-	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout}
+	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout, limits: newProbeLimits(opts.concurrency)}
 	preview := &templateClient{Client: api, manifests: configMaps, probes: probes, live: opts.probe}
 	components, fdb, err := buildComponents(ctx, preview, manifest.object)
 	if err != nil {
 		results.renderFailure("cluster configuration", err)
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	}
+	// The components and the disaggregated dependencies are checked in
+	// parallel; the report keeps their order.
+	var checks []func(*report)
 	for _, component := range components {
-		if ctx.Err() != nil {
-			break
-		}
-		if component.renderErr != nil {
-			results.renderFailure(component.name+" template preparation", component.renderErr)
-			continue
-		}
-		results.addTemplate(component)
-		results.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, nodeContact)
+		checks = append(checks, func(r *report) {
+			if ctx.Err() != nil {
+				return
+			}
+			if component.renderErr != nil {
+				r.renderFailure(component.name+" template preparation", component.renderErr)
+				return
+			}
+			r.addTemplate(component)
+			r.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, nodeContact)
+		})
 	}
-	if fdb != nil && len(components) != 0 && ctx.Err() == nil {
-		results.checkDependencies(ctx, probes, components[0], fdb, configMaps, opts.storageEndpoint, opts.probe)
+	if fdb != nil && len(components) != 0 {
+		checks = append(checks, func(r *report) {
+			if ctx.Err() == nil {
+				r.checkDependencies(ctx, probes, components[0], fdb, configMaps, opts.storageEndpoint, opts.probe)
+			}
+		})
 	}
+	results.parallel(checks...)
 	if err := ctx.Err(); err != nil {
 		results.add(blocked, "preflight", "%v", err)
 	}
