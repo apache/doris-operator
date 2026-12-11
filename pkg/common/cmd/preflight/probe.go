@@ -45,8 +45,9 @@ type probeRunner struct {
 	api     client.Client
 	kube    kubernetes.Interface
 	timeout time.Duration
-	// limits bounds the probe Pods of the run; nil means no limit.
-	limits *probeLimits
+	// pods and claims bound the probe Pods and the disposable claims of the
+	// run; nil means no limit.
+	pods, claims *probeLimits
 }
 
 func (r *report) checkComponent(ctx context.Context, probes probeRunner, c component, live, preferAutomatic, oldOperator bool, contact string) {
@@ -535,27 +536,37 @@ func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node 
 }
 
 func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, container string, complete func(*corev1.Pod, corev1.ContainerStatus) error) (err error) {
-	release, err := p.limits.acquire(ctx)
+	release, err := p.pods.acquire(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
+	// The timeout starts with the slot and includes any wait for quota.
+	deadline := time.Now().Add(p.timeout)
 	pod.Spec.ActiveDeadlineSeconds = ptr.To(int64(p.timeout.Seconds()) + 5)
-	if err = p.create(ctx, pod); err != nil {
+	if err = p.create(ctx, pod, deadline); err != nil {
 		return err
 	}
 	owned := pod.DeepCopy()
+	running := false
 	defer func() {
 		err = errors.Join(err, p.cleanup(ctx, owned))
-		p.limits.removed()
+		if running {
+			p.pods.stopped()
+		}
+		p.pods.removed()
 	}()
 	var unschedulableSince time.Time
-	err = wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true, func(ctx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, probePollInterval, time.Until(deadline), true, func(ctx context.Context) (bool, error) {
 		if err := p.api.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
 			return false, fmt.Errorf("read probe Pod (%s)", apiReason(err))
 		}
 		if pod.UID != owned.UID {
 			return false, fmt.Errorf("probe Pod was replaced")
+		}
+		if !running && pod.Spec.NodeName != "" {
+			running = true
+			p.pods.started()
 		}
 		for _, s := range pod.Status.ContainerStatuses {
 			if s.Name == container && s.State.Terminated != nil {
@@ -575,8 +586,10 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 		}
 		// A Pod that no node can take, for example because every node is
 		// cordoned, usually stays so until the timeout. Report the
-		// scheduler's reason after a quarter of the timeout instead.
-		if message, unschedulable := unschedulableMessage(pod); !unschedulable {
+		// scheduler's reason after a quarter of the timeout instead. While a
+		// node runs another probe Pod of the run, that Pod's requests can be
+		// what keeps this one waiting, so the quarter starts after it.
+		if message, unschedulable := unschedulableMessage(pod); !unschedulable || p.pods.othersRunning() {
 			unschedulableSince = time.Time{}
 		} else if unschedulableSince.IsZero() {
 			unschedulableSince = time.Now()
@@ -637,7 +650,7 @@ type cleanupError struct{ error }
 
 const probeRunLabel = "doris.apache.org/preflight-run"
 
-func (p probeRunner) create(ctx context.Context, object client.Object) error {
+func (p probeRunner) create(ctx context.Context, object client.Object, deadline time.Time) error {
 	name := "doris-preflight-" + string(uuid.NewUUID())
 	object.SetName(name)
 	object.SetGenerateName("")
@@ -647,7 +660,7 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 	}
 	labels[probeRunLabel] = name
 	object.SetLabels(labels)
-	if err := p.submit(ctx, object); err != nil {
+	if err := p.submit(ctx, object, deadline); err != nil {
 		createErr := apiError{fmt.Sprintf("create disposable %T (%s)", object, apiReason(err)), err}
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsAlreadyExists(err) {
 			return createErr
@@ -666,21 +679,19 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 	return nil
 }
 
-// submit creates the object. A probe Pod that a ResourceQuota rejects while
-// other probe Pods of the run hold part of the quota is created again once
-// they are gone, until the probe times out.
-func (p probeRunner) submit(ctx context.Context, object client.Object) error {
-	_, pod := object.(*corev1.Pod)
-	deadline := time.Now().Add(p.timeout)
+// submit creates the object. A probe Pod or claim that a ResourceQuota
+// rejects while other probe objects of the same kind exist, or are being
+// created, is created again once they are gone, until the deadline.
+func (p probeRunner) submit(ctx context.Context, object client.Object, deadline time.Time) error {
+	limits := p.pods
+	if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
+		limits = p.claims
+	}
 	for {
+		limits.submitting()
 		err := p.api.Create(ctx, object)
-		if err == nil {
-			if pod {
-				p.limits.created()
-			}
-			return nil
-		}
-		if !pod || !exceededQuota(err) || !p.limits.othersHoldQuota() || time.Now().After(deadline) {
+		limits.submitted(err == nil)
+		if err == nil || !exceededQuota(err) || !limits.othersHoldQuota() || !time.Now().Before(deadline) {
 			return err
 		}
 		select {

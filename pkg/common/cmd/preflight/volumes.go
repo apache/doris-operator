@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -69,7 +70,15 @@ func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, te
 			Labels: map[string]string{"app.kubernetes.io/name": "doris-preflight"}},
 		Spec: spec,
 	}
-	if err := p.create(ctx, claim); err != nil {
+	// The claim slot is separate from the Pod slots that the probes on the
+	// claim take, so that a claim never waits for itself.
+	release, err := p.claims.acquire(ctx)
+	if err != nil {
+		r.probeFailure(check, err, false)
+		return
+	}
+	defer release()
+	if err := p.create(ctx, claim, time.Now().Add(p.timeout)); err != nil {
 		r.probeFailure(check, fmt.Errorf("provision disposable %s claim: %w", size.String(), err), false)
 		return
 	}
@@ -77,6 +86,7 @@ func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, te
 		if err := p.cleanup(ctx, claim); err != nil {
 			r.probeFailure(check, err, false)
 		}
+		p.claims.removed()
 	}()
 	write := "umask 077; printf 'doris-preflight\\n' > /doris-preflight-volume/probe; id -u; id -g"
 	read := "test \"$(id -u)\" = \"$1\"; test \"$(id -g)\" = \"$2\"; test \"$(cat /doris-preflight-volume/probe)\" = doris-preflight; printf 'append\\n' >> /doris-preflight-volume/probe"

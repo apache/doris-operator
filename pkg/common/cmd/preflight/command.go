@@ -156,6 +156,9 @@ func (opts options) run(cmd *cobra.Command) error {
 		return err
 	}
 	restConfig.Timeout = 15 * time.Second
+	// Parallel probes poll their Pods. The client-go default of 5 requests
+	// per second would slow them down.
+	restConfig.QPS, restConfig.Burst = 50, 100
 	scheme, err := preflightScheme()
 	if err != nil {
 		return err
@@ -190,15 +193,25 @@ func (opts options) run(cmd *cobra.Command) error {
 		results.addClusterConditions(manifest.object)
 	}
 	configMaps := manifest.configMaps(namespace)
-	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout, limits: newProbeLimits(opts.concurrency)}
+	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout,
+		pods: newProbeLimits(opts.concurrency), claims: newProbeLimits(opts.concurrency)}
 	preview := &templateClient{Client: api, manifests: configMaps, probes: probes, live: opts.probe}
 	components, fdb, err := buildComponents(ctx, preview, manifest.object)
 	if err != nil {
 		results.renderFailure("cluster configuration", err)
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	}
-	// The components and the disaggregated dependencies are checked in
-	// parallel; the report keeps their order.
+	results.checkComponents(ctx, probes, components, fdb, configMaps, opts, preferAutomatic, oldOperator, nodeContact)
+	if err := ctx.Err(); err != nil {
+		results.add(blocked, "preflight", "%v", err)
+	}
+	return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
+}
+
+// checkComponents checks the components and the disaggregated dependencies
+// in parallel; the report keeps their order.
+func (r *report) checkComponents(ctx context.Context, probes probeRunner, components []component, fdb *dv1.FDB,
+	configMaps map[client.ObjectKey]*corev1.ConfigMap, opts options, preferAutomatic, oldOperator bool, contact string) {
 	var checks []func(*report)
 	for _, component := range components {
 		checks = append(checks, func(r *report) {
@@ -210,7 +223,7 @@ func (opts options) run(cmd *cobra.Command) error {
 				return
 			}
 			r.addTemplate(component)
-			r.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, nodeContact)
+			r.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, contact)
 		})
 	}
 	if fdb != nil && len(components) != 0 {
@@ -220,11 +233,7 @@ func (opts options) run(cmd *cobra.Command) error {
 			}
 		})
 	}
-	results.parallel(checks...)
-	if err := ctx.Err(); err != nil {
-		results.add(blocked, "preflight", "%v", err)
-	}
-	return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
+	r.parallel(checks...)
 }
 
 func ask(in *bufio.Reader, out io.Writer, question string) (bool, error) {

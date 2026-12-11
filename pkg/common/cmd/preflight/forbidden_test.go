@@ -155,7 +155,7 @@ func TestCreateKeepsTheAPIErrorWithoutItsMessage(t *testing.T) {
 			return podSecurity
 		},
 	}).Build()
-	err := (probeRunner{api: api}).create(context.Background(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "test"}})
+	err := (probeRunner{api: api}).create(context.Background(), &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "test"}}, time.Now().Add(time.Minute))
 	var status apierrors.APIStatus
 	if err == nil || err.Error() != `create disposable *v1.Pod (Forbidden: violates Pod Security "restricted:latest": runAsUser=0)` ||
 		!errors.As(err, &status) || !apierrors.IsForbidden(err) {

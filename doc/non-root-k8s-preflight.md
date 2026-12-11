@@ -75,15 +75,18 @@ require separate evidence. Timeout or cancellation triggers cleanup of the
 original temporary Pod or PVC. The report identifies cleanup failures.
 
 The probes of different components, nodes, volumes, and dependencies run in
-parallel, with at most `--probe-concurrency` probe Pods (4 by default) at the
-same time, and the report keeps its order. Because each probe Pod keeps the
-CPU and memory requests of its component, a probe Pod that a ResourceQuota
-rejects while other probe Pods exist waits for them and tries again. Lower
-`--probe-concurrency` when the nodes cannot fit several probe Pods.
-`--timeout` bounds each probe. A probe Pod that the scheduler reports as
-unschedulable for a quarter of that time, for example because every node is
-cordoned, ends early with PENDING and the scheduler's reason. Raise
-`--timeout` when a node autoscaler needs longer to add a node.
+parallel, with at most `--probe-concurrency` probe Pods (4 by default), and
+as many disposable claims, at the same time; the report keeps its order.
+Each probe Pod keeps the CPU and memory requests of its component. A probe
+Pod or claim that a ResourceQuota rejects while other probe Pods or claims
+of the run exist waits for them and tries again. `--timeout` bounds each
+probe from the time it gets a free slot, including such a wait. A probe Pod
+that the scheduler reports as unschedulable for a quarter of that time, for
+example because every node is cordoned, ends early with PENDING and the
+scheduler's reason; while a node runs another probe Pod of the run, the
+probe keeps waiting for it. Raise `--timeout` when a node autoscaler needs
+longer to add a node, and lower `--probe-concurrency` when the nodes cannot
+fit several probe Pods.
 
 A Forbidden result names its cause when the API server reports it in a
 known form: the Pod Security level and the controls that a Pod violates, the
