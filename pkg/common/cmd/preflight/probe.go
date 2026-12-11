@@ -362,18 +362,37 @@ func (r *report) checkBENodeSettings(c component, check string, actual nodeSetti
 	_, tag := splitImageTag(image)
 	doris415 := tag == "be-4.1.5"
 	nofile, err := strconv.ParseInt(actual.nofile, 10, 64)
+	// SKIP_CHECK_ULIMIT=true, which skipDefaultSystemInit sets, turns off the
+	// startup check of all three settings, so the BE starts on any node. Only
+	// default-init, when the template has it, still acts on map count and swap.
+	checked := c.startupChecks != "skipped"
+	var unchecked []string
+	if !checked {
+		if !automatic && actual.mapCount < resource.MinBEMapCount {
+			unchecked = append(unchecked, fmt.Sprintf("vm.max_map_count=%d (below %d)", actual.mapCount, resource.MinBEMapCount))
+		}
+		if !automatic && actual.swap {
+			unchecked = append(unchecked, "active swap")
+		}
+		if actual.nofile != "unlimited" && (err != nil || nofile < resource.MinBEOpenFiles) {
+			unchecked = append(unchecked, fmt.Sprintf("BE soft nofile=%s (below %d)", actual.nofile, resource.MinBEOpenFiles))
+		}
+	}
 	switch {
 	case actual.uid != wantUID || actual.gid != wantGID:
 		r.add(blocked, check, "the image ran as %d:%d, expected %d:%d", actual.uid, actual.gid, wantUID, wantGID)
-	case actual.nofile == "unlimited" && !doris415:
+	case checked && actual.nofile == "unlimited" && !doris415:
 		r.add(pending, check, "BE soft nofile=unlimited; verify that the image startup script accepts this value")
-	case err != nil || nofile < resource.MinBEOpenFiles:
+	case checked && (err != nil || nofile < resource.MinBEOpenFiles):
 		r.add(blocked, check, "BE soft nofile=%s; ask %s to set a numeric limit of at least %d", actual.nofile, contact, resource.MinBEOpenFiles)
-	case !automatic && (actual.swap || actual.mapCount < resource.MinBEMapCount):
+	case checked && !automatic && (actual.swap || actual.mapCount < resource.MinBEMapCount):
 		r.add(blocked, check, "vm.max_map_count=%d, swap active=%t; ask %s to set map count to at least %d and disable swap", actual.mapCount, actual.swap, contact, resource.MinBEMapCount)
-	case actual.swap:
+	case automatic && actual.swap:
 		r.add(pending, check, "swap is active; verify default-init can disable it or ask %s to prepare the node", contact)
-	case actual.mapCount < resource.MinBEMapCount:
+	case len(unchecked) != 0:
+		r.add(advice, check, "BE startup checks are skipped, so the BE starts with %s; it can fail or slow down under load until %s prepares the node",
+			strings.Join(unchecked, ", "), contact)
+	case automatic && actual.mapCount < resource.MinBEMapCount:
 		r.add(advice, check, "vm.max_map_count=%d; root default-init needs to raise it to %d before BE starts", actual.mapCount, resource.MinBEMapCount)
 	default:
 		r.add(passed, check, "uid:gid=%d:%d vm.max_map_count=%d nofile=%s swap=off", actual.uid, actual.gid, actual.mapCount, actual.nofile)

@@ -199,6 +199,68 @@ func TestPreflightBENofile(t *testing.T) {
 	}
 }
 
+// skipDefaultSystemInit sets SKIP_CHECK_ULIMIT=true, and the BE then starts
+// without checking the node, so a node below the requirements is advice.
+func TestPreflightNodeSettingsWithSkippedStartupChecks(t *testing.T) {
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: demo, namespace: test}
+spec:
+  feSpec: {image: example/fe, securityContext: {runAsUser: 10001, runAsGroup: 10001}}
+  beSpec:
+    image: apache/doris:be-4.1.5
+    skipDefaultSystemInit: true
+    securityContext: {runAsUser: 10001, runAsGroup: 10001}
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	components, _, err := buildComponents(context.Background(), testTemplateClient(t), m.object)
+	if err != nil {
+		t.Fatal(err)
+	}
+	skipped := components[1]
+	if skipped.renderErr != nil || skipped.startupChecks != "skipped" || nodeInit(skipped.template.Spec) != nil {
+		t.Fatalf("skipDefaultSystemInit did not render a BE without startup checks: %+v", skipped)
+	}
+	enabled := skipped
+	enabled.startupChecks = "enabled"
+	prepared := nodeSettings{uid: 10001, gid: 10001, mapCount: resource.MinBEMapCount, nofile: "1048576"}
+	for _, tc := range []struct {
+		name      string
+		c         component
+		automatic bool
+		change    func(*nodeSettings)
+		want      string
+		message   string
+	}{
+		{"low map count", skipped, false, func(s *nodeSettings) { s.mapCount-- }, advice,
+			"BE startup checks are skipped, so the BE starts with vm.max_map_count=1999999 (below 2000000); it can fail or slow down under load until the administrator prepares the node"},
+		{"swap", skipped, false, func(s *nodeSettings) { s.swap = true }, advice, "starts with active swap;"},
+		{"low nofile", skipped, false, func(s *nodeSettings) { s.nofile = "1024" }, advice, "starts with BE soft nofile=1024 (below 60000);"},
+		{"all three", skipped, false, func(s *nodeSettings) { s.mapCount, s.swap, s.nofile = 65530, true, "1024" }, advice,
+			"starts with vm.max_map_count=65530 (below 2000000), active swap, BE soft nofile=1024 (below 60000);"},
+		{"unlimited nofile", skipped, false, func(s *nodeSettings) { s.nofile = "unlimited" }, passed, "nofile=unlimited"},
+		{"prepared node", skipped, false, func(*nodeSettings) {}, passed, "swap=off"},
+		{"other identity", skipped, false, func(s *nodeSettings) { s.mapCount--; s.uid = 0 }, blocked, "the image ran as 0:10001, expected 10001:10001"},
+		{"default-init and swap", skipped, true, func(s *nodeSettings) { s.swap = true }, pending, "verify default-init can disable it"},
+		{"default-init and map count", skipped, true, func(s *nodeSettings) { s.mapCount = 65530 }, advice, "root default-init needs to raise it"},
+		{"default-init and nofile", skipped, true, func(s *nodeSettings) { s.mapCount, s.nofile = 65530, "1024" }, advice, "starts with BE soft nofile=1024 (below 60000);"},
+		{"startup checks enabled", enabled, false, func(s *nodeSettings) { s.mapCount-- }, blocked, "vm.max_map_count=1999999, swap active=false; ask"},
+		{"startup checks enabled and nofile", enabled, false, func(s *nodeSettings) { s.nofile = "unlimited" }, blocked, "BE soft nofile=unlimited; ask"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			settings := prepared
+			tc.change(&settings)
+			var results report
+			results.checkBENodeSettings(tc.c, "be node", settings, tc.automatic, "the administrator")
+			if len(results) != 1 || results[0].Status != tc.want || !strings.Contains(results[0].Message, tc.message) {
+				t.Fatalf("got %+v, want %s containing %q", results, tc.want, tc.message)
+			}
+		})
+	}
+}
+
 func TestPreflightRecognizesReleasedOperatorTag(t *testing.T) {
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "doris-operator", Namespace: "test"},
