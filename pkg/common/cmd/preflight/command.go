@@ -193,15 +193,17 @@ func (opts options) run(cmd *cobra.Command) error {
 		results.addClusterConditions(manifest.object)
 	}
 	configMaps := manifest.configMaps(namespace)
+	owner := &probeOwner{api: api, namespace: namespace}
 	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout,
-		pods: newProbeLimits(opts.concurrency), claims: newProbeLimits(opts.concurrency)}
+		pods: newProbeLimits(opts.concurrency), claims: newProbeLimits(opts.concurrency), owner: owner}
 	preview := &templateClient{Client: api, manifests: configMaps, probes: probes, live: opts.probe}
 	components, fdb, err := buildComponents(ctx, preview, manifest.object)
 	if err != nil {
 		results.renderFailure("cluster configuration", err)
-		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
+	} else {
+		results.checkComponents(ctx, probes, components, fdb, configMaps, opts, preferAutomatic, oldOperator, nodeContact)
 	}
-	results.checkComponents(ctx, probes, components, fdb, configMaps, opts, preferAutomatic, oldOperator, nodeContact)
+	results.removeProbeOwner(ctx, owner)
 	if err := ctx.Err(); err != nil {
 		results.add(blocked, "preflight", "%v", err)
 	}

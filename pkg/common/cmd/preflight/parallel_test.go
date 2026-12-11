@@ -45,11 +45,13 @@ import (
 
 // probeCluster is a fake API server for probe objects. A probe Pod runs once
 // the nodes have room for it and finishes after the time that run gives it.
-// admit and admitClaim can reject a new Pod or claim, and ack delays the
-// answer to an admitted create: the API server charges the quota at
-// admission but answers once it has stored the object.
+// policy can reject any create, also a dry-run; admit and admitClaim can
+// reject a new Pod or claim; and ack delays the answer to an admitted create:
+// the API server charges the quota at admission but answers once it has
+// stored the object.
 type probeCluster struct {
 	run        func(*corev1.Pod) time.Duration // nil: a probe finishes at once
+	policy     func(client.Object) error
 	admit      func(pods int) error
 	admitClaim func(claims int) error
 	ack        time.Duration
@@ -74,6 +76,11 @@ func (f *probeCluster) client(t *testing.T, objects ...client.Object) client.Cli
 		Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
 			var options client.CreateOptions
 			options.ApplyOptions(opts)
+			if f.policy != nil {
+				if err := f.policy(obj); err != nil {
+					return err
+				}
+			}
 			_, pod := obj.(*corev1.Pod)
 			_, claim := obj.(*corev1.PersistentVolumeClaim)
 			if len(options.DryRun) != 0 || !pod && !claim {

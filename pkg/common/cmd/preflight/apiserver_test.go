@@ -215,43 +215,6 @@ func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
 		}
 	}
 
-	// A policy that rejects Pods without an owner, as some clusters have:
-	// every probe Pod is such a Pod.
-	createNamespace(t, api, "owned", map[string]string{"pods": "owned"})
-	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny-bare-pods"},
-		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
-			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
-			MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
-				RuleWithOperations: admissionregistrationv1.RuleWithOperations{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
-					Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}}}},
-			Validations: []admissionregistrationv1.Validation{{Expression: "has(object.metadata.ownerReferences)", Message: "secret-ish policy text"}},
-		}}
-	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "deny-bare-pods"},
-		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: policy.Name,
-			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
-			MatchResources:    &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pods": "owned"}}}}}
-	// ValidatingAdmissionPolicy is GA in Kubernetes 1.30; the unit tests
-	// cover the message on older API servers.
-	if err := api.Create(ctx, policy); meta.IsNoMatchError(err) {
-		t.Logf("skipping the policy case: %v", err)
-	} else if err != nil {
-		t.Fatal(err)
-	} else {
-		if err := api.Create(ctx, binding); err != nil {
-			t.Fatal(err)
-		}
-		// The API server loads a new policy within a few seconds.
-		var denied error
-		for deadline := time.Now().Add(30 * time.Second); denied == nil && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-			pod := probe("owned")
-			pod.GenerateName, pod.Name = "probe-", ""
-			denied = api.Create(ctx, pod)
-		}
-		if got := apiReason(denied); got != `Invalid: denied by ValidatingAdmissionPolicy "deny-bare-pods"` {
-			t.Errorf("policy: apiReason = %q (%v)", got, denied)
-		}
-	}
-
 	// render previews a manifest with live probes, as --probe does.
 	render := func(manifest string) (report, []component) {
 		t.Helper()
@@ -333,5 +296,66 @@ spec:
 	want = "API dry-run using the CLI identity failed (Forbidden: exceeded ResourceQuota compute: requests.cpu)"
 	if len(results) == 0 || results[0].Status != blocked || results[0].Message != want {
 		t.Errorf("quota: %+v", results)
+	}
+
+	// A policy that rejects Pods without an owner, as some clusters have:
+	// every probe Pod is such a Pod.
+	createNamespace(t, api, "owned", map[string]string{"pods": "owned"})
+	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny-bare-pods"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+			MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}}}},
+			Validations: []admissionregistrationv1.Validation{{Expression: "has(object.metadata.ownerReferences)", Message: "secret-ish policy text"}},
+		}}
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "deny-bare-pods"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: policy.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+			MatchResources:    &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pods": "owned"}}}}}
+	// ValidatingAdmissionPolicy is GA in Kubernetes 1.30; the unit tests
+	// cover the message on older API servers.
+	if err := api.Create(ctx, policy); meta.IsNoMatchError(err) {
+		t.Logf("skipping the policy case: %v", err)
+	} else if err != nil {
+		t.Fatal(err)
+	} else {
+		if err := api.Create(ctx, binding); err != nil {
+			t.Fatal(err)
+		}
+		// The API server loads a new policy within a few seconds.
+		var denied error
+		for deadline := time.Now().Add(30 * time.Second); denied == nil && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			pod := probe("owned")
+			pod.GenerateName, pod.Name = "probe-", ""
+			denied = api.Create(ctx, pod)
+		}
+		if got := apiReason(denied); got != `Invalid: denied by ValidatingAdmissionPolicy "deny-bare-pods"` {
+			t.Errorf("policy: apiReason = %q (%v)", got, denied)
+		}
+		// The probes of a run are owned by its ConfigMap.
+		owner := &probeOwner{api: api, namespace: "owned"}
+		probes := probeRunner{api: api, timeout: 10 * time.Second, owner: owner}
+		pod := probe("owned")
+		if err := probes.create(ctx, pod, time.Now().Add(time.Minute)); err != nil {
+			t.Errorf("policy: the policy rejected an owned probe: %v", err)
+		} else if err := probes.cleanup(ctx, pod); err != nil {
+			t.Error(err)
+		}
+		var removed report
+		if removed.removeProbeOwner(ctx, owner); len(removed) != 0 {
+			t.Errorf("policy: %+v", removed)
+		}
+		// The representative Pod names the controller of the real Pods.
+		results, components := render(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: owned, namespace: owned}
+spec:
+  feSpec: {image: example/fe, replicas: 1, securityContext: {runAsUser: 10001, runAsGroup: 10001}}
+`)
+		results.checkComponent(ctx, probeRunner{api: api}, components[0], false, true, false, "the administrator")
+		if results[0].Check != "spec.feSpec Pod admission" || results[0].Status != passed {
+			t.Errorf("policy: the policy rejected the representative Pod: %+v", results[0])
+		}
 	}
 }

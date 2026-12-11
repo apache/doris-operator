@@ -49,6 +49,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -169,9 +170,21 @@ func (c component) admissionPod() *corev1.Pod {
 		}
 	}
 	// The dry-run decodes its response into the Pod: copy the template's maps.
-	return &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
 		GenerateName: "doris-preflight-", Namespace: c.namespace, Labels: maps.Clone(c.template.Labels), Annotations: maps.Clone(c.template.Annotations),
 	}, Spec: *spec}
+	// The StatefulSet controls the real Pods, and the cluster controls the
+	// StatefulSet. Like the Operator's own admission checks, the dry-run Pod
+	// names the same controller, so that a policy that rejects Pods without
+	// an owner admits it.
+	if c.previous != nil && c.previous.UID != "" {
+		pod.OwnerReferences = []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: c.previous.Name, UID: c.previous.UID, Controller: ptr.To(true)}}
+	} else if c.statefulSet != nil && len(c.statefulSet.OwnerReferences) != 0 && c.statefulSet.OwnerReferences[0].UID != "" {
+		owner := c.statefulSet.OwnerReferences[0]
+		owner.Controller, owner.BlockOwnerDeletion = ptr.To(true), nil
+		pod.OwnerReferences = []metav1.OwnerReference{owner}
+	}
+	return pod
 }
 
 func buildComponents(ctx context.Context, api *templateClient, object *unstructured.Unstructured) ([]component, *dv1.FDB, error) {

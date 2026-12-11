@@ -48,6 +48,8 @@ type probeRunner struct {
 	// pods and claims bound the probe Pods and the disposable claims of the
 	// run; nil means no limit.
 	pods, claims *probeLimits
+	// owner owns the probe objects of the run; nil leaves them without one.
+	owner *probeOwner
 }
 
 func (r *report) checkComponent(ctx context.Context, probes probeRunner, c component, live, preferAutomatic, oldOperator bool, contact string) {
@@ -660,6 +662,9 @@ func (p probeRunner) create(ctx context.Context, object client.Object, deadline 
 	}
 	labels[probeRunLabel] = name
 	object.SetLabels(labels)
+	if owner := p.owner.reference(ctx); owner != nil {
+		object.SetOwnerReferences([]metav1.OwnerReference{*owner})
+	}
 	if err := p.submit(ctx, object, deadline); err != nil {
 		createErr := apiError{fmt.Sprintf("create disposable %T (%s)", object, apiReason(err)), err}
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsAlreadyExists(err) {
