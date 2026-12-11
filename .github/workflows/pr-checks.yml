@@ -19,12 +19,20 @@ name: PR Checks
 
 on:
   pull_request:
+  # A pull request run can restore only caches saved by its own pull request
+  # or by the default branch. Runs on master save the Go and EnvTest caches
+  # where the first run of every pull request can restore them.
+  push:
+    branches:
+      - master
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  # Each master commit gets its own group, so a later push does not cancel
+  # the run that saves the caches.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 defaults:
