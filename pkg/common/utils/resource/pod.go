@@ -112,9 +112,13 @@ var (
 	Exec      ProbeType = "exec"
 )
 
-func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}, port int32, path string) *corev1.Probe {
-	const dnsCheck = `host="$(hostname -f)"; (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && `
+const (
+	fqdnDNSCheck           = `host="$(hostname -f)"; (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && `
+	fqdnTLSReadinessScript = fqdnDNSCheck + `curl --fail --silent --output /dev/null --cacert "$1" --cert "$2" --key "$3" "https://${host}:${4}${5}"`
+	fqdnReadinessScript    = fqdnDNSCheck + `curl --fail --silent --output /dev/null "http://${host}:${1}${2}"`
+)
 
+func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}, port int32, path string) *corev1.Probe {
 	var command []string
 	if enableTLS == "true" {
 		caCert := GetString(config, TLS_CA_CERTIFICATE_PATH_KEY)
@@ -122,7 +126,7 @@ func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}
 		clientKey := GetString(config, TLS_PRIVATE_KEY_PATH_KEY)
 		command = []string{
 			"bash", "-c",
-			dnsCheck + `curl --fail --silent --output /dev/null --cacert "$1" --cert "$2" --key "$3" "https://${host}:${4}${5}"`,
+			fqdnTLSReadinessScript,
 			"doris-readiness-probe",
 			caCert,
 			clientCert,
@@ -133,7 +137,7 @@ func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}
 	} else {
 		command = []string{
 			"bash", "-c",
-			dnsCheck + `curl --fail --silent --output /dev/null "http://${host}:${1}${2}"`,
+			fqdnReadinessScript,
 			"doris-readiness-probe",
 			strconv.Itoa(int(port)),
 			path,
