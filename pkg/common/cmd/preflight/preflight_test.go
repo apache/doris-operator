@@ -198,6 +198,38 @@ func TestPreflightBENofile(t *testing.T) {
 	}
 }
 
+func TestPreflightBENodeSettingsWithSkippedStartupChecks(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		skip     bool
+		swap     bool
+		mapCount int64
+		nofile   string
+		want     string
+	}{
+		{"low map count skipped", true, false, resource.MinBEMapCount - 1, "60000", pending},
+		{"swap skipped", true, true, resource.MinBEMapCount, "60000", pending},
+		{"low nofile skipped", true, false, resource.MinBEMapCount, "100", pending},
+		{"low map count checked", false, false, resource.MinBEMapCount - 1, "60000", blocked},
+		{"swap checked", false, true, resource.MinBEMapCount, "60000", blocked},
+		{"low nofile checked", false, false, resource.MinBEMapCount, "100", blocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := component{template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Image: "apache/doris:be-4.1.5"}}}}}
+			c.systemInit.LegacySkip = tc.skip
+			settings := nodeSettings{mapCount: tc.mapCount, swap: tc.swap, nofile: tc.nofile}
+			var results report
+			results.checkBENodeSettings(c, "be node", settings, false, "admin")
+			if len(results) != 1 || results[0].Status != tc.want {
+				t.Fatalf("got %+v, want %s", results, tc.want)
+			}
+			if tc.skip && !strings.Contains(results[0].Message, "startup checks") {
+				t.Fatalf("missing startup-check context: %+v", results)
+			}
+		})
+	}
+}
+
 func TestPreflightRecognizesReleasedOperatorTag(t *testing.T) {
 	deployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "doris-operator", Namespace: "test"},
