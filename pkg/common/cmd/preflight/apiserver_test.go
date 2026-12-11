@@ -30,6 +30,7 @@ import (
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -229,21 +230,26 @@ func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
 		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: policy.Name,
 			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
 			MatchResources:    &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pods": "owned"}}}}}
-	if err := api.Create(ctx, policy); err != nil {
+	// ValidatingAdmissionPolicy is GA in Kubernetes 1.30; the unit tests
+	// cover the message on older API servers.
+	if err := api.Create(ctx, policy); meta.IsNoMatchError(err) {
+		t.Logf("skipping the policy case: %v", err)
+	} else if err != nil {
 		t.Fatal(err)
-	}
-	if err := api.Create(ctx, binding); err != nil {
-		t.Fatal(err)
-	}
-	// The API server loads a new policy within a few seconds.
-	var denied error
-	for deadline := time.Now().Add(30 * time.Second); denied == nil && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
-		pod := probe("owned")
-		pod.GenerateName, pod.Name = "probe-", ""
-		denied = api.Create(ctx, pod)
-	}
-	if got := apiReason(denied); got != `Invalid: denied by ValidatingAdmissionPolicy "deny-bare-pods"` {
-		t.Errorf("policy: apiReason = %q (%v)", got, denied)
+	} else {
+		if err := api.Create(ctx, binding); err != nil {
+			t.Fatal(err)
+		}
+		// The API server loads a new policy within a few seconds.
+		var denied error
+		for deadline := time.Now().Add(30 * time.Second); denied == nil && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+			pod := probe("owned")
+			pod.GenerateName, pod.Name = "probe-", ""
+			denied = api.Create(ctx, pod)
+		}
+		if got := apiReason(denied); got != `Invalid: denied by ValidatingAdmissionPolicy "deny-bare-pods"` {
+			t.Errorf("policy: apiReason = %q (%v)", got, denied)
+		}
 	}
 
 	// render previews a manifest with live probes, as --probe does.
