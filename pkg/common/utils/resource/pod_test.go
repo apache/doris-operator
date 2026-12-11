@@ -283,6 +283,43 @@ func TestBESystemInitChecksEffectiveIdentityAndConfig(t *testing.T) {
 	}
 }
 
+func TestNonRootSystemInitialization(t *testing.T) {
+	si := &v1.SystemInitialization{Command: []string{"/sbin/sysctl", "-w", "vm.max_map_count=2000000"}}
+	for _, tc := range []struct {
+		name     string
+		custom   bool
+		pod, own *int64
+		want     int64
+	}{
+		{name: "no custom init", pod: pointer.Int64(10001)},
+		{name: "image identity", custom: true},
+		{name: "root Pod", custom: true, pod: pointer.Int64(0)},
+		{name: "non-root Pod", custom: true, pod: pointer.Int64(10001), want: 10001},
+		{name: "init overrides a non-root Pod with root", custom: true, pod: pointer.Int64(10001), own: pointer.Int64(0)},
+		{name: "init overrides a root Pod", custom: true, pod: pointer.Int64(0), own: pointer.Int64(20001), want: 20001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default init is always present here and runs as root.
+			pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: tc.pod}}
+			if tc.custom {
+				constructInitContainers(false, v1.Component_BE, &pod, si)
+				pod.InitContainers[1].SecurityContext.RunAsUser = tc.own
+			} else {
+				constructInitContainers(false, v1.Component_BE, &pod, nil)
+			}
+			uid, nonRoot := NonRootSystemInitialization(&pod)
+			if uid != tc.want || nonRoot != (tc.want != 0) {
+				t.Fatalf("got %d, %v; want %d", uid, nonRoot, tc.want)
+			}
+		})
+	}
+	pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(10001)}}
+	constructDisaggregatedInitContainers(false, dv1.DisaggregatedBE, &pod, &dv1.SystemInitialization{Command: si.Command})
+	if uid, nonRoot := NonRootSystemInitialization(&pod); !nonRoot || uid != 10001 || pod.InitContainers[1].Name != SystemInitContainerName {
+		t.Fatalf("compute group custom init: %d, %v, %+v", uid, nonRoot, pod.InitContainers)
+	}
+}
+
 func Test_NewContainerWithCommonSpec(t *testing.T) {
 	cs := &dv1.CommonSpec{
 		Replicas:                 pointer.Int32(1),

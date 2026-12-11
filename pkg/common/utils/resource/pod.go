@@ -84,6 +84,7 @@ const (
 	DEFAULT_INIT_IMAGE = "selectdb/alpine:latest"
 
 	DefaultSystemInitContainerName = "default-init"
+	SystemInitContainerName        = "init" // custom systemInitialization
 	MinBEMapCount                  = 2000000
 	MinBEOpenFiles                 = 60000
 
@@ -335,7 +336,7 @@ func constructInitContainers(skipInit bool, componentType v1.ComponentType, podS
 	defaultImage := ""
 	var defaultInitContains []corev1.Container
 	if si != nil {
-		initContainer := newBaseInitContainer("init", si)
+		initContainer := newBaseInitContainer(SystemInitContainerName, si)
 		defaultImage = si.InitImage
 		defaultInitContains = append(defaultInitContains, initContainer)
 	}
@@ -357,7 +358,7 @@ func constructDisaggregatedInitContainers(skipDefaultInit bool, componentType dv
 		}
 		initContainer := corev1.Container{
 			Image:           initImage,
-			Name:            "init",
+			Name:            SystemInitContainerName,
 			Command:         si.Command,
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Args:            si.Args,

@@ -86,6 +86,9 @@ var (
 	GracefulActionCompleted         EventReason = "GracefulActionCompleted"
 	GracefulActionFailed            EventReason = "GracefulActionFailed"
 	GracefulActionDisabled          EventReason = "GracefulActionDisabled"
+	// SystemInitializationNonRoot warns that a custom systemInitialization
+	// init container runs as a non-root user.
+	SystemInitializationNonRoot EventReason = "SystemInitializationNonRoot"
 )
 
 type Event struct {

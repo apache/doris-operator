@@ -20,6 +20,7 @@ package preflight
 import (
 	"bytes"
 	"context"
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -302,5 +303,55 @@ spec:
 	}
 	if !helper || !nodes {
 		t.Fatalf("missing helper requirements: %+v", results)
+	}
+}
+
+func TestPreflightAdvisesWhenSystemInitializationRunsAsNonRoot(t *testing.T) {
+	ctx := context.Background()
+	for _, uid := range []string{"0", "10001"} {
+		m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: demo, namespace: test}
+spec:
+  feSpec:
+    image: example/fe
+    securityContext: {runAsUser: ` + uid + `, runAsGroup: ` + uid + `}
+    systemInitialization: {command: ["/sbin/sysctl", "-w", "net.core.somaxconn=1024"]}
+  beSpec:
+    image: example/be
+    securityContext: {runAsUser: ` + uid + `, runAsGroup: ` + uid + `}
+    systemInitialization: {command: ["/sbin/sysctl", "-w", "vm.max_map_count=2000000"]}
+`))
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := testTemplateClient(t)
+		components, _, err := buildComponents(ctx, api, m.object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		got := map[string]string{}
+		for _, c := range components {
+			if c.renderErr != nil {
+				t.Fatal(c.renderErr)
+			}
+			var results report
+			results.checkComponent(ctx, probeRunner{api: api}, c, false, true, false, "the administrator")
+			for _, result := range results {
+				if strings.HasSuffix(result.Check, " systemInitialization") {
+					got[result.Check] = result.Status + ": " + result.Message
+				}
+			}
+		}
+		want := map[string]string{}
+		if uid != "0" {
+			want = map[string]string{
+				"spec.feSpec systemInitialization": advice + ": the custom init container runs as non-root UID 10001, so commands that need root, such as sysctl, fail or are ignored; prepare the node settings in advance instead",
+				"spec.beSpec systemInitialization": advice + ": the custom init container runs as non-root UID 10001, so commands that need root, such as sysctl, fail or are ignored; use systemInitMode for vm.max_map_count and swap, and prepare other node settings in advance",
+			}
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("uid %s: got %q, want %q", uid, got, want)
+		}
 	}
 }
