@@ -316,7 +316,6 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
 		WorkloadGroup: cnSpec.EnableWorkloadGroup, Config: config}
 	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(cn.K8srecorder, dcr, err)
 		return nil, fmt.Errorf("spec.cnSpec: %w", err)
 	}
 	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.WorkloadGroup); err != nil {

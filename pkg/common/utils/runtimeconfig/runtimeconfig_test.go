@@ -128,6 +128,17 @@ func TestDDCPolicyAndExistingStatus(t *testing.T) {
 	if obj.Annotations[PolicyAnnotation] != Auto {
 		t.Fatal(obj.Annotations)
 	}
+	// The Operator records conditions when a policy check fails, before it
+	// saves the policy of a new cluster. They do not make the cluster legacy.
+	blocked := owner()
+	blocked.Status.Conditions = []metav1.Condition{{Type: "Reconciled", Status: metav1.ConditionFalse, Reason: "InvalidConfiguration"}}
+	c = fakeClient(blocked)
+	if err := EnsurePolicy(context.Background(), c, blocked); err != nil {
+		t.Fatal(err)
+	}
+	if blocked.Annotations[PolicyAnnotation] != Auto {
+		t.Fatal("conditions alone made a new cluster legacy")
+	}
 	old := owner()
 	old.Status.FEStatus = &v1.ComponentStatus{}
 	c = fakeClient(old)

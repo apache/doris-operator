@@ -167,7 +167,7 @@ func (opts options) run(cmd *cobra.Command) error {
 		operatorNamespace = namespace
 	}
 	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
-	_, err = dryRunCluster(ctx, api, manifest.object)
+	existing, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
 		status := blocked
 		if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
@@ -177,6 +177,9 @@ func (opts options) run(cmd *cobra.Command) error {
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	} else {
 		results.add(passed, "cluster manifest", "%s %s/%s accepted by the API server", manifest.object.GetKind(), namespace, manifest.object.GetName())
+	}
+	if existing {
+		results.addClusterConditions(manifest.object)
 	}
 	configMaps := manifest.configMaps(namespace)
 	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout}
