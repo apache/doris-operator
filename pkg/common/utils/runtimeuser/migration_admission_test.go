@@ -278,7 +278,7 @@ func TestMigrationCheckPodUsesTheFirstOrdinal(t *testing.T) {
 			Spec: corev1.PodSpec{Volumes: []corev1.Volume{{Name: "data", VolumeSource: corev1.VolumeSource{
 				PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "data"}}}}}},
 	}}
-	pod := migrationCheckPod(c, owner, nil, st)
+	pod := admissionCheckPod(c, owner, nil, st, migrationCheckName)
 	claims := map[string]string{}
 	for _, v := range pod.Spec.Volumes {
 		claims[v.Name] = v.PersistentVolumeClaim.ClaimName

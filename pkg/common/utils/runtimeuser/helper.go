@@ -33,7 +33,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -210,7 +209,7 @@ func findHelper(pod *corev1.PodSpec) *corev1.Container {
 // the WorkloadGroupHelperBlocked reason, which the cluster reconciler records
 // in the status and as a Warning event.
 func AdmitHelper(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet) error {
-	rollout, err := CheckHelperAdmission(ctx, c, st)
+	rollout, err := CheckHelperAdmission(ctx, c, owner, st)
 	if recorder == nil {
 		return err
 	}
@@ -224,15 +223,18 @@ func AdmitHelper(ctx context.Context, c client.Client, recorder record.EventReco
 
 // CheckHelperAdmission checks the API server's native sidecar and privilege
 // admission on the generated Pod before the first rollout of this helper.
-// It reports whether the template adds or changes the helper.
-func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.StatefulSet) (bool, error) {
+// It reports whether the template adds or changes the helper. owner is the
+// cluster that owns the StatefulSet.
+func CheckHelperAdmission(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet) (bool, error) {
 	template := &st.Spec.Template
 	helper := findHelper(&template.Spec)
 	if helper == nil {
 		return false, nil
 	}
-	var old appsv1.StatefulSet
-	if err := c.Get(ctx, client.ObjectKeyFromObject(st), &old); err == nil {
+	var old *appsv1.StatefulSet
+	var live appsv1.StatefulSet
+	if err := c.Get(ctx, client.ObjectKeyFromObject(st), &live); err == nil {
+		old = &live
 		current := findHelper(&old.Spec.Template.Spec)
 		if current != nil && slices.Equal(current.Command, helper.Command) &&
 			ptr.Deref(current.RestartPolicy, "") == corev1.ContainerRestartPolicyAlways {
@@ -241,12 +243,11 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 	} else if !apierrors.IsNotFound(err) {
 		return false, fmt.Errorf("check previous CPU helper configuration: %w", err)
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: helperCheckName + "-",
-		Labels: template.Labels, Annotations: template.Annotations}, Spec: *template.Spec.DeepCopy()}
+	pod := admissionCheckPod(c, owner, old, st, helperCheckName)
 	if err := c.Create(ctx, pod, client.DryRunAll); err != nil {
 		// Dry-run counts this as one more Pod. A normal rolling update
 		// releases the old Pod's quota before creating its replacement.
-		if old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
+		if old != nil && old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
 			return true, nil
 		}
 		err = fmt.Errorf("HelperAdmissionBlocked for %s: %w", st.Name, withoutGeneratedName(err))

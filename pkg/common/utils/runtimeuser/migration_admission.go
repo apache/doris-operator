@@ -53,7 +53,7 @@ var repairCapabilities = []corev1.Capability{"CHOWN", "FOWNER", "DAC_OVERRIDE"}
 // that is added later. It lacks the other containers that are added later,
 // such as the runtime configuration init, which run as the main container.
 func admitMigration(ctx context.Context, c client.Client, owner client.Object, old, st *appsv1.StatefulSet, target identity, plan volumePlan) error {
-	pod := migrationCheckPod(c, owner, old, st)
+	pod := admissionCheckPod(c, owner, old, st, migrationCheckName)
 	if err := c.Create(ctx, pod, client.DryRunAll); err != nil {
 		// Dry-run counts this as one more Pod. A rolling update releases the
 		// old Pod's quota before creating its replacement.
@@ -81,11 +81,13 @@ func admitMigration(ctx context.Context, c client.Client, owner client.Object, o
 	return nil
 }
 
-// migrationCheckPod builds a Pod of the first ordinal from the template, as
-// the StatefulSet controller does: it refers to the ordinal's claims and is
-// controlled by the StatefulSet, or by the cluster before the StatefulSet
-// exists. Policies that reject Pods without an owner then admit it.
-func migrationCheckPod(c client.Client, owner client.Object, old, st *appsv1.StatefulSet) *corev1.Pod {
+// admissionCheckPod builds the dry-run Pod of an admission check from the
+// template, as the StatefulSet controller builds the Pod of the first ordinal:
+// it refers to the ordinal's claims and is controlled by the StatefulSet, or
+// by the cluster before the StatefulSet exists. Policies that reject Pods
+// without an owner then admit it. The API server generates its name from
+// prefix.
+func admissionCheckPod(c client.Client, owner client.Object, old, st *appsv1.StatefulSet, prefix string) *corev1.Pod {
 	spec := st.Spec.Template.Spec.DeepCopy()
 	first, _ := statefulOrdinals(st)
 	for _, claim := range st.Spec.VolumeClaimTemplates {
@@ -98,7 +100,7 @@ func migrationCheckPod(c client.Client, owner client.Object, old, st *appsv1.Sta
 			spec.Volumes = append(spec.Volumes, volume)
 		}
 	}
-	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: migrationCheckName + "-",
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: st.Namespace, GenerateName: prefix + "-",
 		Labels: st.Spec.Template.Labels, Annotations: st.Spec.Template.Annotations}, Spec: *spec}
 	// Without blockOwnerDeletion, setting the reference needs no permission
 	// on the owner.

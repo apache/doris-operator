@@ -81,7 +81,10 @@ to admission. Automatic root-owned volume repair still needs a policy exception
 or storage administrator preparation.
 
 Before the first rollout of a migration, the Operator dry-runs a Pod of the
-new revision, including the Workload Group helper, with the API server. If
+new revision, including the Workload Group helper, with the API server. Like
+the Pods of the StatefulSet, the dry-run Pod has the StatefulSet as its owner,
+or the cluster before the StatefulSet exists, so policies that reject Pods
+without an owner admit it. If
 admission rejects it, for example the root repair init in a Restricted
 namespace, the StatefulSet keeps its current template and every Pod keeps
 running. The `Reconciled` condition and a Warning event with the reason
@@ -246,7 +249,9 @@ records a `WorkloadGroupHelperAttached` event when it rolls out a new or
 changed helper for a component.
 
 Before a new helper rollout, the Operator dry-runs the generated Pod with
-the API server. The server must support restartable init sidecars, enabled by
+the API server. As in the migration check, the dry-run Pod has the
+StatefulSet as its owner, or the cluster before the StatefulSet exists. The
+server must support restartable init sidecars, enabled by
 default from Kubernetes 1.29. Namespace admission must allow the privileged
 sidecar, the host cgroup mount, and mount propagation. At startup the helper
 requires Linux cgroup v2, the CPU controller, and a containerd systemd scope
