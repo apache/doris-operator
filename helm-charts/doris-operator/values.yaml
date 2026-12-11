@@ -24,8 +24,11 @@ dorisOperator:
     imagePullSecret: ""
     # ImagePullSecret specify the secret that record the credentials, if the repository of image is private. example as follows:
     # imagePullSecret: "my-registry-key"
-    imagePullPolicy: "Always"
-    # imagePullPolicy
+    # imagePullPolicy of the operator container. When empty, a tag that ends with "latest", such as the moving
+    # "operator-latest", uses Always so every start gets the newest image; any other tag or a digest uses IfNotPresent,
+    # so a restarted operator can start from the image on the node while the registry is unreachable.
+    # Set "Always" or "IfNotPresent" to choose explicitly.
+    imagePullPolicy: ""
   nodeSelector: {}
     # specify a class nodes to have the operator pod.
     # kubernetes.io/arch: amd64

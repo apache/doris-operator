@@ -34,6 +34,21 @@
 {{- end }}
 
 {{/*
+doris operator image pull policy. An explicit dorisOperator.image.imagePullPolicy wins. Otherwise a moving tag that
+ends with "latest" is pulled on every start, and a release tag or a digest uses the image already on the node.
+*/}}
+{{- define "operator.image.pullPolicy" -}}
+{{- $image := .Values.dorisOperator.image -}}
+{{- if $image.imagePullPolicy -}}
+{{- $image.imagePullPolicy -}}
+{{- else if hasSuffix "latest" (toString $image.tag) -}}
+{{- print "Always" -}}
+{{- else -}}
+{{- print "IfNotPresent" -}}
+{{- end -}}
+{{- end }}
+
+{{/*
 doris operator pod default resource.
 */}}
 {{- define "operator.default.resources" }}
