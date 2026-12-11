@@ -292,9 +292,9 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, st *appsv1.State
 // dry-run Pod of the helper admission check.
 const helperCheckName = "doris-helper-check"
 
-var generatedHelperCheckName = regexp.MustCompile(regexp.QuoteMeta(helperCheckName) + `-[a-z0-9]+`)
+var generatedCheckName = regexp.MustCompile(`(` + regexp.QuoteMeta(helperCheckName) + `|` + regexp.QuoteMeta(migrationCheckName) + `)-[a-z0-9]+`)
 
-// withoutGeneratedName removes the generated name of the dry-run Pod from an
+// withoutGeneratedName removes the generated name of a dry-run Pod from an
 // API error. The same rejection then has the same message on every reconcile,
 // so that its events are merged and the status does not change.
 func withoutGeneratedName(err error) error {
@@ -303,9 +303,9 @@ func withoutGeneratedName(err error) error {
 		return err
 	}
 	stable := status.ErrStatus.DeepCopy()
-	stable.Message = generatedHelperCheckName.ReplaceAllString(stable.Message, helperCheckName)
+	stable.Message = generatedCheckName.ReplaceAllString(stable.Message, "$1")
 	if stable.Details != nil {
-		stable.Details.Name = generatedHelperCheckName.ReplaceAllString(stable.Details.Name, helperCheckName)
+		stable.Details.Name = generatedCheckName.ReplaceAllString(stable.Details.Name, "$1")
 	}
 	return &apierrors.StatusError{ErrStatus: *stable}
 }

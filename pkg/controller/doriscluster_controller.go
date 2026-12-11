@@ -46,6 +46,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
 	bk "github.com/apache/doris-operator/pkg/controller/sub_controller/broker"
@@ -178,6 +179,11 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		if failed == nil {
 			failed = err
 		}
+	}
+	// A probe's name includes the cluster generation, so the Operator never
+	// reads the probes of earlier generations again.
+	if err := runtimeuser.DeleteSupersededProbes(ctx, r.Client, dcr); err != nil {
+		klog.Infof("DorisClusterReconciler namespace=%s name=%s: %s", dcr.Namespace, dcr.Name, err.Error())
 	}
 	reconciled, heldRequeue := r.held.report(dcr, r.Recorder, results)
 	migration := r.held.migrationCondition(ctx, r.Client, r.Recorder, dcr, dcr.Status.Conditions, dorisClusterMigrationTargets(dcr))

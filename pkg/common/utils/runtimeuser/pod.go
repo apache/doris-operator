@@ -265,6 +265,31 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if err != nil {
 		return migrationError(st, err)
 	}
+	// publish completes a rendered template. A plan that publishes its
+	// migration attempt for the first time records the attempt and protects
+	// its PVCs only after the Pods of the new revision pass admission.
+	publish := func(err error) error {
+		if err != nil || plan.record == nil {
+			return err
+		}
+		// The Pods of the new revision also carry the Workload Group helper
+		// that is attached after preparation.
+		revision := st
+		if backend != nil && backend.WorkloadGroup {
+			revision = st.DeepCopy()
+			if attachHelper(revision, true) != nil {
+				// AttachHelper reports the configuration error.
+				revision = st
+			}
+		}
+		if err := admitMigration(ctx, c, owner, oldState, revision, target.identity, plan); err != nil {
+			return err
+		}
+		if err := plan.record(ctx); err != nil {
+			return migrationError(st, err)
+		}
+		return nil
+	}
 	if st.Spec.Template.Annotations == nil {
 		st.Spec.Template.Annotations = map[string]string{}
 	}
@@ -283,7 +308,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		st.Spec.Template.Annotations[requestedImageAnnotation] = ""
 	}
 	if target.UID == 0 && !plan.verifyOnly {
-		return nil
+		return publish(nil)
 	}
 	if target.UID == 0 {
 		if main.SecurityContext == nil {
@@ -293,7 +318,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		}
 		main.SecurityContext.RunAsUser = ptr.To(target.UID)
 		main.SecurityContext.RunAsGroup = ptr.To(target.GID)
-		return addPermissionContainers(st, main, target.identity, plan)
+		return publish(addPermissionContainers(st, main, target.identity, plan))
 	}
 	if p.SecurityContext == nil {
 		p.SecurityContext = &corev1.PodSecurityContext{}
@@ -335,7 +360,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if backend != nil {
 		setEnv(main, resource.ENABLE_WORKLOAD_GROUP, "false")
 	}
-	return addPermissionContainers(st, main, target.identity, plan)
+	return publish(addPermissionContainers(st, main, target.identity, plan))
 }
 
 func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, target identity, plan volumePlan) error {
@@ -354,9 +379,12 @@ func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, tar
 	if plan.deep {
 		mode = "verify-deep"
 	}
+	// The termination message of a failed init names the path and its owner
+	// in the Pod status.
 	check := corev1.Container{Name: permissionCheckName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
 		Command:         []string{"/bin/bash", "-ec", shellCommand(permissionScript), "permissions", mode},
-		SecurityContext: checkContext, VolumeMounts: mounts, Resources: main.Resources}
+		SecurityContext: checkContext, VolumeMounts: mounts, Resources: main.Resources,
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}
 	for _, mount := range mounts {
 		check.Command = append(check.Command, mount.MountPath)
 	}
@@ -377,8 +405,9 @@ func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, tar
 			Env: []corev1.EnvVar{{Name: "DORIS_MIGRATION_POD", ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
 			}}},
-			VolumeMounts: []corev1.VolumeMount{{Name: volumePlanVolume, MountPath: volumePlanMount, ReadOnly: true}},
-			Resources:    main.Resources,
+			VolumeMounts:             []corev1.VolumeMount{{Name: volumePlanVolume, MountPath: volumePlanMount, ReadOnly: true}},
+			Resources:                main.Resources,
+			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0)),
 				RunAsNonRoot: ptr.To(false), Privileged: ptr.To(false), AllowPrivilegeEscalation: ptr.To(false),
 				Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"CHOWN", "FOWNER", "DAC_OVERRIDE"}}},

@@ -29,6 +29,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	dcgs "github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/computegroups"
 	dfe "github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/disaggregated_fe"
@@ -246,6 +247,11 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 	var res ctrl.Result
 	var msg string
 	results, reconRes, reconErr := dc.reconcileSub(ctx, &ddc)
+	// A probe's name includes the cluster generation, so the Operator never
+	// reads the probes of earlier generations again.
+	if err := runtimeuser.DeleteSupersededProbes(ctx, dc.Client, &ddc); err != nil {
+		klog.Infof("disaggregatedClusterReconciler namespace=%s name=%s: %s", ddc.Namespace, ddc.Name, err.Error())
+	}
 	if reconErr != nil {
 		msg = msg + reconErr.Error()
 	}

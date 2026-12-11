@@ -189,6 +189,10 @@ type volumePlan struct {
 	repair     bool
 	token      string
 	configMap  string
+	// record is set when the plan publishes its attempt for the first time.
+	// It protects the PVCs selected for repair and saves the ledger, and
+	// preparation calls it once the Pods of the new revision pass admission.
+	record func(context.Context) error
 }
 
 // planVolumeMigration runs before the StatefulSet update. Its decisions are
@@ -221,6 +225,10 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 		state.Volumes = make(map[string]volumeRecord)
 	}
 	state.observe(inventory, old)
+	// release runs once the ledger holds the state in memory, so that its
+	// repair plan no longer lists the claims whose protection it removes.
+	var replaced string
+	release := func() { releaseEndedProtection(ctx, c, cm.Name, state, replaced, inventory) }
 	active := state.Attempt
 	staleRoot := false
 	if active != nil && active.Mode == migrationAuto && active.Target.UID == 0 {
@@ -234,6 +242,7 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 		if !state.unchanged(inventory, canceled.ID) {
 			return plan, fmt.Errorf("PVC state changed while cancelling the migration; verify the prepared rollback volumes")
 		}
+		release()
 		return plan, nil
 	}
 	if active == nil && oldToken(old) != "" && oldToken(old) != state.Retired &&
@@ -255,13 +264,24 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 		if err := state.resume(inventory, old); err != nil {
 			return plan, err
 		}
-		if err := protectRepairClaims(ctx, c, cm, st, state, inventory); err != nil {
-			return plan, fmt.Errorf("protect PVCs for resumed migration: %w", err)
+		plan = state.render(cm.Name, inventory)
+		record := func(ctx context.Context) error {
+			if err := protectRepairClaims(ctx, c, cm, st, state, inventory); err != nil {
+				return fmt.Errorf("protect PVCs for resumed migration: %w", err)
+			}
+			if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+				return fmt.Errorf("record PVC migration progress: %w", err)
+			}
+			release()
+			return nil
 		}
-		if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
-			return plan, fmt.Errorf("record PVC migration progress: %w", err)
+		if oldToken(old) != plan.token {
+			// The attempt was recorded, but its revision was not published,
+			// for example because a later check stopped the rollout.
+			plan.record = record
+			return plan, nil
 		}
-		return state.render(cm.Name, inventory), nil
+		return plan, record(ctx)
 	}
 
 	switchToVerify := active != nil && active.Mode == migrationAuto && active.Target == target &&
@@ -284,6 +304,7 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 			if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
 				return plan, fmt.Errorf("cancel unstarted PVC migration: %w", err)
 			}
+			release()
 			return plan, nil
 		}
 		if reverse || switchToVerify {
@@ -384,6 +405,7 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 				return plan, fmt.Errorf("retire completed PVC repair: %w", err)
 			}
 		}
+		release()
 		return plan, nil
 	}
 	if !changing && !unknown && len(inventory.claims) == len(fresh) {
@@ -401,7 +423,7 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 	}
 	previousToken := state.Retired
 	if active != nil {
-		previousToken = active.ID
+		previousToken, replaced = active.ID, active.ID
 	}
 	key := fmt.Sprintf("%s/%s/%s/%s/%v/%v/%s", owner.GetUID(), st.Name, previousToken, request.mode, source, target, targetImage)
 	sum := sha256.Sum256([]byte(key))
@@ -423,13 +445,18 @@ func planVolumeMigration(ctx context.Context, c client.Client, owner client.Obje
 		}
 		state.Volumes[a.key()] = r
 	}
-	if err := protectRepairClaims(ctx, c, cm, st, state, inventory); err != nil {
-		return plan, fmt.Errorf("protect PVCs for migration: %w", err)
+	plan = state.render(cm.Name, inventory)
+	plan.record = func(ctx context.Context) error {
+		if err := protectRepairClaims(ctx, c, cm, st, state, inventory); err != nil {
+			return fmt.Errorf("protect PVCs for migration: %w", err)
+		}
+		if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
+			return fmt.Errorf("record PVC migration before replacing Pods: %w", err)
+		}
+		release()
+		return nil
 	}
-	if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
-		return plan, fmt.Errorf("record PVC migration before replacing Pods: %w", err)
-	}
-	return state.render(cm.Name, inventory), nil
+	return plan, nil
 }
 
 func (m *volumeMigration) reserveBootstrap(owner client.Object, old, st *appsv1.StatefulSet, inventory migrationInventory,
@@ -529,6 +556,7 @@ func cancelUnstartedMigration(ctx context.Context, c client.Client, owner client
 	if err := saveVolumeMigration(ctx, c, owner, cm, state, inventory); err != nil {
 		return fmt.Errorf("cancel unstarted PVC migration: %w", err)
 	}
+	releaseEndedProtection(ctx, c, cm.Name, state, "", inventory)
 	return nil
 }
 
@@ -759,7 +787,7 @@ func ReadMigrationStatus(ctx context.Context, c client.Client, cluster client.Ob
 		return nil, err
 	}
 	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int { return strings.Compare(a.Name, b.Name) })
-	stuck := 0
+	stuck, hinted := 0, false
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		if !metav1.IsControlledBy(pod, &st) || pod.Annotations[migrationAnnotation] != token {
@@ -767,6 +795,10 @@ func ReadMigrationStatus(ctx context.Context, c client.Client, cluster client.Ob
 		}
 		if reason := stuckPodReason(pod); reason != "" {
 			if stuck++; stuck <= maxWaitingPods {
+				// The first Pod with a failed check says how to resolve it.
+				if hint := checkFailureHint(pod, state.Attempt, token); hint != "" && !hinted {
+					reason, hinted = reason+hint, true
+				}
 				status.Waiting = append(status.Waiting, "Pod "+pod.Name+" "+reason)
 			}
 		}
@@ -775,6 +807,25 @@ func ReadMigrationStatus(ctx context.Context, c client.Client, cluster client.Ob
 		status.Waiting = append(status.Waiting, fmt.Sprintf("%d more Pods", stuck-maxWaitingPods))
 	}
 	return status, nil
+}
+
+// checkFailureHint tells how to resolve a permission check that failed in a
+// Pod of the attempt, or returns "". The check names the path and its owner
+// in its log and its termination message.
+func checkFailureHint(pod *corev1.Pod, attempt *migrationAttempt, token string) string {
+	if attempt == nil || attempt.ID != token || !slices.ContainsFunc(pod.Status.InitContainerStatuses, func(s corev1.ContainerStatus) bool {
+		return s.Name == permissionCheckName && s.State.Waiting != nil && s.State.Waiting.Reason == "CrashLoopBackOff"
+	}) {
+		return ""
+	}
+	// The condition joins the Pods with semicolons, so the hint uses none.
+	user := fmt.Sprintf("%d:%d", attempt.Target.UID, attempt.Target.GID)
+	if attempt.Mode == migrationVerifyOnly {
+		return fmt.Sprintf(": %s cannot use some files on the PVCs (see the log of %s). Prepare the PVCs again, including the files that the previous Pod wrote after the preparation. The check runs again by itself, or delete the Pod to retry at once",
+			user, permissionCheckName)
+	}
+	return fmt.Sprintf(": %s cannot use some files on the PVCs (see the log of %s). The repair changes only dedicated PVCs, and storage that maps root to another user can refuse it. Grant the access, or prepare the PVCs and declare VerifyOnly. The check runs again by itself",
+		user, permissionCheckName)
 }
 
 // stuckPodReason describes why a Pod that is not Ready cannot start without a

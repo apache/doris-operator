@@ -20,8 +20,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -98,8 +100,9 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
 	key, _ := json.Marshal([]interface{}{owner.GetUID(), owner.GetGeneration(), main.Image, sc, template.ImagePullSecrets, template.NodeSelector, template.Tolerations, template.Affinity, template.ServiceAccountName, main.ImagePullPolicy})
 	digest := sha256.Sum256(key)
-	name := fmt.Sprintf("doris-image-user-%x", digest[:12])
-	probe := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace()}, Spec: corev1.PodSpec{
+	name := fmt.Sprintf("%s%x", probePrefix, digest[:12])
+	probe := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace(),
+		Annotations: map[string]string{probeGenerationAnnotation: strconv.FormatInt(owner.GetGeneration(), 10)}}, Spec: corev1.PodSpec{
 		RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false),
 		ImagePullSecrets: template.ImagePullSecrets, ServiceAccountName: template.ServiceAccountName,
 		NodeSelector: template.NodeSelector, Tolerations: template.Tolerations, Affinity: probeAffinity(template),
@@ -146,6 +149,41 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 		return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image identity probe is waiting (%s)", corev1.PodReasonUnschedulable))
 	}
 	return resolvedIdentity{}, condition.Wait(condition.ReasonImageIdentityPending, fmt.Errorf("waiting for image identity probe %s", name))
+}
+
+const (
+	// probePrefix starts the name of each image identity probe Pod.
+	probePrefix = "doris-image-user-"
+	// probeGenerationAnnotation records the generation of the cluster that
+	// a probe Pod serves.
+	probeGenerationAnnotation = "doris.apache.org/probe-generation"
+)
+
+// DeleteSupersededProbes deletes the image identity probe Pods of the cluster
+// from its earlier generations. A probe's name includes the generation, so
+// the Operator never reads them again. This removes, for example, a probe that
+// cannot pull its image or cannot be scheduled after the cluster is corrected.
+// It keeps a probe without the generation, which an earlier Operator created:
+// the current generation may still read it.
+func DeleteSupersededProbes(ctx context.Context, c client.Client, owner client.Object) error {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(owner.GetNamespace())); err != nil {
+		return err
+	}
+	var errs []error
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !strings.HasPrefix(pod.Name, probePrefix) || !metav1.IsControlledBy(pod, owner) || !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if generation, err := strconv.ParseInt(pod.Annotations[probeGenerationAnnotation], 10, 64); err != nil || generation >= owner.GetGeneration() {
+			continue
+		}
+		if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); client.IgnoreNotFound(err) != nil {
+			errs = append(errs, fmt.Errorf("delete superseded image identity probe %s: %w", pod.Name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext, requested string) (resolvedIdentity, error) {
