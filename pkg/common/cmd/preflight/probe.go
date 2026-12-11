@@ -45,6 +45,11 @@ type probeRunner struct {
 	api     client.Client
 	kube    kubernetes.Interface
 	timeout time.Duration
+	// pods and claims bound the probe Pods and the disposable claims of the
+	// run; nil means no limit.
+	pods, claims *probeLimits
+	// owner owns the probe objects of the run; nil leaves them without one.
+	owner *probeOwner
 }
 
 func (r *report) checkComponent(ctx context.Context, probes probeRunner, c component, live, preferAutomatic, oldOperator bool, contact string) {
@@ -52,8 +57,8 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	check := c.name + " Pod admission"
 	admitted := probes.api.Create(ctx, selected, client.DryRunAll)
 	if admitted != nil {
-		if c.previous != nil && apierrors.IsForbidden(admitted) && strings.Contains(admitted.Error(), "exceeded quota:") {
-			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods; assess actual rollout capacity")
+		if c.previous != nil && exceededQuota(admitted) {
+			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods (%s); assess actual rollout capacity", apiReason(admitted))
 		} else {
 			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
 		}
@@ -131,26 +136,33 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	if !live || (nonRoot && privilegedMain) || c.template.Spec.Containers[0].Image == "" {
 		return
 	}
+	// The live probes of a component are independent of each other.
+	var probesOf []func(*report)
 	if c.be {
-		r.probeNodes(ctx, probes, c, useAutomatic, contact)
+		probesOf = append(probesOf, func(r *report) { r.probeNodes(ctx, probes, c, useAutomatic, contact) })
 	} else {
-		log, _, err := probes.runPod(ctx, c.probePod("id -u; id -g"))
-		check := c.name + " image identity"
-		if err != nil {
-			r.probeFailure(check, err, false)
-		} else if id, err := parseRuntimeID(log); err != nil {
-			r.add(pending, check, "%v", err)
-		} else if !id.matches(uid, gid) {
-			r.add(blocked, check, "observed UID/GID %d:%d differs from an explicitly configured identity", id.uid, id.gid)
-		} else {
-			r.add(passed, check, "image ran as %d:%d", id.uid, id.gid)
-		}
+		probesOf = append(probesOf, func(r *report) { r.probeImageIdentity(ctx, probes, c, uid, gid) })
 	}
 	if uid != nil && gid != nil {
-		r.probeImagePaths(ctx, probes, c, *uid, *gid)
+		probesOf = append(probesOf, func(r *report) { r.probeImagePaths(ctx, probes, c, *uid, *gid) })
 	}
 	for _, claim := range c.claims {
-		r.checkVolume(ctx, probes, c, claim)
+		probesOf = append(probesOf, func(r *report) { r.checkVolume(ctx, probes, c, claim) })
+	}
+	r.parallel(probesOf...)
+}
+
+func (r *report) probeImageIdentity(ctx context.Context, probes probeRunner, c component, uid, gid *int64) {
+	log, _, err := probes.runPod(ctx, c.probePod("id -u; id -g"))
+	check := c.name + " image identity"
+	if err != nil {
+		r.probeFailure(check, err, false)
+	} else if id, err := parseRuntimeID(log); err != nil {
+		r.add(pending, check, "%v", err)
+	} else if !id.matches(uid, gid) {
+		r.add(blocked, check, "observed UID/GID %d:%d differs from an explicitly configured identity", id.uid, id.gid)
+	} else {
+		r.add(passed, check, "image ran as %d:%d", id.uid, id.gid)
 	}
 }
 
@@ -296,38 +308,42 @@ func (r *report) probeNodes(ctx context.Context, probes probeRunner, c component
 		r.add(pending, c.name+" BE nodes", "cannot enumerate the eligible nodes (%s)", apiReason(err))
 		return
 	}
-	eligible := 0
+	var probesOf []func(*report)
 	for _, node := range nodes.Items {
-		if ctx.Err() != nil {
-			return
-		}
-		if !eligibleNode(c.template.Spec, node) {
-			continue
-		}
-		eligible++
-		check := c.name + " node " + node.Name
-		pod := c.probePod(nodeProbe)
-		pinNode(&pod.Spec, node.Name)
-		log, _, err := probes.runPod(ctx, pod)
-		var actual nodeSettings
-		var parseErr error
-		if err == nil {
-			actual, parseErr = parseNodeSettings(log)
-		}
-		if hasHelper(c.template.Spec) {
-			r.checkHelperNode(check+" helper", node, actual.cgroup)
-		}
-		switch {
-		case err != nil:
-			r.probeFailure(check, err, false)
-		case parseErr != nil:
-			r.add(pending, check, "%v", parseErr)
-		default:
-			r.checkBENodeSettings(c, check, actual, automatic, contact)
+		if eligibleNode(c.template.Spec, node) {
+			probesOf = append(probesOf, func(r *report) { r.probeNode(ctx, probes, c, node, automatic, contact) })
 		}
 	}
-	if eligible == 0 {
+	if len(probesOf) == 0 {
 		r.add(pending, c.name+" BE nodes", "no Ready schedulable nodes matched the Pod's node selection and tolerations")
+		return
+	}
+	r.parallel(probesOf...)
+}
+
+func (r *report) probeNode(ctx context.Context, probes probeRunner, c component, node corev1.Node, automatic bool, contact string) {
+	check := c.name + " node " + node.Name
+	pod := c.probePod(nodeProbe)
+	pinNode(&pod.Spec, node.Name)
+	log, _, err := probes.runPod(ctx, pod)
+	if errors.Is(err, errProbeNotStarted) {
+		return
+	}
+	var actual nodeSettings
+	var parseErr error
+	if err == nil {
+		actual, parseErr = parseNodeSettings(log)
+	}
+	if hasHelper(c.template.Spec) {
+		r.checkHelperNode(check+" helper", node, actual.cgroup)
+	}
+	switch {
+	case err != nil:
+		r.probeFailure(check, err, false)
+	case parseErr != nil:
+		r.add(pending, check, "%v", parseErr)
+	default:
+		r.checkBENodeSettings(c, check, actual, automatic, contact)
 	}
 }
 
@@ -362,18 +378,37 @@ func (r *report) checkBENodeSettings(c component, check string, actual nodeSetti
 	_, tag := splitImageTag(image)
 	doris415 := tag == "be-4.1.5"
 	nofile, err := strconv.ParseInt(actual.nofile, 10, 64)
+	// SKIP_CHECK_ULIMIT=true, which skipDefaultSystemInit sets, turns off the
+	// startup check of all three settings, so the BE starts on any node. Only
+	// default-init, when the template has it, still acts on map count and swap.
+	checked := c.startupChecks != "skipped"
+	var unchecked []string
+	if !checked {
+		if !automatic && actual.mapCount < resource.MinBEMapCount {
+			unchecked = append(unchecked, fmt.Sprintf("vm.max_map_count=%d (below %d)", actual.mapCount, resource.MinBEMapCount))
+		}
+		if !automatic && actual.swap {
+			unchecked = append(unchecked, "active swap")
+		}
+		if actual.nofile != "unlimited" && (err != nil || nofile < resource.MinBEOpenFiles) {
+			unchecked = append(unchecked, fmt.Sprintf("BE soft nofile=%s (below %d)", actual.nofile, resource.MinBEOpenFiles))
+		}
+	}
 	switch {
 	case actual.uid != wantUID || actual.gid != wantGID:
 		r.add(blocked, check, "the image ran as %d:%d, expected %d:%d", actual.uid, actual.gid, wantUID, wantGID)
-	case actual.nofile == "unlimited" && !doris415:
+	case checked && actual.nofile == "unlimited" && !doris415:
 		r.add(pending, check, "BE soft nofile=unlimited; verify that the image startup script accepts this value")
-	case err != nil || nofile < resource.MinBEOpenFiles:
+	case checked && (err != nil || nofile < resource.MinBEOpenFiles):
 		r.add(blocked, check, "BE soft nofile=%s; ask %s to set a numeric limit of at least %d", actual.nofile, contact, resource.MinBEOpenFiles)
-	case !automatic && (actual.swap || actual.mapCount < resource.MinBEMapCount):
+	case checked && !automatic && (actual.swap || actual.mapCount < resource.MinBEMapCount):
 		r.add(blocked, check, "vm.max_map_count=%d, swap active=%t; ask %s to set map count to at least %d and disable swap", actual.mapCount, actual.swap, contact, resource.MinBEMapCount)
-	case actual.swap:
+	case automatic && actual.swap:
 		r.add(pending, check, "swap is active; verify default-init can disable it or ask %s to prepare the node", contact)
-	case actual.mapCount < resource.MinBEMapCount:
+	case len(unchecked) != 0:
+		r.add(advice, check, "BE startup checks are skipped, so the BE starts with %s; it can fail or slow down under load until %s prepares the node",
+			strings.Join(unchecked, ", "), contact)
+	case automatic && actual.mapCount < resource.MinBEMapCount:
 		r.add(advice, check, "vm.max_map_count=%d; root default-init needs to raise it to %d before BE starts", actual.mapCount, resource.MinBEMapCount)
 	default:
 		r.add(passed, check, "uid:gid=%d:%d vm.max_map_count=%d nofile=%s swap=off", actual.uid, actual.gid, actual.mapCount, actual.nofile)
@@ -434,7 +469,9 @@ func matchRequirements(requirements []corev1.NodeSelectorRequirement, values lab
 }
 
 func (c component) probePod(script string, args ...string) *corev1.Pod {
-	original := c.template.Spec
+	// Requests decode their response into the Pod, so it must not share
+	// fields with the template, which other probes read at the same time.
+	original := *c.template.Spec.DeepCopy()
 	main := original.Containers[0]
 	main.Name = "probe"
 	main.Command = append([]string{"/bin/sh", "-ec", script, "doris-preflight"}, args...)
@@ -501,18 +538,37 @@ func (p probeRunner) runPod(ctx context.Context, pod *corev1.Pod) (output, node 
 }
 
 func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, container string, complete func(*corev1.Pod, corev1.ContainerStatus) error) (err error) {
+	release, err := p.pods.acquire(ctx)
+	if err != nil {
+		return err
+	}
+	defer release()
+	// The timeout starts with the slot and includes any wait for quota.
+	deadline := time.Now().Add(p.timeout)
 	pod.Spec.ActiveDeadlineSeconds = ptr.To(int64(p.timeout.Seconds()) + 5)
-	if err = p.create(ctx, pod); err != nil {
+	if err = p.create(ctx, pod, deadline); err != nil {
 		return err
 	}
 	owned := pod.DeepCopy()
-	defer func() { err = errors.Join(err, p.cleanup(ctx, owned)) }()
-	err = wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true, func(ctx context.Context) (bool, error) {
+	running := false
+	defer func() {
+		err = errors.Join(err, p.cleanup(ctx, owned))
+		if running {
+			p.pods.stopped()
+		}
+		p.pods.removed()
+	}()
+	var unschedulableSince time.Time
+	err = wait.PollUntilContextTimeout(ctx, probePollInterval, time.Until(deadline), true, func(ctx context.Context) (bool, error) {
 		if err := p.api.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
 			return false, fmt.Errorf("read probe Pod (%s)", apiReason(err))
 		}
 		if pod.UID != owned.UID {
 			return false, fmt.Errorf("probe Pod was replaced")
+		}
+		if !running && pod.Spec.NodeName != "" {
+			running = true
+			p.pods.started()
 		}
 		for _, s := range pod.Status.ContainerStatuses {
 			if s.Name == container && s.State.Terminated != nil {
@@ -521,9 +577,26 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 				}
 				return true, complete(pod, s)
 			}
+			if w := s.State.Waiting; s.Name == container && w != nil && w.Reason == "CreateContainerConfigError" {
+				if err := runAsNonRootConflict(w.Message); err != nil {
+					return false, err
+				}
+			}
 		}
 		if pod.Status.Phase == corev1.PodFailed {
 			return false, fmt.Errorf("Pod failed: %s", probeState(pod, container))
+		}
+		// A Pod that no node can take, for example because every node is
+		// cordoned, usually stays so until the timeout. Report the
+		// scheduler's reason after a quarter of the timeout instead. While a
+		// node runs another probe Pod of the run, that Pod's requests can be
+		// what keeps this one waiting, so the quarter starts after it.
+		if message, unschedulable := unschedulableMessage(pod); !unschedulable || p.pods.othersRunning() {
+			unschedulableSince = time.Time{}
+		} else if unschedulableSince.IsZero() {
+			unschedulableSince = time.Now()
+		} else if grace := p.timeout / 4; time.Since(unschedulableSince) >= grace {
+			return false, fmt.Errorf("could not be scheduled for %s: %s", grace, message)
 		}
 		return false, nil
 	})
@@ -531,6 +604,30 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 		return fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod, container))
 	}
 	return nil
+}
+
+// unschedulableMessage returns the scheduler's reason for a Pod that it
+// cannot place, without the preemption details. A Pod that waits for
+// preemption, or for a claim with immediate binding that the provisioner
+// is still creating, can still be scheduled and does not count.
+func unschedulableMessage(pod *corev1.Pod) (string, bool) {
+	if pod.Status.NominatedNodeName != "" {
+		return "", false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type != corev1.PodScheduled || condition.Status != corev1.ConditionFalse || condition.Reason != corev1.PodReasonUnschedulable {
+			continue
+		}
+		if strings.Contains(condition.Message, "unbound immediate PersistentVolumeClaims") {
+			return "", false
+		}
+		message, _, _ := strings.Cut(condition.Message, " preemption:")
+		if message = strings.TrimSpace(message); message == "" {
+			message = "no node can run the Pod"
+		}
+		return message, true
+	}
+	return "", false
 }
 
 func probeState(pod *corev1.Pod, container string) string {
@@ -555,7 +652,7 @@ type cleanupError struct{ error }
 
 const probeRunLabel = "doris.apache.org/preflight-run"
 
-func (p probeRunner) create(ctx context.Context, object client.Object) error {
+func (p probeRunner) create(ctx context.Context, object client.Object, deadline time.Time) error {
 	name := "doris-preflight-" + string(uuid.NewUUID())
 	object.SetName(name)
 	object.SetGenerateName("")
@@ -565,8 +662,11 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 	}
 	labels[probeRunLabel] = name
 	object.SetLabels(labels)
-	if err := p.api.Create(ctx, object); err != nil {
-		createErr := fmt.Errorf("create disposable %T (%s)", object, apiReason(err))
+	if owner := p.owner.reference(ctx); owner != nil {
+		object.SetOwnerReferences([]metav1.OwnerReference{*owner})
+	}
+	if err := p.submit(ctx, object, deadline); err != nil {
+		createErr := apiError{fmt.Sprintf("create disposable %T (%s)", object, apiReason(err)), err}
 		if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) || apierrors.IsAlreadyExists(err) {
 			return createErr
 		}
@@ -582,6 +682,33 @@ func (p probeRunner) create(ctx context.Context, object client.Object) error {
 		return createErr
 	}
 	return nil
+}
+
+// submit creates the object. A probe Pod or claim that a ResourceQuota
+// rejects while other probe objects of the same kind exist, or are being
+// created, is created again once they are gone, until the deadline.
+func (p probeRunner) submit(ctx context.Context, object client.Object, deadline time.Time) error {
+	limits := p.pods
+	if _, claim := object.(*corev1.PersistentVolumeClaim); claim {
+		limits = p.claims
+	}
+	for {
+		limits.submitting()
+		err := p.api.Create(ctx, object)
+		limits.submitted(err == nil)
+		if err == nil || !exceededQuota(err) || !limits.othersHoldQuota() || !time.Now().Before(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return err
+		case <-time.After(quotaRetryInterval):
+		}
+	}
+}
+
+func exceededQuota(err error) bool {
+	return apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:")
 }
 
 // cleanupTimeout bounds each disposable object's deletion and confirmation.
@@ -613,8 +740,12 @@ func (p probeRunner) cleanup(ctx context.Context, object client.Object) error {
 }
 
 func (r *report) probeFailure(check string, err error, confirmed bool) {
+	if errors.Is(err, errProbeNotStarted) {
+		return
+	}
 	var cleanup cleanupError
-	if errors.As(err, &cleanup) || confirmed {
+	var conflict nonRootConflict
+	if errors.As(err, &cleanup) || errors.As(err, &conflict) || confirmed {
 		r.add(blocked, check, "%v", err)
 		return
 	}

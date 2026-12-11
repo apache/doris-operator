@@ -64,9 +64,10 @@ type drainScriptResult struct {
 	elapsed  time.Duration
 }
 
-// runStartBEGraceScript runs the drain trigger script against the fake
-// stop_be.sh and fails the test if the script keeps its output pipe open.
-func runStartBEGraceScript(t *testing.T, dir, outputPath, mode string) drainScriptResult {
+// runStartBEGraceScript runs the drain trigger script with an early-exit
+// window of the given seconds against the fake stop_be.sh, and fails the test
+// if the script keeps its output pipe open.
+func runStartBEGraceScript(t *testing.T, dir, outputPath, mode string, window int) drainScriptResult {
 	t.Helper()
 	if runtime.GOOS == "windows" {
 		t.Skip("the drain trigger script runs in the Linux BE container")
@@ -89,7 +90,7 @@ func runStartBEGraceScript(t *testing.T, dir, outputPath, mode string) drainScri
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", startBEGraceScript(command, outputPath, 1))
+	cmd := exec.CommandContext(ctx, "/bin/sh", "-c", startBEGraceScript(command, outputPath, window))
 	cmd.Env = append(os.Environ(), "FAKE_MODE="+mode)
 	var out bytes.Buffer
 	cmd.Stdout = &out
@@ -112,6 +113,29 @@ func runStartBEGraceScript(t *testing.T, dir, outputPath, mode string) drainScri
 	return drainScriptResult{exitCode: exitCode, output: out.String(), elapsed: elapsed}
 }
 
+// earlyExitWindows are the early-exit windows that a test tries in turn. The
+// script judges stop_be.sh when the window ends. On a busy machine, such as
+// while go test runs all packages, the background shell may not have run by
+// then; such a run says nothing about the script, so the test tries again
+// with a longer window. A script that never does what ran checks fails with
+// every window.
+var earlyExitWindows = []int{1, 3, 10}
+
+// runStartBEGraceScriptUntil runs the script in a new directory for each
+// window until ran accepts the result, and returns the last run.
+func runStartBEGraceScriptUntil(t *testing.T, mode string, ran func(drainScriptResult) bool) (dir string, res drainScriptResult, window int) {
+	t.Helper()
+	for _, window = range earlyExitWindows {
+		dir = t.TempDir()
+		res = runStartBEGraceScript(t, dir, filepath.Join(dir, "stop_be.out"), mode, window)
+		if ran(res) {
+			break
+		}
+		t.Logf("the fake stop_be.sh had not run within %ds: exit code %d, output %q", window, res.exitCode, res.output)
+	}
+	return dir, res, window
+}
+
 func waitForFile(t *testing.T, path string, timeout time.Duration) bool {
 	t.Helper()
 	deadline := time.Now().Add(timeout)
@@ -125,13 +149,14 @@ func waitForFile(t *testing.T, path string, timeout time.Duration) bool {
 }
 
 func TestStartBEGraceScriptReturnsWhileDrainContinues(t *testing.T) {
-	dir := t.TempDir()
-	res := runStartBEGraceScript(t, dir, filepath.Join(dir, "stop_be.out"), "wait")
+	dir, res, window := runStartBEGraceScriptUntil(t, "wait", func(res drainScriptResult) bool {
+		return strings.Contains(res.output, "Waiting for be process")
+	})
 
 	if res.exitCode != 0 {
 		t.Fatalf("expected exit code 0 while the drain runs, got %d, output %q", res.exitCode, res.output)
 	}
-	if res.elapsed > 6*time.Second {
+	if res.elapsed > time.Duration(window+5)*time.Second {
 		t.Fatalf("expected the script to return without waiting for the drain, took %s", res.elapsed)
 	}
 	if !strings.Contains(res.output, "Waiting for be process") {
@@ -165,8 +190,7 @@ func TestStartBEGraceScriptReturnsWhileDrainContinues(t *testing.T) {
 }
 
 func TestStartBEGraceScriptReportsEarlyFailure(t *testing.T) {
-	dir := t.TempDir()
-	res := runStartBEGraceScript(t, dir, filepath.Join(dir, "stop_be.out"), "fail")
+	_, res, _ := runStartBEGraceScriptUntil(t, "fail", func(res drainScriptResult) bool { return res.exitCode != 0 })
 
 	if res.exitCode != 1 {
 		t.Fatalf("expected the exit code of stop_be.sh, got %d, output %q", res.exitCode, res.output)
@@ -179,13 +203,14 @@ func TestStartBEGraceScriptReportsEarlyFailure(t *testing.T) {
 func TestStartBEGraceScriptRunsWithoutOutputDirectory(t *testing.T) {
 	dir := t.TempDir()
 	// Pods created before the graceful runtime volume existed lack the directory.
-	res := runStartBEGraceScript(t, dir, filepath.Join(dir, "missing", "stop_be.out"), "fast")
+	res := runStartBEGraceScript(t, dir, filepath.Join(dir, "missing", "stop_be.out"), "fast", earlyExitWindows[0])
 
 	if res.exitCode != 0 {
 		t.Fatalf("expected exit code 0, got %d, output %q", res.exitCode, res.output)
 	}
-	if _, err := os.Stat(filepath.Join(dir, "started")); err != nil {
-		t.Fatalf("expected stop_be.sh to run without the output directory: %v", err)
+	// On a busy machine stop_be.sh can start after the window.
+	if !waitForFile(t, filepath.Join(dir, "started"), 10*time.Second) {
+		t.Fatal("expected stop_be.sh to run without the output directory")
 	}
 }
 

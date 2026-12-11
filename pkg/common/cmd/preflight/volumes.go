@@ -25,6 +25,7 @@ import (
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -42,7 +43,7 @@ const probeMountPath = "/doris-preflight-volume"
 
 func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, template corev1.PersistentVolumeClaim) {
 	check := c.name + " volume " + template.Name
-	spec := template.Spec
+	spec := *template.Spec.DeepCopy()
 	if spec.VolumeName != "" || spec.Selector != nil || spec.DataSource != nil || spec.DataSourceRef != nil ||
 		ptr.Deref(spec.VolumeMode, corev1.PersistentVolumeFilesystem) != corev1.PersistentVolumeFilesystem ||
 		hasStorageAnnotations(template.Annotations) {
@@ -69,7 +70,15 @@ func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, te
 			Labels: map[string]string{"app.kubernetes.io/name": "doris-preflight"}},
 		Spec: spec,
 	}
-	if err := p.create(ctx, claim); err != nil {
+	// The claim slot is separate from the Pod slots that the probes on the
+	// claim take, so that a claim never waits for itself.
+	release, err := p.claims.acquire(ctx)
+	if err != nil {
+		r.probeFailure(check, err, false)
+		return
+	}
+	defer release()
+	if err := p.create(ctx, claim, time.Now().Add(p.timeout)); err != nil {
 		r.probeFailure(check, fmt.Errorf("provision disposable %s claim: %w", size.String(), err), false)
 		return
 	}
@@ -77,6 +86,7 @@ func (r *report) checkVolume(ctx context.Context, p probeRunner, c component, te
 		if err := p.cleanup(ctx, claim); err != nil {
 			r.probeFailure(check, err, false)
 		}
+		p.claims.removed()
 	}()
 	write := "umask 077; printf 'doris-preflight\\n' > /doris-preflight-volume/probe; id -u; id -g"
 	read := "test \"$(id -u)\" = \"$1\"; test \"$(id -g)\" = \"$2\"; test \"$(cat /doris-preflight-volume/probe)\" = doris-preflight; printf 'append\\n' >> /doris-preflight-volume/probe"
@@ -164,6 +174,14 @@ func resolveStorageClass(ctx context.Context, api client.Reader, name *string) (
 
 func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms component, fdb *dv1.FDB, configMaps map[client.ObjectKey]*corev1.ConfigMap, storageEndpoint string, live bool) {
 	live = live && len(ms.template.Spec.Containers) > 0 && ms.template.Spec.Containers[0].Image != ""
+	// The endpoint probes run in parallel; the other results keep their place.
+	var checks []func(*report)
+	add := func(status, check, format string, args ...any) {
+		checks = append(checks, func(r *report) { r.add(status, check, format, args...) })
+	}
+	probe := func(check, endpoint string) {
+		checks = append(checks, func(r *report) { r.checkEndpoint(ctx, p, ms, check, endpoint, live) })
+	}
 	address := fdb.Address
 	if address == "" && fdb.ConfigMapNamespaceName.Name != "" {
 		ref := fdb.ConfigMapNamespaceName
@@ -172,7 +190,7 @@ func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms compon
 		}
 		cm, err := getConfigMap(ctx, p.api, configMaps, client.ObjectKey{Namespace: ref.Namespace, Name: ref.Name})
 		if err != nil {
-			r.add(pending, "FoundationDB", "cannot load coordinator ConfigMap (%s)", apiReason(err))
+			add(pending, "FoundationDB", "cannot load coordinator ConfigMap (%s)", apiReason(err))
 		} else {
 			address = cm.Data["cluster-file"]
 			if address == "" {
@@ -181,22 +199,23 @@ func (r *report) checkDependencies(ctx context.Context, p probeRunner, ms compon
 		}
 	}
 	if address == "" {
-		r.add(pending, "FoundationDB", "verify the configured connection string and coordinator reachability")
+		add(pending, "FoundationDB", "verify the configured connection string and coordinator reachability")
 	} else if _, hosts, ok := strings.Cut(strings.TrimSpace(address), "@"); !ok || hosts == "" {
-		r.add(blocked, "FoundationDB", "invalid coordinator connection string")
+		add(blocked, "FoundationDB", "invalid coordinator connection string")
 	} else {
 		for _, host := range strings.Split(hosts, ",") {
-			r.checkEndpoint(ctx, p, ms, "FoundationDB", strings.TrimSuffix(strings.TrimSpace(host), ":tls"), live)
+			probe("FoundationDB", strings.TrimSuffix(strings.TrimSpace(host), ":tls"))
 		}
 	}
 	if storageEndpoint == "" {
-		r.add(pending, "object storage", "provide --storage-endpoint for a network probe or verify access from the target namespace")
+		add(pending, "object storage", "provide --storage-endpoint for a network probe or verify access from the target namespace")
 	} else if endpoint, err := normalizedEndpoint(storageEndpoint); err != nil {
-		r.add(blocked, "object storage", "%v", err)
+		add(blocked, "object storage", "%v", err)
 	} else {
-		r.checkEndpoint(ctx, p, ms, "object storage", endpoint, live)
+		probe("object storage", endpoint)
 	}
-	r.add(advice, "disaggregated dependencies", "check FoundationDB health and Storage Vault read/write permissions with the deployment identity before using the cluster")
+	add(advice, "disaggregated dependencies", "check FoundationDB health and Storage Vault read/write permissions with the deployment identity before using the cluster")
+	r.parallel(checks...)
 }
 
 func normalizedEndpoint(value string) (string, error) {

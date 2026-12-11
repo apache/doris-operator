@@ -24,6 +24,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -34,8 +35,10 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/spf13/cobra"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sversion "k8s.io/apimachinery/pkg/util/version"
@@ -69,6 +72,7 @@ type options struct {
 	filename, namespace, kubeconfig, context, operatorNamespace, output, storageEndpoint string
 	probe, interactive, requireVerified                                                  bool
 	timeout                                                                              time.Duration
+	concurrency                                                                          int
 }
 
 func NewCommand() *cobra.Command {
@@ -90,8 +94,9 @@ func NewCommand() *cobra.Command {
 	flags.BoolVarP(&opts.interactive, "interactive", "i", false, "Ask whether privileged init and node administration are available")
 	flags.BoolVar(&opts.requireVerified, "require-verified", false, "Return an error if any check remains pending")
 	flags.StringVarP(&opts.output, "output", "o", "text", "Output format: text or json")
-	flags.DurationVar(&opts.timeout, "timeout", 2*time.Minute, "Maximum time for each live probe")
+	flags.DurationVar(&opts.timeout, "timeout", 2*time.Minute, "Maximum time for each live probe; a probe Pod that stays unschedulable for a quarter of it ends early")
 	flags.StringVar(&opts.storageEndpoint, "storage-endpoint", "", "Disaggregated object storage URL or host:port for the optional reachability probe")
+	flags.IntVar(&opts.concurrency, "probe-concurrency", defaultProbeConcurrency, "Maximum number of probe Pods that run at the same time")
 	_ = cmd.MarkFlagRequired("filename")
 	return cmd
 }
@@ -102,6 +107,9 @@ func (opts options) run(cmd *cobra.Command) error {
 	}
 	if opts.timeout <= 0 {
 		return fmt.Errorf("timeout must be positive")
+	}
+	if opts.concurrency < 1 {
+		return fmt.Errorf("probe-concurrency must be at least 1")
 	}
 	manifest, err := readManifest(opts.filename)
 	if err != nil {
@@ -148,6 +156,9 @@ func (opts options) run(cmd *cobra.Command) error {
 		return err
 	}
 	restConfig.Timeout = 15 * time.Second
+	// Parallel probes poll their Pods. The client-go default of 5 requests
+	// per second would slow them down.
+	restConfig.QPS, restConfig.Burst = 50, 100
 	scheme, err := preflightScheme()
 	if err != nil {
 		return err
@@ -167,46 +178,64 @@ func (opts options) run(cmd *cobra.Command) error {
 		operatorNamespace = namespace
 	}
 	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
-	existing, err := dryRunCluster(ctx, api, manifest.object)
+	existing, kept, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
-		status := blocked
-		if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
-			status = pending
-		}
-		results.add(status, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
+		results.manifestRejected(manifest.object.GetKind(), err)
 		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
 	} else {
 		results.add(passed, "cluster manifest", "%s %s/%s accepted by the API server", manifest.object.GetKind(), namespace, manifest.object.GetName())
+	}
+	if len(kept) != 0 {
+		results.add(advice, "cluster manifest", "the preview keeps %s from the live cluster: the manifest omits it, and applying the manifest keeps it",
+			strings.Join(kept, " and "))
 	}
 	if existing {
 		results.addClusterConditions(manifest.object)
 	}
 	configMaps := manifest.configMaps(namespace)
-	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout}
+	owner := &probeOwner{api: api, namespace: namespace}
+	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout,
+		pods: newProbeLimits(opts.concurrency), claims: newProbeLimits(opts.concurrency), owner: owner}
 	preview := &templateClient{Client: api, manifests: configMaps, probes: probes, live: opts.probe}
 	components, fdb, err := buildComponents(ctx, preview, manifest.object)
 	if err != nil {
 		results.renderFailure("cluster configuration", err)
-		return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
+	} else {
+		results.checkComponents(ctx, probes, components, fdb, configMaps, opts, preferAutomatic, oldOperator, nodeContact)
 	}
-	for _, component := range components {
-		if ctx.Err() != nil {
-			break
-		}
-		if component.renderErr != nil {
-			results.renderFailure(component.name+" template preparation", component.renderErr)
-			continue
-		}
-		results.addTemplate(component)
-		results.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, nodeContact)
-	}
-	if fdb != nil && len(components) != 0 && ctx.Err() == nil {
-		results.checkDependencies(ctx, probes, components[0], fdb, configMaps, opts.storageEndpoint, opts.probe)
-	}
+	results.removeProbeOwner(ctx, owner)
 	if err := ctx.Err(); err != nil {
 		results.add(blocked, "preflight", "%v", err)
 	}
 	return results.write(cmd.OutOrStdout(), opts.output, opts.requireVerified)
+}
+
+// checkComponents checks the components and the disaggregated dependencies
+// in parallel; the report keeps their order.
+func (r *report) checkComponents(ctx context.Context, probes probeRunner, components []component, fdb *dv1.FDB,
+	configMaps map[client.ObjectKey]*corev1.ConfigMap, opts options, preferAutomatic, oldOperator bool, contact string) {
+	var checks []func(*report)
+	for _, component := range components {
+		checks = append(checks, func(r *report) {
+			if ctx.Err() != nil {
+				return
+			}
+			if component.renderErr != nil {
+				r.renderFailure(component.name+" template preparation", component.renderErr)
+				return
+			}
+			r.addTemplate(component)
+			r.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, contact)
+		})
+	}
+	if fdb != nil && len(components) != 0 {
+		checks = append(checks, func(r *report) {
+			if ctx.Err() == nil {
+				r.checkDependencies(ctx, probes, components[0], fdb, configMaps, opts.storageEndpoint, opts.probe)
+			}
+		})
+	}
+	r.parallel(checks...)
 }
 
 func ask(in *bufio.Reader, out io.Writer, question string) (bool, error) {
@@ -235,43 +264,134 @@ func preflightScheme() (*runtime.Scheme, error) {
 	return scheme, nil
 }
 
-func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.Unstructured) (bool, error) {
+// dryRunCluster dry-runs the manifest against the live cluster object. For
+// an existing cluster it also returns the policy annotations that it kept
+// from the live object.
+func dryRunCluster(ctx context.Context, api client.Client, object *unstructured.Unstructured) (existing bool, kept []string, err error) {
 	old := &unstructured.Unstructured{}
 	old.SetGroupVersionKind(object.GroupVersionKind())
 	next := object.DeepCopy()
 	switch err := api.Get(ctx, client.ObjectKeyFromObject(object), old); {
 	case apierrors.IsNotFound(err):
-		if err := api.Create(ctx, next, client.DryRunAll); err != nil {
-			return false, err
+		if err := api.Create(ctx, next, client.DryRunAll, strictFields); err != nil {
+			return false, nil, err
 		}
 		*object = *next
-		return false, nil
+		return false, nil, nil
 	case err != nil:
-		return false, err
+		return false, nil, err
 	default:
 		next.SetResourceVersion(old.GetResourceVersion())
 		next.SetUID(old.GetUID())
-		// These controller annotations choose compatibility paths on existing
-		// installations even if the supplied desired YAML omits them.
-		for _, key := range []string{runtimeconfig.PolicyAnnotation, feheap.PolicyAnnotation} {
-			if value := old.GetAnnotations()[key]; value != "" {
-				annotations := next.GetAnnotations()
-				if annotations == nil {
-					annotations = make(map[string]string)
-				}
-				annotations[key] = value
-				next.SetAnnotations(annotations)
-			}
-		}
+		kept = keepPolicyRecords(old, next)
 		if status, present := old.Object["status"]; present {
 			next.Object["status"] = status
 		}
-		if err := api.Update(ctx, next, client.DryRunAll); err != nil {
-			return true, err
+		if err := api.Update(ctx, next, client.DryRunAll, strictFields); err != nil {
+			return true, nil, err
 		}
 		*object = *next
-		return true, nil
+		return true, kept, nil
 	}
+}
+
+// strictFields makes the API server reject a manifest field that the
+// installed CRD does not declare, as kubectl apply does by default. Without
+// it the server drops the field and the preview evaluates a field that the
+// cluster never stores. Helm does not upgrade CRDs, so a new Operator can run
+// with the CRDs of an earlier release.
+var strictFields = client.FieldValidation(metav1.FieldValidationStrict)
+
+// unknownFieldPattern matches a field that a strict request names: the API
+// server reports its path, not its value.
+var unknownFieldPattern = regexp.MustCompile(`unknown field "([^"]+)"`)
+
+func (r *report) manifestRejected(kind string, err error) {
+	if apierrors.IsBadRequest(err) {
+		var fields []string
+		for _, match := range unknownFieldPattern.FindAllStringSubmatch(err.Error(), -1) {
+			fields = append(fields, match[1])
+		}
+		slices.Sort(fields)
+		if fields = slices.Compact(fields); len(fields) != 0 {
+			r.add(blocked, "cluster manifest", "the installed %s CRD does not declare %s; correct the field names, or upgrade the Doris CRDs to the Operator's release first (Helm does not upgrade CRDs)",
+				kind, strings.Join(fields, ", "))
+			return
+		}
+	}
+	status := blocked
+	if apierrors.IsUnauthorized(err) || apierrors.IsForbidden(err) && strings.Contains(err.Error(), "cannot ") {
+		status = pending
+	}
+	r.add(status, "cluster manifest", "API dry-run using the CLI identity failed (%s)", apiReason(err))
+}
+
+// policyAnnotations record the compatibility choices that the Operator makes
+// for a cluster, for example to keep the layout of an installation that an
+// earlier Operator created. A desired manifest usually omits them.
+var policyAnnotations = []string{feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation}
+
+// keepPolicyRecords copies to the candidate the policy annotations that
+// applying the manifest leaves on the live cluster, and describes them. A
+// value in the manifest wins. An apply also removes an annotation that the
+// applying tool set earlier and the manifest now omits, so only other
+// values, such as the Operator's records, are kept.
+func keepPolicyRecords(live, next *unstructured.Unstructured) []string {
+	var kept []string
+	for _, key := range policyAnnotations {
+		value := live.GetAnnotations()[key]
+		if _, set := next.GetAnnotations()[key]; set || value == "" || appliedAnnotation(live, key) {
+			continue
+		}
+		annotations := next.GetAnnotations()
+		if annotations == nil {
+			annotations = make(map[string]string)
+		}
+		annotations[key] = value
+		next.SetAnnotations(annotations)
+		if slices.Contains([]string{runtimeconfig.Auto, runtimeconfig.Legacy, runtimeconfig.Enabled, runtimeconfig.Disabled}, value) {
+			kept = append(kept, key+"="+value)
+		} else {
+			kept = append(kept, key+" (an unsupported value)")
+		}
+	}
+	return kept
+}
+
+// appliedAnnotation reports whether a tool that applies manifests owns the
+// annotation, so that applying a manifest without it removes it: kubectl
+// client-side apply records it in its last-applied configuration,
+// server-side apply in an Apply entry of managedFields, and Helm 3 in an
+// entry of its own.
+func appliedAnnotation(live *unstructured.Unstructured, key string) bool {
+	if raw := live.GetAnnotations()[corev1.LastAppliedConfigAnnotation]; raw != "" {
+		var applied struct {
+			Metadata struct {
+				Annotations map[string]string `json:"annotations"`
+			} `json:"metadata"`
+		}
+		if json.Unmarshal([]byte(raw), &applied) == nil {
+			if _, present := applied.Metadata.Annotations[key]; present {
+				return true
+			}
+		}
+	}
+	for _, entry := range live.GetManagedFields() {
+		if entry.FieldsV1 == nil || entry.Operation != metav1.ManagedFieldsOperationApply && !strings.HasPrefix(entry.Manager, "helm") {
+			continue
+		}
+		var owned struct {
+			Metadata struct {
+				Annotations map[string]json.RawMessage `json:"f:annotations"`
+			} `json:"f:metadata"`
+		}
+		if json.Unmarshal(entry.FieldsV1.Raw, &owned) == nil {
+			if _, present := owned.Metadata.Annotations["f:"+key]; present {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 func checkOperator(ctx context.Context, api client.Client, namespace string, results *report) bool {
@@ -308,6 +428,10 @@ func checkOperator(ctx context.Context, api client.Client, namespace string, res
 	}
 	c := candidates[0]
 	name, tag := splitImageTag(c.image)
+	if tag == "" && strings.Contains(c.image, "@") {
+		results.add(pending, "operator", "%s/%s pins its image by digest without a tag, so its release is unknown; verify that it implements the requested CRD fields and template behavior, or keep the release tag in the reference (name:tag@sha256:...)", namespace, c.name)
+		return false
+	}
 	official := strings.HasSuffix(name, "/apache/doris") || name == "apache/doris" ||
 		strings.HasSuffix(name, "/apache/doris-operator") || name == "apache/doris-operator"
 	if official && (strings.HasPrefix(tag, "operator-") || strings.HasSuffix(name, "doris-operator")) {
@@ -326,10 +450,11 @@ func checkOperator(ctx context.Context, api client.Client, namespace string, res
 	return false
 }
 
+// splitImageTag returns the repository and the tag of an image reference. A
+// reference pinned by digest keeps its tag: "name:tag@sha256:..." names the
+// release in the tag, and the runtime pulls the digest.
 func splitImageTag(ref string) (repository, tag string) {
-	if name, _, pinned := strings.Cut(ref, "@"); pinned {
-		return name, ""
-	}
+	ref, _, _ = strings.Cut(ref, "@")
 	colon := strings.LastIndex(ref, ":")
 	if colon <= strings.LastIndex(ref, "/") {
 		return ref, ""
@@ -349,10 +474,15 @@ func apiReason(err error) string {
 		return "the API server does not serve this kind; install the matching Doris CRDs"
 	}
 	reason := apierrors.ReasonForError(err)
-	if reason == "" || reason == "Unknown" {
-		return "transport or client error"
-	}
 	result := string(reason)
+	if reason == "" || reason == "Unknown" {
+		var status apierrors.APIStatus
+		if !errors.As(err, &status) || status.Status().Code < 400 {
+			return "transport or client error"
+		}
+		// An admission webhook can deny a request without a reason.
+		result = fmt.Sprintf("HTTP %d", status.Status().Code)
+	}
 	if status, ok := err.(apierrors.APIStatus); ok && status.Status().Details != nil {
 		var causes []string
 		for _, cause := range status.Status().Details.Causes {
@@ -364,6 +494,9 @@ func apiReason(err error) string {
 		if len(causes) > 0 {
 			result += ": " + strings.Join(slices.Compact(causes), ", ")
 		}
+	}
+	if cause := rejectionCause(err); cause != "" {
+		result += ": " + cause
 	}
 	return result
 }
