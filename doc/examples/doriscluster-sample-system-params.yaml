@@ -15,8 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# this yaml describes running system command on host when pod deployed.
-# Doris be component can set some system config to maximize performance advantages.
+# this yaml describes how the nodes of BE are prepared before BE starts.
+# BE checks at startup that vm.max_map_count is at least 2000000 and that swap is off.
 apiVersion: doris.selectdb.com/v1
 kind: DorisCluster
 metadata:
@@ -44,7 +44,15 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
-    systemInitialization:
-      command: ["/sbin/sysctl", "-w", "vm.max_map_count=2000000"]
-      # the default image use selectdb/alpine:2.0.2, if you k8s cluster not access internet, you can specify initImage by follow field.
-      #initImage: selectdb/alpine:2.0.2
+    # systemInitMode chooses who prepares these node settings.
+    # Operator: the privileged init container default-init sets them as root before BE starts.
+    # NodePrepared: an administrator sets them on every node in advance, and the Operator adds no default-init.
+    systemInitMode: Operator
+    # systemInitialization runs a custom command, for other node settings, in a privileged init container named init.
+    # That container runs as the user of the Pod, or of its image when the Pod sets none: as root with a root image,
+    # but as the non-root user with a non-root image, and then commands that need root, such as sysctl, fail or are
+    # ignored. The Operator records a SystemInitializationNonRoot Warning event when the Pod runs as a non-root user.
+    # The init container uses the BE image unless initImage is set.
+    #systemInitialization:
+    #  command: ["/bin/sh", "-c", "echo madvise > /sys/kernel/mm/transparent_hugepage/enabled"]
+    #  initImage: selectdb/alpine:2.0.2

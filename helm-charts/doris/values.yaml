@@ -459,6 +459,7 @@ cnSpec:
     #   heartbeat_service_port = 9050
     #   brpc_port = 8060
     #   storage_root_path = /data/doris/be/storage
+    #   # without be_node_role=computation, cn registers as a mixed node that can store tablets
     #   be_node_role=computation
     # Other config files can also be specified here
     # hdfs-site.xml: |

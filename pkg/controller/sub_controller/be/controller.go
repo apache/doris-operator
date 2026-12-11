@@ -107,6 +107,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	if err != nil {
 		return err
 	}
+	sub_controller.CheckSystemInitialization(be.K8srecorder, dcr, st, true)
 	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
 	}

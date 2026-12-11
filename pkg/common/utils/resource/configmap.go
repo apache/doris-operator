@@ -256,3 +256,18 @@ func GetDorisCoreConfigMapNames(dcr *dorisv1.DorisCluster) map[dorisv1.Component
 
 	return dorisCoreConfigMaps
 }
+
+const (
+	// BE_NODE_ROLE is the be.conf key that sets the role a BE registers with.
+	BE_NODE_ROLE = "be_node_role"
+	// BENodeRoleComputation is the role of a BE that only computes and stores
+	// no tablets. The default role, mix, also stores tablets.
+	BENodeRoleComputation = "computation"
+)
+
+// IsComputationNode reports whether a parsed be.conf makes the BE register as
+// a computation node. BE lowercases be_node_role before reporting it to FE.
+func IsComputationNode(config map[string]interface{}) bool {
+	role, _ := config[BE_NODE_ROLE].(string)
+	return strings.EqualFold(strings.TrimSpace(role), BENodeRoleComputation)
+}

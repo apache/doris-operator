@@ -86,6 +86,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 		return err
 	}
 	cn.CheckConfigMountPath(dcr, dorisv1.Component_CN)
+	sub_controller.CheckCNNodeRole(cn.K8srecorder, dcr, config)
 	cn.CheckSecretMountPath(dcr, dorisv1.Component_CN)
 	cn.CheckSecretExist(ctx, dcr, dorisv1.Component_CN)
 	svc := resource.BuildExternalService(dcr, dorisv1.Component_CN, config)
@@ -111,6 +112,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	if err != nil {
 		return err
 	}
+	sub_controller.CheckSystemInitialization(cn.K8srecorder, dcr, cnStatefulSet, true)
 	if err := runtimeuser.AdmitHelper(ctx, cn.K8sclient, cn.K8srecorder, dcr, cnStatefulSet); err != nil {
 		return err
 	}

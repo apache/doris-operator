@@ -155,6 +155,7 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	if err != nil {
 		return nil, err
 	}
+	sc.CheckSystemInitialization(dcgs.K8srecorder, ddc, st, true)
 	if err := runtimeuser.AdmitHelper(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st); err != nil {
 		return nil, err
 	}

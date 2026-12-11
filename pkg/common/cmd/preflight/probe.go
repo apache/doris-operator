@@ -103,6 +103,13 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 			r.add(advice, c.name+" initialization", "NodePrepared mode uses administrator-prepared nodes and keeps BE startup checks enabled")
 		}
 	}
+	if uid, nonRoot := resource.NonRootSystemInitialization(&c.template.Spec); nonRoot {
+		instead := "prepare the node settings in advance instead"
+		if c.be {
+			instead = "use systemInitMode for vm.max_map_count and swap, and prepare other node settings in advance"
+		}
+		r.add(advice, c.name+" systemInitialization", "the custom init container runs as non-root UID %d, so commands that need root, such as sysctl, fail or are ignored; %s", uid, instead)
+	}
 	if c.be && !live {
 		settings := "vm.max_map_count, swap and BE nofile"
 		if hasHelper(c.template.Spec) {

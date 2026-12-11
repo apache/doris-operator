@@ -158,3 +158,34 @@ func TestBERemovesDefaultInitWhenNodesArePrepared(t *testing.T) {
 		}
 	}
 }
+
+func TestBEWarnsWhenSystemInitializationRunsAsNonRoot(t *testing.T) {
+	for _, uid := range []int64{0, 10001} {
+		ctx := context.Background()
+		dcr := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test", UID: "doris"}, Spec: dorisv1.DorisClusterSpec{
+			FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:fe"}},
+			BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:be",
+				SystemInitialization:     &dorisv1.SystemInitialization{Command: []string{"/sbin/sysctl", "-w", "vm.max_map_count=2000000"}},
+				ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(uid), RunAsGroup: ptr.To(uid)}}},
+		}}
+		endpoints := &corev1.Endpoints{
+			ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE), Namespace: dcr.Namespace},
+			Subsets:    []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "192.0.2.1"}}}},
+		}
+		recorder := record.NewFakeRecorder(100)
+		if err := New(fake.NewClientBuilder().WithObjects(endpoints).Build(), recorder).Sync(ctx, dcr); err != nil {
+			t.Fatal(err)
+		}
+		close(recorder.Events)
+		var warnings []string
+		for event := range recorder.Events {
+			if strings.HasPrefix(event, "Warning SystemInitializationNonRoot ") {
+				warnings = append(warnings, event)
+			}
+		}
+		if uid == 0 && len(warnings) != 0 || uid != 0 && (len(warnings) != 1 ||
+			!strings.HasPrefix(warnings[0], "Warning SystemInitializationNonRoot doris-be runs its systemInitialization init container as non-root UID 10001,")) {
+			t.Fatalf("uid %d: warnings %q", uid, warnings)
+		}
+	}
+}

@@ -170,6 +170,7 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 	if err != nil {
 		return err
 	}
+	sc.CheckSystemInitialization(dms.K8srecorder, ddc, st, false)
 	dms.initMSStatus(ddc)
 
 	dms.CheckSecretMountPath(ddc, ddc.Spec.MetaService.Secrets)

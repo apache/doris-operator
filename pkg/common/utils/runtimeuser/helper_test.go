@@ -542,3 +542,45 @@ func TestHelperAdmissionPodHasAnOwner(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachHelperConfigInitStripsAddedCapabilities(t *testing.T) {
+	_, st, _ := fixture(t, 10001)
+	mainSC := &corev1.SecurityContext{
+		RunAsUser:                ptr.To(int64(10001)),
+		RunAsGroup:               ptr.To(int64(10001)),
+		RunAsNonRoot:             ptr.To(true),
+		Privileged:               ptr.To(false),
+		AllowPrivilegeEscalation: ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		Capabilities: &corev1.Capabilities{
+			Add:  []corev1.Capability{"SYS_NICE"},
+			Drop: []corev1.Capability{"ALL"},
+		},
+	}
+	st.Spec.Template.Spec.Containers[0].SecurityContext = mainSC
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	var configInit *corev1.Container
+	for i := range st.Spec.Template.Spec.InitContainers {
+		if st.Spec.Template.Spec.InitContainers[i].Name == configName {
+			configInit = &st.Spec.Template.Spec.InitContainers[i]
+			break
+		}
+	}
+	if configInit == nil {
+		t.Fatalf("missing %s init container", configName)
+	}
+	want := mainSC.DeepCopy()
+	want.Capabilities.Add = nil
+	if !reflect.DeepEqual(configInit.SecurityContext, want) {
+		t.Fatalf("config init SecurityContext = %#v, want %#v", configInit.SecurityContext, want)
+	}
+	// Mutating main.SecurityContext afterwards must not mutate configInit.SecurityContext.
+	*mainSC.RunAsUser = 0
+	mainSC.Capabilities.Drop[0] = "NET_RAW"
+	if !reflect.DeepEqual(configInit.SecurityContext, want) {
+		t.Fatalf("mutating main SecurityContext mutated %s SecurityContext: got %#v, want %#v", configName, configInit.SecurityContext, want)
+	}
+}

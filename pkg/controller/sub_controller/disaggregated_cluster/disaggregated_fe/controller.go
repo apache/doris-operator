@@ -94,6 +94,7 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	if err != nil {
 		return err
 	}
+	sc.CheckSystemInitialization(dfc.K8srecorder, ddc, st, false)
 	//initial fe status on start. in resource process step, may be use the status record the process.
 	dfc.initialFEStatus(ddc)
 
