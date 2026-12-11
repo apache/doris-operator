@@ -259,7 +259,7 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 
 func TestHelperAdmissionMessageOmitsGeneratedName(t *testing.T) {
 	ctx := context.Background()
-	_, st, _ := fixture(t, 10001)
+	owner, st, _ := fixture(t, 10001)
 	if err := AttachHelper(st, true); err != nil {
 		t.Fatal(err)
 	}
@@ -276,7 +276,7 @@ func TestHelperAdmissionMessageOmitsGeneratedName(t *testing.T) {
 	}}).Build()
 	var messages []string
 	for range suffixes {
-		_, err := CheckHelperAdmission(ctx, c, st)
+		_, err := CheckHelperAdmission(ctx, c, owner, st)
 		if !apierrors.IsForbidden(err) {
 			t.Fatalf("lost the API status of the rejection: %v", err)
 		}
@@ -499,5 +499,46 @@ sleep() {
 	cmd.Env = append(os.Environ(), "CONFIGMAP_MOUNT_PATH="+config, "TEST_CONTROL="+control)
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "HelperHandshakeTimeout") {
 		t.Fatalf("start without propagation was not diagnosed: %s (%v)", out, err)
+	}
+}
+
+// Policies that reject Pods without an owner admit the Pods of a StatefulSet.
+// The dry-run Pod of the helper check has the same owner, or the cluster's
+// before the StatefulSet exists.
+func TestHelperAdmissionPodHasAnOwner(t *testing.T) {
+	ctx := context.Background()
+	for _, live := range []bool{false, true} {
+		owner, st, base := fixture(t, 10001)
+		if live {
+			existing := st.DeepCopy()
+			existing.UID = "live-statefulset"
+			if err := base.Create(ctx, existing); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := AttachHelper(st, true); err != nil {
+			t.Fatal(err)
+		}
+		var checked *corev1.Pod
+		c := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pod, ok := obj.(*corev1.Pod); ok && dryRunCreate(opts) {
+				checked = pod.DeepCopy()
+				return nil
+			}
+			return w.Create(ctx, obj, opts...)
+		}})
+		if rollout, err := CheckHelperAdmission(ctx, c, owner, st); err != nil || !rollout || checked == nil {
+			t.Fatalf("live=%v: rollout=%v err=%v", live, rollout, err)
+		}
+		kind, name, uid := "DorisCluster", owner.Name, owner.UID
+		if live {
+			kind, name, uid = "StatefulSet", st.Name, "live-statefulset"
+		}
+		if ref := metav1.GetControllerOf(checked); ref == nil || ref.Kind != kind || ref.Name != name || ref.UID != uid || ref.BlockOwnerDeletion != nil {
+			t.Fatalf("live=%v: owner references %+v", live, checked.OwnerReferences)
+		}
+		if checked.GenerateName != helperCheckName+"-" {
+			t.Fatalf("live=%v: generated name %q", live, checked.GenerateName)
+		}
 	}
 }

@@ -175,3 +175,24 @@ spec:
 		t.Fatalf("unresolved identity should remain pending: %v", results)
 	}
 }
+
+// Preparation dry-runs the Pods of a new migration revision. The preview
+// leaves that check to the report, which checks the complete representative
+// Pod, and still writes nothing to the cluster.
+func TestPreviewLeavesTheMigrationAdmissionCheckToTheReport(t *testing.T) {
+	ctx := context.Background()
+	api := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Create: func(context.Context, client.WithWatch, client.Object, ...client.CreateOption) error {
+			t.Error("template preview wrote to the cluster")
+			return errors.New("unexpected cluster write")
+		},
+	}).Build()
+	preview := &templateClient{Client: api}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{GenerateName: "doris-migration-check-", Namespace: "test"}}
+	if err := preview.Create(ctx, pod, client.DryRunAll); err != nil {
+		t.Fatal(err)
+	}
+	if err := preview.Create(ctx, pod); err == nil {
+		t.Fatal("the preview accepted a Pod write")
+	}
+}

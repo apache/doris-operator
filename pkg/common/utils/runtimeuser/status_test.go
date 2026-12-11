@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -264,5 +265,58 @@ func TestStuckPodReason(t *testing.T) {
 		ContainerStatuses: []corev1.ContainerStatus{{Name: "be", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}}
 	if got := stuckPodReason(terminating); got != "" {
 		t.Errorf("a terminating Pod is reported as stuck: %q", got)
+	}
+}
+
+// A failed permission check tells how to resolve it. In VerifyOnly, files
+// that the previous Pod wrote after the preparation are the common cause.
+func TestReadMigrationStatusExplainsAFailedCheck(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name    string
+		request *dorisv1.VolumePermissionMigration
+		reason  string
+		want    string
+	}{
+		{"VerifyOnly", direction(0, 10001), "CrashLoopBackOff",
+			"init container check-volume-permissions is waiting (CrashLoopBackOff): 10001:10001 cannot use some files on the PVCs (see the log of check-volume-permissions). Prepare the PVCs again, including the files that the previous Pod wrote after the preparation. The check runs again by itself, or delete the Pod to retry at once"},
+		{"Auto", nil, "CrashLoopBackOff",
+			"init container check-volume-permissions is waiting (CrashLoopBackOff): 10001:10001 cannot use some files on the PVCs (see the log of check-volume-permissions). The repair changes only dedicated PVCs, and storage that maps root to another user can refuse it. Grant the access, or prepare the PVCs and declare VerifyOnly. The check runs again by itself"},
+		{"image pull", direction(0, 10001), "ImagePullBackOff", "init container check-volume-permissions is waiting (ImagePullBackOff)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, live, desired, c, pods := migrationFixture(t, 2)
+			applied := desired.DeepCopy()
+			if err := PrepareBackend(ctx, c, owner, applied, BackendPolicy{}, tc.request); err != nil {
+				t.Fatal(err)
+			}
+			applyMigrationTemplate(t, c, live, applied, "target")
+			for _, pod := range pods {
+				if err := c.Delete(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
+				failed := pod.DeepCopy()
+				failed.ResourceVersion, failed.UID = "", failed.UID+"-replacement"
+				failed.Annotations = map[string]string{migrationAnnotation: oldToken(live)}
+				if err := c.Create(ctx, failed); err != nil {
+					t.Fatal(err)
+				}
+				failed.Status.InitContainerStatuses = []corev1.ContainerStatus{{Name: permissionCheckName,
+					State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: tc.reason}}}}
+				if err := c.Status().Update(ctx, failed); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Only the first Pod repeats the hint.
+			status, err := ReadMigrationStatus(ctx, c, owner, live.Name)
+			plain := "init container check-volume-permissions is waiting (" + tc.reason + ")"
+			if err != nil || status == nil || len(status.Waiting) != 2 || status.Waiting[0] != "Pod doris-be-0 "+tc.want ||
+				status.Waiting[1] != "Pod doris-be-1 "+plain {
+				t.Fatalf("status=%+v err=%v", status, err)
+			}
+			if strings.Contains(status.Waiting[0], ";") {
+				t.Fatal("the condition separates Pods with semicolons")
+			}
+		})
 	}
 }
