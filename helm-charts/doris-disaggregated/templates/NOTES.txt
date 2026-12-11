@@ -1,1 +1,11 @@
 Thank you for installing {{ .Chart.Name }}-{{ .Chart.Version }}
+{{- $replicas := .Values.feSpec.replicas }}
+{{- $electionNumber := include "fe.electionnumber" . | int }}
+{{- if and (not (kindIs "invalid" $replicas)) (lt (int $replicas) $electionNumber) }}
+
+WARNING: feSpec.replicas is {{ $replicas }}, less than feSpec.electionNumber {{ $electionNumber }}.
+Every FE follower needs its own Pod, so the operator runs {{ $electionNumber }} FE Pods.
+For fewer FEs in a new cluster, set feSpec.electionNumber to the same value as feSpec.replicas.
+For a cluster that already runs, set feSpec.replicas to {{ $electionNumber }} to match it instead:
+changing electionNumber does not change the role of FEs that already joined.
+{{- end }}

@@ -13386,7 +13386,7 @@ spec:
                     type: object
                   electionNumber:
                     description: the number of fe in election. electionNumber <= replicas,
-                      left as observers. default value=3
+                      left as observers. default value=1
                     format: int32
                     type: integer
                   envVars:
