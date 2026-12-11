@@ -57,6 +57,17 @@ jobs:
           go-version-file: go.mod
           cache-dependency-path: go.sum
 
+      # The first check, so a missing license header skips the slower steps.
+      # license-eye v0.8.0 builds with the Go version in go.mod; v0.9.0 needs
+      # Go 1.25.
+      - name: Check license headers
+        env:
+          LICENSE_EYE_VERSION: v0.8.0
+        run: |
+          GOBIN="$RUNNER_TEMP/tools" go install \
+            "github.com/apache/skywalking-eyes/cmd/license-eye@$LICENSE_EYE_VERSION"
+          "$RUNNER_TEMP/tools/license-eye" -c .licenserc.yaml header check
+
       - name: Check gofmt
         run: |
           unformatted="$(git diff --name-only -z --diff-filter=ACMRT HEAD^1 HEAD -- '*.go' \

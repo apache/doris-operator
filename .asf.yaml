@@ -45,5 +45,5 @@ github:
           parameters:
             strict_required_status_checks_policy: false
             required_status_checks:
+              # PR Gate also checks license headers.
               - context: PR Gate
-              - context: License Check
