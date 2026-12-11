@@ -73,3 +73,31 @@ func TestCheckSystemInitialization(t *testing.T) {
 	// Some controller tests run without a recorder.
 	CheckSystemInitialization(nil, owner, statefulSet(ptr.To(int64(10001)), true), true)
 }
+
+func TestCheckCNNodeRole(t *testing.T) {
+	dcr := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test"}}
+	for _, tc := range []struct {
+		name   string
+		config map[string]interface{}
+		warn   bool
+	}{
+		{name: "no ConfigMap", config: map[string]interface{}{}, warn: true},
+		{name: "mixed", config: map[string]interface{}{"be_node_role": "mix"}, warn: true},
+		{name: "computation", config: map[string]interface{}{"be_node_role": "computation"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			recorder := record.NewFakeRecorder(2)
+			CheckCNNodeRole(recorder, dcr, tc.config)
+			close(recorder.Events)
+			var events []string
+			for event := range recorder.Events {
+				events = append(events, event)
+			}
+			want := "Warning CNNodeRoleNotComputation the be.conf of doris-cn does not set be_node_role = computation, so its Pods register as mixed nodes that can store tablets, by default on an emptyDir, and replacing or scaling in a CN Pod, for example with an HPA, can remove data replicas. Set be_node_role = computation in the be.conf of the CN ConfigMap (spec.cnSpec.configMapInfo); for a running CN, first check with SHOW BACKENDS that its TabletNum is 0, because FE stops using the replicas on a computation node."
+			if !tc.warn && len(events) != 0 || tc.warn && (len(events) != 1 || events[0] != want) {
+				t.Fatalf("got events %q", events)
+			}
+		})
+	}
+	CheckCNNodeRole(nil, dcr, nil)
+}
