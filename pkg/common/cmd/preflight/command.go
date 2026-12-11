@@ -93,7 +93,7 @@ func NewCommand() *cobra.Command {
 	flags.BoolVarP(&opts.interactive, "interactive", "i", false, "Ask whether privileged init and node administration are available")
 	flags.BoolVar(&opts.requireVerified, "require-verified", false, "Return an error if any check remains pending")
 	flags.StringVarP(&opts.output, "output", "o", "text", "Output format: text or json")
-	flags.DurationVar(&opts.timeout, "timeout", 2*time.Minute, "Maximum time for each live probe")
+	flags.DurationVar(&opts.timeout, "timeout", 2*time.Minute, "Maximum time for each live probe; a probe Pod that stays unschedulable for a quarter of it ends early")
 	flags.StringVar(&opts.storageEndpoint, "storage-endpoint", "", "Disaggregated object storage URL or host:port for the optional reachability probe")
 	_ = cmd.MarkFlagRequired("filename")
 	return cmd

@@ -526,6 +526,7 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 	}
 	owned := pod.DeepCopy()
 	defer func() { err = errors.Join(err, p.cleanup(ctx, owned)) }()
+	var unschedulableSince time.Time
 	err = wait.PollUntilContextTimeout(ctx, time.Second, p.timeout, true, func(ctx context.Context) (bool, error) {
 		if err := p.api.Get(ctx, client.ObjectKeyFromObject(pod), pod); err != nil {
 			return false, fmt.Errorf("read probe Pod (%s)", apiReason(err))
@@ -544,12 +545,46 @@ func (p probeRunner) withProbePod(ctx context.Context, pod *corev1.Pod, containe
 		if pod.Status.Phase == corev1.PodFailed {
 			return false, fmt.Errorf("Pod failed: %s", probeState(pod, container))
 		}
+		// A Pod that no node can take, for example because every node is
+		// cordoned, usually stays so until the timeout. Report the
+		// scheduler's reason after a quarter of the timeout instead.
+		if message, unschedulable := unschedulableMessage(pod); !unschedulable {
+			unschedulableSince = time.Time{}
+		} else if unschedulableSince.IsZero() {
+			unschedulableSince = time.Now()
+		} else if grace := p.timeout / 4; time.Since(unschedulableSince) >= grace {
+			return false, fmt.Errorf("could not be scheduled for %s: %s", grace, message)
+		}
 		return false, nil
 	})
 	if err != nil {
 		return fmt.Errorf("%s/%s: %w (%s)", pod.Namespace, pod.Name, err, probeState(pod, container))
 	}
 	return nil
+}
+
+// unschedulableMessage returns the scheduler's reason for a Pod that it
+// cannot place, without the preemption details. A Pod that waits for
+// preemption, or for a claim with immediate binding that the provisioner
+// is still creating, can still be scheduled and does not count.
+func unschedulableMessage(pod *corev1.Pod) (string, bool) {
+	if pod.Status.NominatedNodeName != "" {
+		return "", false
+	}
+	for _, condition := range pod.Status.Conditions {
+		if condition.Type != corev1.PodScheduled || condition.Status != corev1.ConditionFalse || condition.Reason != corev1.PodReasonUnschedulable {
+			continue
+		}
+		if strings.Contains(condition.Message, "unbound immediate PersistentVolumeClaims") {
+			return "", false
+		}
+		message, _, _ := strings.Cut(condition.Message, " preemption:")
+		if message = strings.TrimSpace(message); message == "" {
+			message = "no node can run the Pod"
+		}
+		return message, true
+	}
+	return "", false
 }
 
 func probeState(pod *corev1.Pod, container string) string {

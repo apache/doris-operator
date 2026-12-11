@@ -71,6 +71,10 @@ uses a disposable PVC on a StorageClass with reclaim policy `Delete` and
 checks a write, remount, and append. Storage-specific claim annotations
 require separate evidence. Timeout or cancellation triggers cleanup of the
 original temporary Pod or PVC. The report identifies cleanup failures.
+`--timeout` bounds each probe. A probe Pod that the scheduler reports as
+unschedulable for a quarter of that time, for example because every node
+is cordoned, ends early with PENDING and the scheduler's reason. Raise
+`--timeout` when a node autoscaler needs longer to add a node.
 
 Disaggregated network probes check FoundationDB coordinators and, with
 `--storage-endpoint`, an object store's TCP endpoint. Check application
