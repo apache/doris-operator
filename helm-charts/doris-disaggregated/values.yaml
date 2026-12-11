@@ -66,9 +66,12 @@ feSpec:
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
-  # the electionNumber denotes the FE followers number.
+  # the electionNumber denotes the FE followers number, the other FEs (replicas - electionNumber) are observers.
+  # It must not exceed replicas: when replicas is smaller, the operator raises the FE replicas to electionNumber.
+  # For a single FE, such as a test cluster, set both electionNumber and replicas to 1.
+  # Choose it when the cluster is created; changing it later does not change the role of FEs that already joined.
   electionNumber: 3
-  # the number of fe, the number contains the number of follower and observer.
+  # the number of fe, the number contains the number of follower and observer. Not less than electionNumber.
   replicas: 3
   image:
     repository: apache/doris

@@ -47,6 +47,13 @@ const (
 	stopBEGraceCommand = "/opt/apache-doris/be/bin/stop_be.sh"
 	stopBEGraceArg     = "--grace"
 
+	// stopBEGraceOutputPath keeps the output of the background stop_be.sh --grace.
+	stopBEGraceOutputPath = gracefulRuntimeMountPath + "/stop_be.out"
+
+	// stopBEGraceEarlyExitSeconds is how long the drain trigger waits for
+	// stop_be.sh --grace to fail early, for example because the BE is not running.
+	stopBEGraceEarlyExitSeconds = 2
+
 	// execTimeout is the timeout for the exec call itself (not the drain).
 	execTimeout = 30 * time.Second
 
@@ -80,6 +87,41 @@ const (
 var execInPod = k8s.ExecInPod
 
 var errBackendNotFound = errors.New("backend not found")
+
+// startBEGraceScript starts stop_be.sh --grace in the background and returns
+// without waiting for the drain, which usually takes longer than any exec
+// timeout; handleWaitDrain watches the container instead. The background
+// process appends to a file, so the exec stream closes when the script exits,
+// and it ignores SIGHUP like nohup. If stop_be.sh exits within
+// earlyExitSeconds, the script returns its exit code and output, so a drain
+// that could not start is still reported.
+func startBEGraceScript(command, outputPath string, earlyExitSeconds int) string {
+	return fmt.Sprintf(`out=%[2]s
+if ! (: >"$out") 2>/dev/null; then out=/dev/null; fi
+trap '' HUP
+%[1]s %[3]s >>"$out" 2>&1 </dev/null &
+pid=$!
+sleep %[4]d
+if kill -0 "$pid" 2>/dev/null; then
+  cat "$out"
+  exit 0
+fi
+wait "$pid"
+rc=$?
+cat "$out"
+exit "$rc"
+`, command, outputPath, stopBEGraceArg, earlyExitSeconds)
+}
+
+// execOutputSummary returns the end of an exec's output for an event message.
+func execOutputSummary(stdout, stderr string) string {
+	const maxRunes = 256
+	out := []rune(strings.TrimSpace(strings.TrimSpace(stdout) + "\n" + strings.TrimSpace(stderr)))
+	if len(out) > maxRunes {
+		return "..." + string(out[len(out)-maxRunes:])
+	}
+	return string(out)
+}
 
 // gracefulRolloutReconcile is the entry point for graceful two-phase restart/shutdown.
 // It returns true if the caller should skip normal StatefulSet apply (because graceful action is in progress).
@@ -377,44 +419,62 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 	ga.StartedAt = now
 	ga.DeadlineAt = metav1.NewTime(now.Add(time.Duration(drainTimeout) * time.Second))
 
-	// Write the terminating sentinel first, so a kubelet-triggered restart inside the same
-	// terminating pod exits before starting a new BE generation.
 	if !ga.DrainTriggered {
-		sentinelStdout, sentinelStderr, sentinelErr := execInPod(ctx, restConfig,
-			cluster.Namespace, ga.CurrentPod, beMainContainerName,
-			[]string{"sh", "-c", fmt.Sprintf("mkdir -p %s && touch %s", gracefulRuntimeMountPath, beTerminatingSentinelPath)},
-			execTimeout)
-		if sentinelErr != nil {
-			klog.Warningf("handleTriggerDrain: failed to write terminating sentinel on pod %s uid=%s containerID=%s: %v, stdout=%s, stderr=%s",
-				ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, sentinelErr, sentinelStdout, sentinelStderr)
-		} else {
-			ga.SentinelWritten = true
-			klog.Infof("handleTriggerDrain: wrote terminating sentinel on pod %s uid=%s containerID=%s path=%s",
-				ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, beTerminatingSentinelPath)
-		}
-
-		klog.Infof("handleTriggerDrain: executing stop_be.sh --grace on pod %s uid=%s containerID=%s oldStartTime=%s oldEpoch=%s sentinelWritten=%t",
-			ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, ga.InitialBackendStartTime, ga.InitialBackendEpoch, ga.SentinelWritten)
-		stdout, stderr, execErr := execInPod(ctx, restConfig,
-			cluster.Namespace, ga.CurrentPod, beMainContainerName,
-			[]string{stopBEGraceCommand, stopBEGraceArg},
-			execTimeout)
-
-		if execErr != nil {
-			klog.Warningf("handleTriggerDrain: exec failed on pod %s uid=%s containerID=%s: %v, stdout=%s, stderr=%s",
-				ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, execErr, stdout, stderr)
-			dcgs.K8srecorder.Eventf(cluster, string(sc.EventWarning), string(sc.GracefulDrainExecFailed),
-				"Failed to exec stop_be.sh --grace on pod %s: %v", ga.CurrentPod, execErr)
-			// Even if exec fails, proceed to WaitDrain to handle timeout or already-exiting BE.
-		}
-		ga.DrainTriggered = true
-		ga.LastMessage = fmt.Sprintf("Drain triggered on pod %s", ga.CurrentPod)
-		dcgs.K8srecorder.Eventf(cluster, string(sc.EventNormal), string(sc.GracefulDrainStarted),
-			"Triggered graceful drain on pod %s", ga.CurrentPod)
+		dcgs.triggerDrain(ctx, restConfig, cluster, ga)
 	}
 
 	ga.Phase = dv1.GracefulPhaseWaitDrain
 	return nil
+}
+
+// triggerDrain writes the terminating sentinel and starts stop_be.sh --grace on
+// the current pod without waiting for the drain.
+func (dcgs *DisaggregatedComputeGroupsController) triggerDrain(
+	ctx context.Context,
+	restConfig *rest.Config,
+	cluster *dv1.DorisDisaggregatedCluster,
+	ga *dv1.GracefulAction,
+) {
+	// Write the terminating sentinel first, so a kubelet-triggered restart inside the same
+	// terminating pod exits before starting a new BE generation.
+	sentinelStdout, sentinelStderr, sentinelErr := execInPod(ctx, restConfig,
+		cluster.Namespace, ga.CurrentPod, beMainContainerName,
+		[]string{"sh", "-c", fmt.Sprintf("mkdir -p %s && touch %s", gracefulRuntimeMountPath, beTerminatingSentinelPath)},
+		execTimeout)
+	if sentinelErr != nil {
+		klog.Warningf("handleTriggerDrain: failed to write terminating sentinel on pod %s uid=%s containerID=%s: %v, stdout=%s, stderr=%s",
+			ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, sentinelErr, sentinelStdout, sentinelStderr)
+	} else {
+		ga.SentinelWritten = true
+		klog.Infof("handleTriggerDrain: wrote terminating sentinel on pod %s uid=%s containerID=%s path=%s",
+			ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, beTerminatingSentinelPath)
+	}
+
+	klog.Infof("handleTriggerDrain: starting stop_be.sh --grace in the background on pod %s uid=%s containerID=%s oldStartTime=%s oldEpoch=%s sentinelWritten=%t",
+		ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, ga.InitialBackendStartTime, ga.InitialBackendEpoch, ga.SentinelWritten)
+	// Do not wait for the drain inside the exec: the drain outlasts execTimeout,
+	// and a blocked reconcile cannot delete other drained pods in time.
+	stdout, stderr, execErr := execInPod(ctx, restConfig,
+		cluster.Namespace, ga.CurrentPod, beMainContainerName,
+		[]string{"sh", "-c", startBEGraceScript(stopBEGraceCommand, stopBEGraceOutputPath, stopBEGraceEarlyExitSeconds)},
+		execTimeout)
+	if execErr != nil {
+		klog.Warningf("handleTriggerDrain: failed to start stop_be.sh --grace on pod %s uid=%s containerID=%s: %v, stdout=%s, stderr=%s",
+			ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, execErr, stdout, stderr)
+		msg := fmt.Sprintf("Failed to start stop_be.sh --grace on pod %s: %v", ga.CurrentPod, execErr)
+		if out := execOutputSummary(stdout, stderr); out != "" {
+			msg += ": " + out
+		}
+		dcgs.K8srecorder.Event(cluster, string(sc.EventWarning), string(sc.GracefulDrainExecFailed), msg)
+		// Even if exec fails, proceed to WaitDrain to handle timeout or already-exiting BE.
+	} else {
+		klog.Infof("handleTriggerDrain: stop_be.sh --grace started on pod %s uid=%s: %s",
+			ga.CurrentPod, ga.InitialPodUID, strings.TrimSpace(stdout))
+	}
+	ga.DrainTriggered = true
+	ga.LastMessage = fmt.Sprintf("Drain triggered on pod %s", ga.CurrentPod)
+	dcgs.K8srecorder.Eventf(cluster, string(sc.EventNormal), string(sc.GracefulDrainStarted),
+		"Triggered graceful drain on pod %s", ga.CurrentPod)
 }
 
 // handleWaitDrain waits for the BE container to exit or the drain timeout.

@@ -110,7 +110,7 @@ type FeSpec struct {
 	// +optional
 	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
 
-	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
+	//the number of fe in election. electionNumber <= replicas, left as observers. default value=1
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
 	CommonSpec `json:",inline"`
