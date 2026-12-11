@@ -37,7 +37,7 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 		be.addFeAntiAffinity(&podTemplateSpec)
 	}
 
-	be.addTerminationGracePeriodSeconds(dcr, &podTemplateSpec)
+	resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config)
 
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
@@ -144,10 +144,4 @@ func (be *Controller) beContainer(dcr *v1.DorisCluster) corev1.Container {
 	}
 
 	return c
-}
-
-// Only configure the TerminationGracePeriodSeconds when grace_shutdown_wait_seconds configured in be.conf
-func (be *Controller) addTerminationGracePeriodSeconds(dcr *v1.DorisCluster, tplSpec *corev1.PodTemplateSpec) {
-	config, _ := be.GetConfig(context.Background(), &dcr.Spec.BeSpec.ConfigMapInfo, dcr.Namespace, v1.Component_BE)
-	resource.AddTerminationGracePeriodSeconds(tplSpec, config, resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS)
 }
