@@ -68,6 +68,38 @@ func TestAPIReasonNamesTheCauseOfAForbiddenRequest(t *testing.T) {
 	}
 }
 
+func statusError(code int32, reason metav1.StatusReason, message string) error {
+	return &apierrors.StatusError{ErrStatus: metav1.Status{Status: metav1.StatusFailure, Code: code, Reason: reason, Message: message}}
+}
+
+// Webhooks and policies write their own messages, and so can anything else
+// that rejects a request: only names in the expected forms are printed.
+func TestAPIReasonPrintsOnlyWellFormedNames(t *testing.T) {
+	const secret = "DB_PASSWORD=hunter2"
+	for _, tc := range []struct {
+		err  error
+		want string
+	}{
+		{statusError(400, "", `admission webhook "deny.example.com" denied the request: exceeded quota: env `+secret), `HTTP 400: denied by admission webhook "deny.example.com"`},
+		{statusError(403, metav1.StatusReasonForbidden, `admission webhook "validate.kyverno.svc-fail" denied the request: violates PodSecurity "restricted:latest": `+secret),
+			`Forbidden: denied by admission webhook "validate.kyverno.svc-fail"`},
+		{statusError(422, metav1.StatusReasonInvalid, `pods "p" is forbidden: ValidatingAdmissionPolicy 'deny-bare-pods' with binding 'deny-bare-pods' denied request: `+secret),
+			`Invalid: denied by ValidatingAdmissionPolicy "deny-bare-pods"`},
+		{statusError(400, "", `admission webhook "`+secret+`" denied the request`), "HTTP 400"},
+		{statusError(500, "", "etcd "+secret), "HTTP 500"},
+		{forbidden("exceeded quota: env " + secret + " is not allowed"), "Forbidden"},
+		{forbidden("failed quota: " + secret + ": must specify limits.cpu"), "Forbidden"},
+		{forbidden(`violates PodSecurity "` + secret + `": runAsNonRoot != true (pod must set runAsNonRoot)`), "Forbidden"},
+		{forbidden(`violates PodSecurity "restricted:latest": ` + secret + ` (pod must not)`), "Forbidden"},
+		{forbidden(`violates PodSecurity "restricted:latest": runAsUser=0`), `Forbidden: violates Pod Security "restricted:latest": runAsUser=0`},
+	} {
+		got := apiReason(tc.err)
+		if got != tc.want || strings.Contains(got, "hunter2") || strings.Contains(got, "DB_PASSWORD") {
+			t.Errorf("apiReason(%q) = %q, want %q", tc.err, got, tc.want)
+		}
+	}
+}
+
 // identityError wraps a probe failure the way ReadImageIdentity and the
 // Operator's identity preparation do.
 func identityError(previous bool, cause error) error {

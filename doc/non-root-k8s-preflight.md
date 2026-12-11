@@ -88,17 +88,19 @@ probe keeps waiting for it. Raise `--timeout` when a node autoscaler needs
 longer to add a node, and lower `--probe-concurrency` when the nodes cannot
 fit several probe Pods.
 
-A Forbidden result names its cause when the API server reports it in a
-known form: the Pod Security level and the controls that a Pod violates, the
-ResourceQuota and the resources that it limits, or the permission that the
-CLI user lacks. The details, which can quote Pod fields and amounts, are
-left out. Where Pod Security enforces `restricted`, the image identity probe
-needs Pod-level `runAsNonRoot: true` or an explicit UID/GID, and a root image
-cannot run at all. An identity probe that Pod Security rejects, or that the
-kubelet does not start because of `runAsNonRoot`, is BLOCKED: the Operator's
-own probe fails the same way. To migrate from a root image in such a
-namespace, declare the previous identity in `volumePermissionMigration.source`
-with mode `VerifyOnly`.
+A rejected request names its cause when the API server reports it in a known
+form: the Pod Security level and the controls that a Pod violates, the
+ResourceQuota and the resources that it limits, the permission that the CLI
+user lacks, or the admission webhook or ValidatingAdmissionPolicy that
+denied it. The details, which can quote Pod fields, amounts, or a webhook's
+own text, are left out. Probe Pods have no owner, so a policy that rejects
+Pods without one rejects every probe. Where Pod Security enforces
+`restricted`, the image identity probe needs Pod-level `runAsNonRoot: true`
+or an explicit UID/GID, and a root image cannot run at all. An identity
+probe that Pod Security rejects, or that the kubelet does not start because
+of `runAsNonRoot`, is BLOCKED: the Operator's own probe fails the same way.
+To migrate from a root image in such a namespace, declare the previous
+identity in `volumePermissionMigration.source` with mode `VerifyOnly`.
 
 Disaggregated network probes check FoundationDB coordinators and, with
 `--storage-endpoint`, an object store's TCP endpoint. Check application

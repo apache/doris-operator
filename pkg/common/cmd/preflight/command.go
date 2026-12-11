@@ -472,10 +472,15 @@ func apiReason(err error) string {
 		return "the API server does not serve this kind; install the matching Doris CRDs"
 	}
 	reason := apierrors.ReasonForError(err)
-	if reason == "" || reason == "Unknown" {
-		return "transport or client error"
-	}
 	result := string(reason)
+	if reason == "" || reason == "Unknown" {
+		var status apierrors.APIStatus
+		if !errors.As(err, &status) || status.Status().Code < 400 {
+			return "transport or client error"
+		}
+		// An admission webhook can deny a request without a reason.
+		result = fmt.Sprintf("HTTP %d", status.Status().Code)
+	}
 	if status, ok := err.(apierrors.APIStatus); ok && status.Status().Details != nil {
 		var causes []string
 		for _, cause := range status.Status().Details.Causes {
@@ -488,7 +493,7 @@ func apiReason(err error) string {
 			result += ": " + strings.Join(slices.Compact(causes), ", ")
 		}
 	}
-	if cause := forbiddenCause(err); cause != "" {
+	if cause := rejectionCause(err); cause != "" {
 		result += ": " + cause
 	}
 	return result

@@ -27,6 +27,7 @@ import (
 	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -211,6 +212,38 @@ func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
 		if got := apiReason(err); got != tc.want {
 			t.Errorf("%s: apiReason = %q, want %q (%v)", tc.namespace, got, tc.want, err)
 		}
+	}
+
+	// A policy that rejects Pods without an owner, as some clusters have:
+	// every probe Pod is such a Pod.
+	createNamespace(t, api, "owned", map[string]string{"pods": "owned"})
+	policy := &admissionregistrationv1.ValidatingAdmissionPolicy{ObjectMeta: metav1.ObjectMeta{Name: "deny-bare-pods"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicySpec{
+			FailurePolicy: ptr.To(admissionregistrationv1.Fail),
+			MatchConstraints: &admissionregistrationv1.MatchResources{ResourceRules: []admissionregistrationv1.NamedRuleWithOperations{{
+				RuleWithOperations: admissionregistrationv1.RuleWithOperations{Operations: []admissionregistrationv1.OperationType{admissionregistrationv1.Create},
+					Rule: admissionregistrationv1.Rule{APIGroups: []string{""}, APIVersions: []string{"v1"}, Resources: []string{"pods"}}}}}},
+			Validations: []admissionregistrationv1.Validation{{Expression: "has(object.metadata.ownerReferences)", Message: "secret-ish policy text"}},
+		}}
+	binding := &admissionregistrationv1.ValidatingAdmissionPolicyBinding{ObjectMeta: metav1.ObjectMeta{Name: "deny-bare-pods"},
+		Spec: admissionregistrationv1.ValidatingAdmissionPolicyBindingSpec{PolicyName: policy.Name,
+			ValidationActions: []admissionregistrationv1.ValidationAction{admissionregistrationv1.Deny},
+			MatchResources:    &admissionregistrationv1.MatchResources{NamespaceSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"pods": "owned"}}}}}
+	if err := api.Create(ctx, policy); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Create(ctx, binding); err != nil {
+		t.Fatal(err)
+	}
+	// The API server loads a new policy within a few seconds.
+	var denied error
+	for deadline := time.Now().Add(30 * time.Second); denied == nil && time.Now().Before(deadline); time.Sleep(200 * time.Millisecond) {
+		pod := probe("owned")
+		pod.GenerateName, pod.Name = "probe-", ""
+		denied = api.Create(ctx, pod)
+	}
+	if got := apiReason(denied); got != `Invalid: denied by ValidatingAdmissionPolicy "deny-bare-pods"` {
+		t.Errorf("policy: apiReason = %q (%v)", got, denied)
 	}
 
 	// render previews a manifest with live probes, as --probe does.

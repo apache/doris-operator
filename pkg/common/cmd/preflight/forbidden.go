@@ -25,17 +25,30 @@ import (
 	"strings"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 )
 
-// forbiddenCause names the cause of a Forbidden API error when the message
-// has a known form: Pod Security, a ResourceQuota or RBAC. It keeps names
-// and drops the details, which can quote Pod fields and amounts.
-func forbiddenCause(err error) string {
+// rejectionCause names the cause of a rejected request when the message has
+// a known form: an admission webhook or policy, Pod Security, a
+// ResourceQuota or RBAC. It keeps names and drops the details, which can
+// quote Pod fields, amounts or text that a webhook chose.
+func rejectionCause(err error) string {
 	var status apierrors.APIStatus
-	if !apierrors.IsForbidden(err) || !errors.As(err, &status) {
+	if !errors.As(err, &status) {
 		return ""
 	}
 	message := status.Status().Message
+	// A webhook or policy writes its own message, which can contain the
+	// phrases below: name it and stop.
+	if match := webhookDenial.FindStringSubmatch(message); match != nil {
+		return named("denied by admission webhook %q", match[1])
+	}
+	if match := policyDenial.FindStringSubmatch(message); match != nil {
+		return named("denied by ValidatingAdmissionPolicy %q", match[1])
+	}
+	if !apierrors.IsForbidden(err) || strings.Contains(message, "admission webhook ") || strings.Contains(message, "ValidatingAdmissionPolicy ") {
+		return ""
+	}
 	if level, controls, ok := podSecurityViolation(message); ok {
 		return fmt.Sprintf("violates Pod Security %q: %s", level, strings.Join(controls, ", "))
 	}
@@ -49,9 +62,22 @@ func forbiddenCause(err error) string {
 }
 
 var (
-	rbacDenial   = regexp.MustCompile(`cannot ([a-z]+) resource "([a-z0-9./-]+)"`)
-	resourceName = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9./-]*$`)
+	webhookDenial      = regexp.MustCompile(`admission webhook "([^"]+)" denied the request`)
+	policyDenial       = regexp.MustCompile(`ValidatingAdmissionPolicy '([^']+)' with binding '[^']*' denied request`)
+	rbacDenial         = regexp.MustCompile(`cannot ([a-z]+) resource "([a-z0-9./-]+)" in API group "`)
+	resourceName       = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9./-]*$`)
+	podSecurityLevel   = regexp.MustCompile(`^(privileged|baseline|restricted):(latest|v[0-9]+\.[0-9]+)$`)
+	podSecurityControl = regexp.MustCompile(`^[A-Za-z][A-Za-z ]{0,62}( != (true|false)|=0)?$`)
 )
+
+// named formats a cause around an object name, or returns "" when the text
+// is not a valid object name.
+func named(format, name string) string {
+	if len(validation.IsDNS1123Subdomain(name)) != 0 {
+		return ""
+	}
+	return fmt.Sprintf(format, name)
+}
 
 // podSecurityViolation returns the level that Pod Security enforces and the
 // controls that the Pod violates. The server writes each control with its
@@ -62,7 +88,9 @@ func podSecurityViolation(message string) (level string, controls []string, ok b
 	if !found {
 		return "", nil, false
 	}
-	level, rest, _ = strings.Cut(rest, `": `)
+	if level, rest, found = strings.Cut(rest, `": `); !found || !podSecurityLevel.MatchString(level) {
+		return "", nil, false
+	}
 	var names strings.Builder
 	depth, quoted, escaped := 0, false, false
 	for _, r := range rest {
@@ -85,7 +113,10 @@ func podSecurityViolation(message string) (level string, controls []string, ok b
 		}
 	}
 	for _, control := range strings.Split(names.String(), ",") {
-		if control = strings.TrimSpace(control); control != "" && !slices.Contains(controls, control) {
+		if control = strings.TrimSpace(control); !podSecurityControl.MatchString(control) {
+			return "", nil, false
+		}
+		if !slices.Contains(controls, control) {
 			controls = append(controls, control)
 		}
 	}
@@ -98,25 +129,37 @@ func podSecurityViolation(message string) (level string, controls []string, ok b
 // limits.memory for: a". Earlier servers wrote "must specify
 // limits.cpu,limits.memory".
 func quotaRejection(message string) string {
+	var quota, format string
 	var names []string
 	if _, rest, found := strings.Cut(message, "exceeded quota: "); found {
-		quota, rest, _ := strings.Cut(rest, ", requested: ")
-		requested, _, _ := strings.Cut(rest, ", used: ")
+		var requested string
+		if quota, requested, found = strings.Cut(rest, ", requested: "); !found {
+			return ""
+		}
+		requested, _, _ = strings.Cut(requested, ", used: ")
 		for _, item := range strings.Split(requested, ",") {
 			name, _, _ := strings.Cut(item, "=")
 			names = append(names, name)
 		}
-		return fmt.Sprintf("exceeded ResourceQuota %s: %s", quota, resourceNames(names))
-	}
-	if _, rest, found := strings.Cut(message, "failed quota: "); found {
-		quota, rest, _ := strings.Cut(rest, ": must specify ")
-		for _, part := range strings.Split(rest, ";") {
+		format = "exceeded ResourceQuota %s: %s"
+	} else if _, rest, found := strings.Cut(message, "failed quota: "); found {
+		var missing string
+		if quota, missing, found = strings.Cut(rest, ": must specify "); !found {
+			return ""
+		}
+		for _, part := range strings.Split(missing, ";") {
 			list, _, _ := strings.Cut(part, " for:")
 			names = append(names, strings.Split(list, ",")...)
 		}
-		return fmt.Sprintf("ResourceQuota %s requires %s", quota, resourceNames(names))
+		format = "ResourceQuota %s requires %s"
+	} else {
+		return ""
 	}
-	return ""
+	resources := resourceNames(names)
+	if resources == "" || len(validation.IsDNS1123Subdomain(quota)) != 0 {
+		return ""
+	}
+	return fmt.Sprintf(format, quota, resources)
 }
 
 func resourceNames(names []string) string {
