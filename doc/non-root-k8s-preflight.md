@@ -85,8 +85,11 @@ and `PENDING` identifies missing evidence. For an existing cluster, a
 `cluster status` advice repeats a `Reconciled=False` or a
 `VolumePermissionMigration=True` condition that the Operator reports. See
 [Status conditions](non-root-runtime.md#status-conditions). `-o json` emits
-structured results. An unknown Operator tag or digest, unresolved image identity,
-or unverified existing PVC contents can leave a check pending. Use
+structured results. An unknown Operator release, unresolved image identity,
+or unverified existing PVC contents can leave a check pending. Preflight
+reads the Operator release from the image tag, also when the image is
+pinned as `name:tag@sha256:...`; a reference with only a digest leaves the
+release unknown. Use
 `--require-verified` to return a nonzero exit status for pending results
 as well as blockers.
 

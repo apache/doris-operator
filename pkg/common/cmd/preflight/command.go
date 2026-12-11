@@ -308,6 +308,10 @@ func checkOperator(ctx context.Context, api client.Client, namespace string, res
 	}
 	c := candidates[0]
 	name, tag := splitImageTag(c.image)
+	if tag == "" && strings.Contains(c.image, "@") {
+		results.add(pending, "operator", "%s/%s pins its image by digest without a tag, so its release is unknown; verify that it implements the requested CRD fields and template behavior, or keep the release tag in the reference (name:tag@sha256:...)", namespace, c.name)
+		return false
+	}
 	official := strings.HasSuffix(name, "/apache/doris") || name == "apache/doris" ||
 		strings.HasSuffix(name, "/apache/doris-operator") || name == "apache/doris-operator"
 	if official && (strings.HasPrefix(tag, "operator-") || strings.HasSuffix(name, "doris-operator")) {
@@ -326,10 +330,11 @@ func checkOperator(ctx context.Context, api client.Client, namespace string, res
 	return false
 }
 
+// splitImageTag returns the repository and the tag of an image reference. A
+// reference pinned by digest keeps its tag: "name:tag@sha256:..." names the
+// release in the tag, and the runtime pulls the digest.
 func splitImageTag(ref string) (repository, tag string) {
-	if name, _, pinned := strings.Cut(ref, "@"); pinned {
-		return name, ""
-	}
+	ref, _, _ = strings.Cut(ref, "@")
 	colon := strings.LastIndex(ref, ":")
 	if colon <= strings.LastIndex(ref, "/") {
 		return ref, ""

@@ -64,6 +64,35 @@ func TestOperatorCapabilityEvidence(t *testing.T) {
 	}
 }
 
+func TestOperatorReleaseOfDigestPinnedImage(t *testing.T) {
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		image, status, message string
+		old                    bool
+	}{
+		{"apache/doris:operator-26.0.1" + digest, advice, "test/doris-operator declares release 26.0.1", true},
+		{"registry.example:5000/apache/doris-operator:26.0.1" + digest, advice, "declares release 26.0.1", true},
+		{"docker.io/apache/doris:operator-26.0.2" + digest, passed, "test/doris-operator has rolled out Apache Doris Operator 26.0.2", false},
+		{"apache/doris" + digest, pending, "test/doris-operator pins its image by digest without a tag, so its release is unknown", false},
+	} {
+		deployment := &appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: "doris-operator", Namespace: "test"},
+			Status: appsv1.DeploymentStatus{ObservedGeneration: 10, UpdatedReplicas: 1, ReadyReplicas: 1}}
+		deployment.Spec.Template.Spec.Containers = []corev1.Container{{Name: "operator", Image: tc.image}}
+		var result report
+		old := checkOperator(context.Background(), fake.NewClientBuilder().WithObjects(deployment).Build(), "test", &result)
+		if old != tc.old || len(result) != 1 || result[0].Status != tc.status || !strings.Contains(result[0].Message, tc.message) {
+			t.Errorf("%s: old=%v %+v", tc.image, old, result)
+		}
+	}
+	// The BE startup check of the 4.1.5 image rejects nofile=unlimited.
+	c := component{template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "be", Image: "apache/doris:be-4.1.5" + digest}}}}}
+	var nodes report
+	nodes.checkBENodeSettings(c, "node", nodeSettings{mapCount: operatorresource.MinBEMapCount, nofile: "unlimited"}, false, "admin")
+	if len(nodes) != 1 || nodes[0].Status != blocked {
+		t.Fatalf("a digest-pinned 4.1.5 BE image was not recognized: %+v", nodes)
+	}
+}
+
 func TestProbeIdentityResourcesAndStorageAnnotations(t *testing.T) {
 	c := component{template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
 		SecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(10001))},
