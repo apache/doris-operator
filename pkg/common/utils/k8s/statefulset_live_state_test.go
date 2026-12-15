@@ -185,3 +185,42 @@ func TestStatefulSetApplyReturnsImmutableFieldError(t *testing.T) {
 		t.Fatalf("immutable change was silently ignored: %v", err)
 	}
 }
+
+func TestAdoptExistingPodLabelsWithoutRollout(t *testing.T) {
+	ctx := context.Background()
+	live := liveSTS()
+	live.Spec.Template.Labels["team"] = "data"
+	live.Spec.Template.Labels["external"] = "keep"
+	c := fake.NewClientBuilder().WithObjects(live).Build()
+	desired := liveSTS()
+	desired.Spec.Template.Labels["team"] = "data"
+	resource.TrackPodLabels(desired)
+	equal := func(n, o *appsv1.StatefulSet) bool {
+		return resource.StatefulsetDeepEqualWithKey(n, o, dv1.DisaggregatedSpecHashValueAnnotation, false)
+	}
+	if !equal(desired, live) {
+		t.Fatal("tracking an existing label must not start a rollout")
+	}
+	if err := k8s.ApplyStatefulSet(ctx, c, desired, equal); err != nil {
+		t.Fatal(err)
+	}
+	got := &appsv1.StatefulSet{}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(live), got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Annotations[resource.ManagedPodLabelKeys] != "team" || !equal(desired, got) {
+		t.Fatalf("failed to adopt label: %v", got.Annotations)
+	}
+	if equal(liveSTS(), got) {
+		t.Fatal("removing a managed label must change the desired template")
+	}
+	if err := k8s.ApplyStatefulSet(ctx, c, liveSTS(), equal); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Get(ctx, client.ObjectKeyFromObject(live), got); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := got.Spec.Template.Labels["team"]; ok || got.Spec.Template.Labels["external"] != "keep" || !equal(liveSTS(), got) {
+		t.Fatalf("unexpected labels after removal: %v", got.Spec.Template.Labels)
+	}
+}

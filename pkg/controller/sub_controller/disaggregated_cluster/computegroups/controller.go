@@ -260,6 +260,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	if err := k8s.ValidateResourceOwner(cluster, &est); err != nil {
 		return nil, err
 	}
+	if err := sc.PreserveLegacyPodSelector(st, &est); err != nil {
+		return nil, err
+	}
 
 	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
 		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases for operator-managed PVCs are supported; other persistent volume changes require recreating the compute group", cg.UniqueId)

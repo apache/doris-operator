@@ -426,7 +426,7 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 		}
 	} else { // use ip
 		podMap := make(map[string]string) // key is pod ip, value is pod name
-		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.getFEPodLabels(cluster))
+		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.newFEPodsSelector(cluster.Name))
 		if err != nil {
 			klog.Errorf("dropFEFromSQLClient failed, GetPods err:%s", err)
 			return nil

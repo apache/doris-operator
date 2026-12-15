@@ -89,6 +89,7 @@ func (dcgs *DisaggregatedComputeGroupsController) newStatefulset(ddc *dv1.DorisD
 	}()
 	var err error
 	st.Spec.Template, err = dcgs.newPodTemplateSpec(ddc, matchLabels, cvs, cg)
+	resource.TrackPodLabels(st)
 	return st, err
 }
 
@@ -104,12 +105,8 @@ func (dcgs *DisaggregatedComputeGroupsController) newPodTemplateSpec(ddc *dv1.Do
 		// Legacy builders cannot return errors. Keep their default on invalid input.
 		pts.Spec.TerminationGracePeriodSeconds = ptr.To(resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS)
 	}
-	//pod template metadata.
-	func() {
-		l := (resource.Labels)(selector)
-		l.AddLabel(pts.Labels)
-		pts.Labels = l
-	}()
+	// Keep user labels out of the immutable StatefulSet selector.
+	pts.Labels = resource.NewLabels(pts.Labels, selector)
 
 	c := dcgs.NewCGContainer(ddc, cvs, cg)
 	pts.Spec.Containers = append(pts.Spec.Containers, c)

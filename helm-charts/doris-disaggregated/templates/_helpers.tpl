@@ -72,8 +72,8 @@ be config part
 {{- end }}
 
 {{/* MS, FE and compute group fields all sit four spaces below the root. */}}
-{{- define "doris-disaggregated.scheduling" -}}
-{{- range $key, $value := pick . "nodeSelector" "tolerations" "affinity" }}
+{{- define "doris-disaggregated.podFields" -}}
+{{- range $key, $value := pick . "labels" "nodeSelector" "tolerations" "affinity" }}
   {{- if $value }}
     {{- toYaml (dict $key $value) | nindent 4 }}
   {{- end }}

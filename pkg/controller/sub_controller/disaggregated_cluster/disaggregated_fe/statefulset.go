@@ -78,22 +78,15 @@ func (dfc *DisaggregatedFEController) NewStatefulset(ddc *v1.DorisDisaggregatedC
 		st.Spec.Template = pts
 	}()
 
+	resource.TrackPodLabels(st)
 	return st
-}
-
-func (dfc *DisaggregatedFEController) getFEPodLabels(ddc *v1.DorisDisaggregatedCluster) resource.Labels {
-	selector := dfc.newFEPodsSelector(ddc.Name)
-	labels := (resource.Labels)(selector)
-	labels.AddLabel(ddc.Spec.FeSpec.Labels)
-	return labels
 }
 
 func (dfc *DisaggregatedFEController) NewPodTemplateSpec(ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) corev1.PodTemplateSpec {
 	pts := resource.NewPodTemplateSpecWithCommonSpec(false, &ddc.Spec.FeSpec.CommonSpec, v1.DisaggregatedFE)
 	resource.AddTerminationGracePeriodSeconds(&pts, confMap, resource.DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS)
 	//pod template metadata.
-	labels := dfc.getFEPodLabels(ddc)
-	pts.Labels = labels
+	pts.Labels = resource.NewLabels(pts.Labels, dfc.newFEPodsSelector(ddc.Name))
 	c := dfc.NewFEContainer(ddc, confMap)
 	pts.Spec.Containers = append(pts.Spec.Containers, c)
 	vs, _, _ := dfc.BuildVolumesVolumeMountsAndPVCs(confMap, v1.DisaggregatedFE, &ddc.Spec.FeSpec.CommonSpec)
@@ -117,7 +110,7 @@ func (dfc *DisaggregatedFEController) NewPodTemplateSpec(ddc *v1.DorisDisaggrega
 		pts.Spec.Volumes = append(pts.Spec.Volumes, secretVolumes...)
 	}
 
-	pts.Spec.Affinity = dfc.ConstructDefaultAffinity(v1.DorisDisaggregatedClusterName, labels[v1.DorisDisaggregatedClusterName], ddc.Spec.FeSpec.Affinity)
+	pts.Spec.Affinity = dfc.ConstructDefaultAffinity(v1.DorisDisaggregatedClusterName, ddc.Name, ddc.Spec.FeSpec.Affinity)
 
 	return pts
 }

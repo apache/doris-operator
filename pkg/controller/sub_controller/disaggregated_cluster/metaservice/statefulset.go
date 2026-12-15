@@ -79,17 +79,14 @@ func (dms *DisaggregatedMSController) newStatefulset(ddc *v1.DorisDisaggregatedC
 		st.Spec.VolumeClaimTemplates = vcts
 	}()
 
+	resource.TrackPodLabels(st)
 	return st
 }
 
 func (dms *DisaggregatedMSController) NewPodTemplateSpec(ddc *v1.DorisDisaggregatedCluster, selector map[string]string, confMap map[string]interface{}, fdbEndpoint string) corev1.PodTemplateSpec {
 	pts := resource.NewPodTemplateSpecWithCommonSpec(false, &ddc.Spec.MetaService.CommonSpec, v1.DisaggregatedMS)
-	//pod template metadata.
-	func() {
-		l := (resource.Labels)(selector)
-		l.AddLabel(pts.Labels)
-		pts.Labels = l
-	}()
+	// Keep user labels out of the immutable StatefulSet selector.
+	pts.Labels = resource.NewLabels(pts.Labels, selector)
 
 	c := dms.NewMSContainer(ddc, confMap, fdbEndpoint)
 	pts.Spec.Containers = append(pts.Spec.Containers, c)
