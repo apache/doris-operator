@@ -998,7 +998,7 @@ int32
 </em>
 </td>
 <td>
-<p>the number of fe in election. electionNumber &lt;= replicas, left as observers. default value=3</p>
+<p>the number of fe in election. electionNumber &lt;= replicas, left as observers. default value=1</p>
 </td>
 </tr>
 <tr>

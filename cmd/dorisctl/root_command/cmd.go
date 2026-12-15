@@ -20,6 +20,7 @@ import (
 	"io"
 
 	"github.com/apache/doris-operator/pkg/common/cmd/get"
+	"github.com/apache/doris-operator/pkg/common/cmd/preflight"
 	"github.com/apache/doris-operator/pkg/common/cmd/templates"
 	cmdutil "github.com/apache/doris-operator/pkg/common/cmd/util"
 	"github.com/spf13/cobra"
@@ -33,6 +34,7 @@ func NewDorisctlCommand(out io.Writer) (*cobra.Command, error) {
         dorisctl controls the doris cluster manager.
         `),
 	}
+	cmds.SetOut(out)
 
 	var dc cmdutil.DorisConfig
 
@@ -49,6 +51,7 @@ func NewDorisctlCommand(out io.Writer) (*cobra.Command, error) {
 			Message: "Basic Commands (Beginner):",
 			Commands: []*cobra.Command{
 				get.NewCmdGet("dorisctl", &dc, out),
+				preflight.NewCommand(),
 			},
 		},
 	}

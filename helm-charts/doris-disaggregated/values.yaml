@@ -28,7 +28,13 @@ adminUser: {}
 
 
 # describe the ms specification for deploying.
+# Optional cluster policy field. Leave null to use the Operator default.
+runtimeConfigPersistence: null
+
 msSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
   fdb:
     # specify the fdb cluster deployed namespace.
@@ -61,9 +67,15 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
-  # the electionNumber denotes the FE followers number.
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  # the electionNumber denotes the FE followers number, the other FEs (replicas - electionNumber) are observers.
+  # It must not exceed replicas: when replicas is smaller, the operator raises the FE replicas to electionNumber.
+  # For a single FE, such as a test cluster, set both electionNumber and replicas to 1.
+  # Choose it when the cluster is created; changing it later does not change the role of FEs that already joined.
   electionNumber: 3
-  # the number of fe, the number contains the number of follower and observer.
+  # the number of fe, the number contains the number of follower and observer. Not less than electionNumber.
   replicas: 3
   image:
     repository: apache/doris
@@ -118,7 +130,20 @@ computeGroupNames:
 - test-cg1
 
 # describe the compute group spec to deploy.
+# Optional per-group overrides keyed by uniqueId. Migration and security
+# contexts replace their entire value for that group.
+computeGroupOverrides: {}
+
 computeSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
+  # Workload Group CPU control. A root compute group runs privileged. A non-root group
+  # gets the privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
+  enableWorkloadGroup: false
+  env: []
   replicas: 2
   image:
     repository: apache/doris

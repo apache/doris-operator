@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"strconv"
 	"strings"
 
@@ -153,26 +154,23 @@ func New(mgr ctrl.Manager) *DisaggregatedMSController {
 	return &DisaggregatedMSController{
 		sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
-			K8srecorder:    mgr.GetEventRecorderFor(metaServiceController),
+			APIReader:      mgr.GetAPIReader(),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(metaServiceController)),
 			ControllerName: metaServiceController,
 		}}
 }
 
 func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Object) error {
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
-	fdbEndpoint, err := dms.resolveFDBEndpoint(ctx, ddc)
-	if err != nil {
-		dms.K8srecorder.Event(ddc, string(sc.EventWarning), string(sc.FDBAddressNotConfiged), err.Error())
-		return err
-	}
 	msSpec := ddc.Spec.MetaService
 	confMap := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
 	svc := dms.newService(ddc, confMap)
 
-	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
-	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {
+	st, err := dms.RenderStatefulSet(ctx, ddc, confMap)
+	if err != nil {
 		return err
 	}
+	sc.CheckSystemInitialization(dms.K8srecorder, ddc, st, false)
 	dms.initMSStatus(ddc)
 
 	dms.CheckSecretMountPath(ddc, ddc.Spec.MetaService.Secrets)
@@ -218,6 +216,10 @@ func (dms *DisaggregatedMSController) reconcileStatefulset(ctx context.Context, 
 		return nil, err
 	}
 
+	if err := k8s.ValidateResourceOwner(ddc, &est); err != nil {
+		return nil, err
+	}
+
 	if err := k8s.ApplyStatefulSet(ctx, dms.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
 		dms.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
@@ -255,4 +257,21 @@ func (dms *DisaggregatedMSController) initMSStatus(ddc *v1.DorisDisaggregatedClu
 	//re initial status to un available
 	ddc.Status.MetaServiceStatus.AvailableStatus = v1.UnAvailable
 	ddc.Status.MetaServiceStatus.Phase = initPhase
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*appv1.StatefulSet, error) {
+	fdbEndpoint, err := dms.resolveFDBEndpoint(ctx, ddc)
+	if err != nil {
+		dms.K8srecorder.Event(ddc, string(sc.EventWarning), string(sc.FDBAddressNotConfiged), err.Error())
+		return nil, err
+	}
+	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
+	if err := runtimeuser.Prepare(ctx, dms.K8sclient, ddc, st, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
+		return nil, err
+	}
+	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {
+		return nil, err
+	}
+	return st, nil
 }

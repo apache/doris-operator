@@ -71,6 +71,7 @@ rules:
     verbs:
       - create
       - patch
+      - update
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -141,8 +142,10 @@ rules:
     resources:
       - configmaps
     verbs:
+      - create
       - get
       - list
+      - update
       - watch
   - apiGroups:
       - ""
@@ -155,12 +158,27 @@ rules:
   - apiGroups:
       - ""
     resources:
+      - events
+    verbs:
+      - create
+      - patch
+  - apiGroups:
+      - ""
+    resources:
       - pods
     verbs:
+      - create
       - get
       - list
       - watch
       - update
+      - delete
+  - apiGroups:
+      - ""
+    resources:
+      - pods/exec
+    verbs:
+      - create
   - apiGroups:
       - ""
     resources:
@@ -376,6 +394,9 @@ spec:
             - --leader-elect
             - -namespace=doris
           image: apache/doris:operator-latest
+          # Always pulls the moving operator-latest tag again on every start. If you pin a release tag or a digest
+          # instead, use IfNotPresent, so a restarted operator can start from the image on the node while the
+          # registry is unreachable.
           imagePullPolicy: Always
           name: dorisoperator
           securityContext:

@@ -55,3 +55,4 @@ Please confirm the Doris storage-compute decoupled cluster is not used, when usi
 ```Bash
 helm uninstall doris-disaggregated
 ```
+The Pods stop gracefully after the uninstall, which can take a few minutes. Wait until they are gone before you delete the namespace, otherwise the namespace deletion waits for their termination grace periods. See [Delete a Doris Cluster](https://github.com/apache/doris-operator/blob/master/doc/operation/delete_cluster.md).

@@ -26,6 +26,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -328,7 +329,7 @@ func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s s
 			{Name: "RUNTIME_COMPONENT", Value: kind}, {Name: "RUNTIME_BASE", Value: base}, {Name: "RUNTIME_HOME", Value: home},
 			{Name: "RUNTIME_MIGRATED_REPLICAS", Value: fmt.Sprint(migratedReplicas)},
 		},
-		SecurityContext: main.SecurityContext, Resources: main.Resources,
+		SecurityContext: resource.UnprivilegedInitSecurityContext(main.SecurityContext), Resources: main.Resources,
 		VolumeMounts: []corev1.VolumeMount{
 			{Name: s.Volume, MountPath: "/runtime-store", SubPath: s.SubPath},
 			{Name: configVolume, MountPath: "/runtime-prepared"},

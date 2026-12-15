@@ -86,6 +86,12 @@ var (
 	GracefulActionCompleted         EventReason = "GracefulActionCompleted"
 	GracefulActionFailed            EventReason = "GracefulActionFailed"
 	GracefulActionDisabled          EventReason = "GracefulActionDisabled"
+	// SystemInitializationNonRoot warns that a custom systemInitialization
+	// init container runs as a non-root user.
+	SystemInitializationNonRoot EventReason = "SystemInitializationNonRoot"
+	// CNNodeRoleNotComputation warns that the CN of a DorisCluster registers
+	// as a mixed node, which can store tablets.
+	CNNodeRoleNotComputation EventReason = "CNNodeRoleNotComputation"
 )
 
 type Event struct {

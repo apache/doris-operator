@@ -49,7 +49,13 @@ dorisCluster:
   # username: cm9vdA==
   # password: dDBwLVNlY3JldA==
 
+# Optional cluster policy field. Leave null to use the Operator default.
+runtimeConfigPersistence: null
+
 feSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
   # annotations for fe pods and service
   annotations: {}
   replicas: 3
@@ -226,6 +232,14 @@ feSpec:
   serviceAccount: ""
 
 beSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
+  # Workload Group CPU control. A root BE runs privileged. A non-root BE gets the
+  # privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
+  enableWorkloadGroup: false
   # annotations for be pods and service
   annotations: {}
   replicas: 3
@@ -401,6 +415,10 @@ beSpec:
   serviceAccount: ""
 
 cnSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
+  # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
+  # enableWorkloadGroup: true  # Workload Group CPU control, as described for beSpec.
   # annotations for cn pods and service
   annotations: {}
   replicas: 3
@@ -441,6 +459,7 @@ cnSpec:
     #   heartbeat_service_port = 9050
     #   brpc_port = 8060
     #   storage_root_path = /data/doris/be/storage
+    #   # without be_node_role=computation, cn registers as a mixed node that can store tablets
     #   be_node_role=computation
     # Other config files can also be specified here
     # hdfs-site.xml: |

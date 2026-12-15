@@ -1268,10 +1268,12 @@ spec:
                       type: object
                     enableWorkloadGroup:
                       description: |-
-                        EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-                        Default value is 'false'.
-                        Enabling it means that the container must be started in privileged mode.
-                        Please confirm whether the host machine and k8s cluster allow it.
+                        EnableWorkloadGroup enables Workload Group CPU control for this compute group.
+                        Default value is 'false'. A root compute container runs in privileged mode. A non-root
+                        compute container stays unprivileged, and the Operator adds the privileged
+                        doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+                        cgroup v2, the CPU controller and a containerd systemd scope on the node.
+                        Please confirm whether the host machine and k8s cluster allow the privileged container.
                         Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
                       type: boolean
                     envVars:
@@ -2280,15 +2282,21 @@ spec:
                       type: string
                     skipDefaultSystemInit:
                       description: |-
-                        SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-                        Default value is 'false'.
-                        Default System Init means that the container must be started in privileged mode.
-                        Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+                        SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+                        It must be false or omitted when SystemInitMode is set.
                       type: boolean
                     startTimeout:
                       description: pod start timeout, unit is second
                       format: int32
                       type: integer
+                    systemInitMode:
+                      description: |-
+                        SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+                        Both explicit modes keep the BE startup checks enabled.
+                      enum:
+                      - Operator
+                      - NodePrepared
+                      type: string
                     systemInitialization:
                       description: SystemInitialization for fe, be setting system
                         parameters.
@@ -2407,6 +2415,50 @@ spec:
                       description: the unique identifier of compute group, first register
                         in fe will use UniqueId as compute group name.
                       type: string
+                    volumePermissionMigration:
+                      description: VolumePermissionMigration controls the handling
+                        of previous PVC permissions.
+                      properties:
+                        mode:
+                          description: Mode defaults to Auto. VerifyOnly checks prepared
+                            volumes as the target identity.
+                          enum:
+                          - Auto
+                          - VerifyOnly
+                          type: string
+                        source:
+                          description: Source and Target specify the direction of
+                            an externally prepared migration.
+                          properties:
+                            gid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                            uid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                          required:
+                          - gid
+                          - uid
+                          type: object
+                        target:
+                          description: VolumePermissionIdentity is the numeric owner
+                            of a workload's data.
+                          properties:
+                            gid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                            uid:
+                              format: int64
+                              minimum: 0
+                              type: integer
+                          required:
+                          - gid
+                          - uid
+                          type: object
+                      type: object
                   required:
                   - uniqueId
                   type: object
@@ -3597,7 +3649,7 @@ spec:
                     type: object
                   electionNumber:
                     description: the number of fe in election. electionNumber <= replicas,
-                      left as observers. default value=3
+                      left as observers. default value=1
                     format: int32
                     type: integer
                   envVars:
@@ -4714,6 +4766,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 type: object
               kerberosInfo:
                 description: KerberosInfo contains a series of access key files, Provides
@@ -7046,6 +7142,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 type: object
               runtimeConfigPersistence:
                 description: |-
@@ -7232,6 +7372,72 @@ spec:
                       type: string
                   type: object
                 type: array
+              conditions:
+                description: |-
+                  Conditions report the state of reconciliation that the component
+                  statuses do not show. Reconciled is False, with a reason and a message
+                  naming the component, when a configuration, an admission policy or a
+                  pending step stops the Operator from applying the desired state.
+                  VolumePermissionMigration is True while a PVC permission migration is in
+                  progress, and names a Pod of the migration that cannot start.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               feStatus:
                 description: FEStatus describe the fe status.
                 properties:

@@ -18,7 +18,11 @@
 package resource
 
 import (
+	"os"
+	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -30,10 +34,289 @@ import (
 )
 
 func Test_NewPodTemplateSpec(t *testing.T) {
-	for _, ct := range []v1.ComponentType{"fe", "be", "cn", "broker"} {
-		config := map[string]interface{}{}
-		pt := NewPodTemplateSpec(dcr, config, ct)
-		t.Log(pt)
+	for _, ct := range []v1.ComponentType{v1.Component_FE, v1.Component_BE, v1.Component_CN, v1.Component_Broker} {
+		pt := NewPodTemplateSpec(dcr, nil, ct)
+		if want := dcr.Name + "-" + string(ct); pt.Name != want {
+			t.Errorf("%s template name = %q, want %q", ct, pt.Name, want)
+		}
+		if got := pt.Labels[v1.ComponentLabelKey]; got != string(ct) {
+			t.Errorf("%s template component label = %q", ct, got)
+		}
+	}
+}
+
+func TestDefaultBEInitOverridesNonRootPod(t *testing.T) {
+	const image = "doris:nonroot"
+	nonRoot := &corev1.PodSecurityContext{
+		RunAsUser: pointer.Int64(10001), RunAsGroup: pointer.Int64(10001), RunAsNonRoot: pointer.Bool(true),
+	}
+	cluster := dcr.DeepCopy()
+	cluster.Spec.BeSpec.SecurityContext = nonRoot
+	cluster.Spec.BeSpec.Image = image
+	cluster.Spec.BeSpec.SystemInitialization = nil
+	common := &dv1.CommonSpec{Image: image, SecurityContext: nonRoot}
+	for _, skip := range []bool{false, true} {
+		cluster.Spec.BeSpec.SkipDefaultSystemInit = skip
+		integrated := NewPodTemplateSpec(cluster, nil, v1.Component_BE)
+		integrated.Spec.Containers = []corev1.Container{NewBaseMainContainer(cluster, nil, v1.Component_BE)}
+		integrated.Spec.Containers[0].Name = string(v1.Component_BE)
+		disaggregated := NewPodTemplateSpecWithCommonSpec(skip, common, dv1.DisaggregatedBE)
+		disaggregated.Spec.Containers = []corev1.Container{NewContainerWithCommonSpec(common)}
+		disaggregated.Spec.Containers[0].Name = DISAGGREGATED_BE_MAIN_CONTAINER_NAME
+		for _, pod := range []*corev1.PodTemplateSpec{&integrated, &disaggregated} {
+			UseNewDefaultInitContainerImage(pod)
+			if !reflect.DeepEqual(pod.Spec.SecurityContext, nonRoot) {
+				t.Fatal("default init changed Pod security context")
+			}
+			if skip {
+				if len(pod.Spec.InitContainers) != 0 {
+					t.Fatalf("skipDefaultSystemInit left init containers: %+v", pod.Spec.InitContainers)
+				}
+				continue
+			}
+			if len(pod.Spec.InitContainers) != 1 {
+				t.Fatalf("expected one default init container: %+v", pod.Spec.InitContainers)
+			}
+			init := pod.Spec.InitContainers[0]
+			want := &corev1.SecurityContext{
+				RunAsUser: pointer.Int64(0), RunAsGroup: pointer.Int64(0),
+				RunAsNonRoot: pointer.Bool(false), Privileged: pointer.Bool(true),
+			}
+			if init.Name != DefaultSystemInitContainerName || init.Image != image || !reflect.DeepEqual(init.SecurityContext, want) {
+				t.Fatalf("unexpected default init container: %+v (%+v)", init, init.SecurityContext)
+			}
+		}
+	}
+	var skipCheck bool
+	for _, env := range NewBaseMainContainer(cluster, nil, v1.Component_BE).Env {
+		skipCheck = skipCheck || env.Name == "SKIP_CHECK_ULIMIT" && env.Value == "true"
+	}
+	if !skipCheck {
+		t.Fatal("skipping system init must retain the startup-check opt-out")
+	}
+}
+
+func TestDefaultBEInitOnlyRaisesMapCountAndDisablesActiveSwap(t *testing.T) {
+	const (
+		raise   = "vm.max_map_count is 1999999, raising it to 2000000\nsysctl -w vm.max_map_count=2000000\n"
+		minimum = "vm.max_map_count is 2000000, at least 2000000\n"
+		ready   = "vm.max_map_count is 2000000 and swap is off\n"
+		node    = " on the node; this init container is retried until it succeeds. On nodes that are prepared in advance, systemInitMode: NodePrepared leaves it out.\n"
+	)
+	init := constructBeDefaultInitContainer("doris:be")
+	if init.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Fatalf("termination message policy %q", init.TerminationMessagePolicy)
+	}
+	// Kubelet expands $(NAME) in arguments only for the container's own
+	// variables, and turns $$ into $.
+	if len(init.Env) != 0 || strings.Contains(init.Args[1], "$$") {
+		t.Fatal("kubelet would change the script")
+	}
+	swaps := func(names ...string) string {
+		path := filepath.Join(t.TempDir(), "swaps")
+		content := "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+		for _, name := range names {
+			content += name + "\tfile\t\t1048572\t\t0\t\t-2\n"
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	for _, tc := range []struct {
+		name, mapCount string
+		swaps          []string
+		// sysctlExit and swapoffExit are the exit codes of the commands.
+		// ignored makes them exit with 0 without changing anything, as
+		// procps sysctl does when it is denied the write.
+		sysctlExit, swapoffExit, exit int
+		ignored                       bool
+		want                          string
+	}{
+		{name: "low map count", mapCount: "1999999", want: raise + ready},
+		{name: "at minimum", mapCount: "2000000", want: minimum + ready},
+		{name: "above minimum", mapCount: "2000001",
+			want: "vm.max_map_count is 2000001, at least 2000000\nvm.max_map_count is 2000001 and swap is off\n"},
+		{name: "active swap", mapCount: "2000000", swaps: []string{"/swapfile"},
+			want: minimum + "swap is active on the node (/swapfile), turning it off\nswapoff -a\n" + ready},
+		{name: "two swaps", mapCount: "2000000", swaps: []string{"/swapfile", "/dev/sdb2"},
+			want: minimum + "swap is active on the node (/swapfile /dev/sdb2), turning it off\nswapoff -a\n" + ready},
+		{name: "both conditions", mapCount: "1999999", swaps: []string{"/swapfile"},
+			want: raise + "swap is active on the node (/swapfile), turning it off\nswapoff -a\n" + ready},
+		{name: "sysctl fails", mapCount: "1999999", sysctlExit: 255, exit: 1,
+			want: raise + "sysctl exited with code 255. Set vm.max_map_count to at least 2000000" + node},
+		{name: "sysctl write ignored", mapCount: "1999999", ignored: true, exit: 1,
+			want: raise + "vm.max_map_count is still 1999999. Set vm.max_map_count to at least 2000000" + node},
+		{name: "swap cannot be turned off", mapCount: "2000000", swaps: []string{"/var/lib/swap"}, swapoffExit: 32, exit: 1,
+			want: minimum + "swap is active on the node (/var/lib/swap), turning it off\nswapoff -a\n" +
+				"swapoff -a exited with code 32: swap cannot be turned off from this container. Turn swap off" + node},
+		{name: "swap stays on", mapCount: "2000000", swaps: []string{"/swapfile"}, ignored: true, exit: 1,
+			want: minimum + "swap is active on the node (/swapfile), turning it off\nswapoff -a\n" +
+				"swap is still active (/swapfile). Turn swap off" + node},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Replace host reads and writes while running the generated
+			// shell script. Its awk program reads a copy of /proc/swaps.
+			script := `cat() { printf '%s\n' "$test_map_count"; }
+awk() { command awk "$1" "$test_swaps"; }
+sysctl() {
+    printf 'sysctl %s\n' "$*"
+    [ "$test_sysctl_exit" = 0 ] || return "$test_sysctl_exit"
+    [ -n "$test_ignored" ] || test_map_count=${2#*=}
+}
+swapoff() {
+    printf 'swapoff %s\n' "$*"
+    [ "$test_swapoff_exit" = 0 ] || return "$test_swapoff_exit"
+    [ -n "$test_ignored" ] || test_swaps=$test_no_swaps
+}
+`
+			cmd := exec.Command(init.Command[0], "-c", script+init.Args[1])
+			ignored := ""
+			if tc.ignored {
+				ignored = "yes"
+			}
+			cmd.Env = append(cmd.Environ(), "test_map_count="+tc.mapCount, "test_swaps="+swaps(tc.swaps...), "test_no_swaps="+swaps(),
+				"test_sysctl_exit="+strconv.Itoa(tc.sysctlExit), "test_swapoff_exit="+strconv.Itoa(tc.swapoffExit), "test_ignored="+ignored)
+			got, _ := cmd.CombinedOutput()
+			if exit := cmd.ProcessState.ExitCode(); exit != tc.exit || string(got) != tc.want {
+				t.Fatalf("got %q with exit code %d, want %q with %d", got, exit, tc.want, tc.exit)
+			}
+		})
+	}
+}
+
+func TestBESystemInitPolicy(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		uid               int64
+		mode              *string
+		skip, defaultInit bool
+		checksSkipped     bool
+	}{
+		{name: "root legacy default", defaultInit: true},
+		{name: "non-root default", uid: 10001},
+		{name: "root operator", mode: pointer.String(SystemInitOperator), defaultInit: true},
+		{name: "non-root operator", uid: 10001, mode: pointer.String(SystemInitOperator), defaultInit: true},
+		{name: "root prepared", mode: pointer.String(SystemInitNodePrepared)},
+		{name: "non-root prepared", uid: 10001, mode: pointer.String(SystemInitNodePrepared)},
+		{name: "root legacy skip", skip: true, checksSkipped: true},
+		{name: "non-root legacy skip", uid: 10001, skip: true, checksSkipped: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, env := range []string{"", "false", "true"} {
+				init := constructBeDefaultInitContainer("doris:be")
+				custom := corev1.Container{Name: "init"}
+				pod := corev1.PodSpec{
+					SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(tc.uid)},
+					InitContainers:  []corev1.Container{init, custom},
+					Containers:      []corev1.Container{{Name: "be"}},
+				}
+				if env != "" {
+					pod.Containers[0].Env = []corev1.EnvVar{{Name: skipBEStartupCheckEnv, Value: env}}
+				}
+				before := pod.DeepCopy()
+				policy, err := ApplyBESystemInit(&pod, tc.mode, tc.skip, nil)
+				wantConflict := env == "true" && !tc.skip && (tc.mode != nil || tc.uid != 0)
+				if wantConflict {
+					if err == nil || !reflect.DeepEqual(before, &pod) {
+						t.Fatalf("env=%q: conflict must leave the desired template intact, got %v", env, err)
+					}
+					continue
+				}
+				if err != nil {
+					t.Fatalf("env=%q: %v", env, err)
+				}
+				wantInit := []corev1.Container{custom}
+				if tc.defaultInit {
+					wantInit = []corev1.Container{init, custom}
+				}
+				if !reflect.DeepEqual(pod.InitContainers, wantInit) || !reflect.DeepEqual(pod.SecurityContext, before.SecurityContext) {
+					t.Fatalf("env=%q: unexpected init or main identity: %+v", env, pod)
+				}
+				_, value, _ := beStartupCheckSetting(&pod.Containers[0], nil)
+				if (value == "true") != (tc.checksSkipped || env == "true") || policy.LegacySkip != tc.checksSkipped {
+					t.Fatalf("env=%q: unexpected startup checks, policy=%+v envs=%+v", env, policy, pod.Containers[0].Env)
+				}
+			}
+		})
+	}
+}
+
+func TestBESystemInitChecksEffectiveIdentityAndConfig(t *testing.T) {
+	prepared := pointer.String(SystemInitNodePrepared)
+	operator := pointer.String(SystemInitOperator)
+	for _, tc := range []struct {
+		name, config, wantError string
+		mode                    *string
+		skip, unverified        bool
+		main                    *corev1.SecurityContext
+	}{
+		{name: "operator conflict", mode: operator, skip: true, wantError: "skipDefaultSystemInit"},
+		{name: "prepared conflict", mode: prepared, skip: true, wantError: "skipDefaultSystemInit"},
+		{name: "empty mode", mode: pointer.String(""), wantError: "invalid systemInitMode"},
+		{name: "unknown mode", mode: pointer.String("other"), wantError: "invalid systemInitMode"},
+		{name: "be.conf opts out", mode: prepared, config: "SKIP_CHECK_ULIMIT = 'true'\n", wantError: "be.conf"},
+		{name: "be.conf opts out with inline comment", mode: prepared, config: "SKIP_CHECK_ULIMIT = true # skip startup checks\n", wantError: "be.conf"},
+		{name: "lowercase property", mode: prepared, config: "skip_check_ulimit = true\n"},
+		{name: "unresolved shell value", mode: prepared, config: "SKIP_CHECK_ULIMIT=$USER_CHOICE\n", unverified: true},
+		{name: "container root overrides Pod UID", main: &corev1.SecurityContext{RunAsUser: pointer.Int64(0)}, wantError: "runAsUser: 0"},
+		{name: "container non-root requirement overrides Pod", main: &corev1.SecurityContext{RunAsUser: pointer.Int64(0), RunAsNonRoot: pointer.Bool(false)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := corev1.PodSpec{
+				SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(10001), RunAsNonRoot: pointer.Bool(true)},
+				Containers:      []corev1.Container{{Name: "be", SecurityContext: tc.main}},
+			}
+			config, err := ParseDorisConfig([]byte(tc.config), DEFAULT_ROOT_PATH+"/be", true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			policy, err := ApplyBESystemInit(&pod, tc.mode, tc.skip, config)
+			if tc.wantError != "" {
+				if err == nil || !strings.Contains(err.Error(), tc.wantError) {
+					t.Fatalf("want error containing %q, got %v", tc.wantError, err)
+				}
+			} else if err != nil || policy.StartupCheckUnverified != tc.unverified {
+				t.Fatalf("unexpected policy %+v, error %v", policy, err)
+			}
+		})
+	}
+}
+
+func TestNonRootSystemInitialization(t *testing.T) {
+	si := &v1.SystemInitialization{Command: []string{"/sbin/sysctl", "-w", "vm.max_map_count=2000000"}}
+	for _, tc := range []struct {
+		name     string
+		custom   bool
+		pod, own *int64
+		want     int64
+	}{
+		{name: "no custom init", pod: pointer.Int64(10001)},
+		{name: "image identity", custom: true},
+		{name: "root Pod", custom: true, pod: pointer.Int64(0)},
+		{name: "non-root Pod", custom: true, pod: pointer.Int64(10001), want: 10001},
+		{name: "init overrides a non-root Pod with root", custom: true, pod: pointer.Int64(10001), own: pointer.Int64(0)},
+		{name: "init overrides a root Pod", custom: true, pod: pointer.Int64(0), own: pointer.Int64(20001), want: 20001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default init is always present here and runs as root.
+			pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: tc.pod}}
+			if tc.custom {
+				constructInitContainers(false, v1.Component_BE, &pod, si)
+				pod.InitContainers[1].SecurityContext.RunAsUser = tc.own
+			} else {
+				constructInitContainers(false, v1.Component_BE, &pod, nil)
+			}
+			uid, nonRoot := NonRootSystemInitialization(&pod)
+			if uid != tc.want || nonRoot != (tc.want != 0) {
+				t.Fatalf("got %d, %v; want %d", uid, nonRoot, tc.want)
+			}
+		})
+	}
+	pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(10001)}}
+	constructDisaggregatedInitContainers(false, dv1.DisaggregatedBE, &pod, &dv1.SystemInitialization{Command: si.Command})
+	if uid, nonRoot := NonRootSystemInitialization(&pod); !nonRoot || uid != 10001 || pod.InitContainers[1].Name != SystemInitContainerName {
+		t.Fatalf("compute group custom init: %d, %v, %+v", uid, nonRoot, pod.InitContainers)
 	}
 }
 
@@ -126,7 +409,16 @@ func Test_NewPodTemplateSpecWithCommonSpec(t *testing.T) {
 
 	for dct, cs := range tm {
 		pts := NewPodTemplateSpecWithCommonSpec(false, cs, dct)
-		t.Log(pts)
+		if want := strings.ToLower(string(dct)); pts.Name != want {
+			t.Errorf("%s template name = %q, want %q", dct, pts.Name, want)
+		}
+		wantInitContainers := 0
+		if dct == dv1.DisaggregatedBE {
+			wantInitContainers = 2
+		}
+		if got := len(pts.Spec.InitContainers); got != wantInitContainers {
+			t.Errorf("%s template init container count = %d, want %d", dct, got, wantInitContainers)
+		}
 	}
 }
 

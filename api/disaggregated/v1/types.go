@@ -18,6 +18,7 @@
 package v1
 
 import (
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -83,6 +84,10 @@ type AdminUser struct {
 }
 
 type MetaService struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	CommonSpec `json:",inline"`
 	//specify the address of fdb that used by doris Compute-storage decoupled cluster.
 	FDB FDB `json:"fdb,omitempty"`
@@ -101,7 +106,11 @@ type NamespaceName struct {
 }
 
 type FeSpec struct {
-	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
+	//the number of fe in election. electionNumber <= replicas, left as observers. default value=1
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
 	CommonSpec `json:",inline"`
@@ -109,22 +118,32 @@ type FeSpec struct {
 
 // ComputeGroup describe the specification that a group of compute node.
 type ComputeGroup struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the unique identifier of compute group, first register in fe will use UniqueId as compute group name.
 	UniqueId string `json:"uniqueId"`
 
-	// EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-	// Default value is 'false'.
-	// Enabling it means that the container must be started in privileged mode.
-	// Please confirm whether the host machine and k8s cluster allow it.
+	// EnableWorkloadGroup enables Workload Group CPU control for this compute group.
+	// Default value is 'false'. A root compute container runs in privileged mode. A non-root
+	// compute container stays unprivileged, and the Operator adds the privileged
+	// doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+	// cgroup v2, the CPU controller and a containerd systemd scope on the node.
+	// Please confirm whether the host machine and k8s cluster allow the privileged container.
 	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
 	CommonSpec `json:",inline"`
 
-	// SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-	// Default value is 'false'.
-	// Default System Init means that the container must be started in privileged mode.
-	// Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	// AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.
@@ -362,6 +381,19 @@ type DorisDisaggregatedClusterStatus struct {
 
 	//is the most recent generation observed for DorisDisaggregatedCluster
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions report the state of reconciliation that the component
+	// statuses do not show. Reconciled is False, with a reason and a message
+	// naming the component, when a configuration, an admission policy or a
+	// pending step stops the Operator from applying the desired state.
+	// VolumePermissionMigration is True while a PVC permission migration is in
+	// progress, and names a Pod of the migration that cannot start.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	// +patchMergeKey=type
+	// +patchStrategy=merge
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
 
 type MetaServiceStatus struct {
