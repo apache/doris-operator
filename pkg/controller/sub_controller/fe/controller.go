@@ -37,7 +37,7 @@ type Controller struct {
 }
 
 func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisCluster) (bool, error) {
-	//if the doris is not have fe.
+	// A cluster using an external FE may never have had managed FE resources.
 	if cluster.Status.FEStatus == nil {
 		return true, nil
 	}
@@ -59,7 +59,7 @@ func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisClust
 }
 
 func (fc *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
-	//if spec is not exist, status is empty. but before clear status we must clear all resource about be used by ClearResources.
+	// ClearResources has already removed the managed FE workload and Services.
 	if cluster.Spec.FeSpec == nil {
 		cluster.Status.FEStatus = nil
 		return nil

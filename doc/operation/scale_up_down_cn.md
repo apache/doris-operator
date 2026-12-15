@@ -12,6 +12,9 @@ doriscluster-sample   available   available
 K8S所有运维操作通过修改资源为最终状态，由 Operator 服务自动完成运维。扩缩容操作可通过 `kubectl -n {namespace} edit doriscluster {name}` 直接进入编辑模式修改对应 spec 的 replicas 值，保存退出后 Doris-Operator 完成运维，
 也可以通过如下命令实现不同组件的扩缩容。
 ### FE扩容
+
+调整 FE 数量时请修改 `spec.feSpec.replicas`。从已有 DorisCluster 中删除整个 `spec.feSpec` 会删除受管 FE 的 StatefulSet 和内外两个 Service。移除前请先将客户端及剩余组件切换到可用的外部 FE。此清理流程会跳过 FE 的 PVC 回收。
+
 **查看当前FE服务数量**  
 ```shell
 kubectl -n default get pods -l "app.kubernetes.io/component=fe"
