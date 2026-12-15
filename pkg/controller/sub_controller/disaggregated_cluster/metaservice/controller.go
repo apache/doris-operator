@@ -170,6 +170,7 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 	if err != nil {
 		return err
 	}
+	sc.CheckSystemInitialization(dms.K8srecorder, ddc, st, false)
 	dms.initMSStatus(ddc)
 
 	dms.CheckSecretMountPath(ddc, ddc.Spec.MetaService.Secrets)
@@ -267,7 +268,6 @@ func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc
 	}
 	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
 	if err := runtimeuser.Prepare(ctx, dms.K8sclient, ddc, st, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(dms.K8srecorder, ddc, err)
 		return nil, err
 	}
 	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {

@@ -95,7 +95,7 @@ func TestNativeCleanupCollectsFailures(t *testing.T) {
 	a, b := errors.New("first delete failed"), errors.New("second delete failed")
 	calls := 0
 	r := &DorisClusterReconciler{Scs: map[string]sub_controller.SubController{"a": failingNativeCleanup{"a", a, &calls}, "b": failingNativeCleanup{"b", b, &calls}}}
-	err := r.clearNoEffectResources(context.Background(), &v1.DorisCluster{})
+	err := r.clearNoEffectResources(context.Background(), &v1.DorisCluster{}, nil)
 	if calls != 2 || !errors.Is(err, a) || !errors.Is(err, b) {
 		t.Fatalf("calls=%d err=%v", calls, err)
 	}

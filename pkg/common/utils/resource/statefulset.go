@@ -18,6 +18,10 @@
 package resource
 
 import (
+	"fmt"
+	"slices"
+	"strings"
+
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
 	"github.com/apache/doris-operator/pkg/common/utils/metadata"
@@ -91,87 +95,107 @@ func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, compone
 	return st
 }
 
-// StatefulSetDeepEqual compares live managed fields and preserves harmless
-// duplicate CONFIGMAP_MOUNT_PATH entries left by older native operators.
+// StatefulSetDeepEqual preserves compatible DCR pod templates across operator upgrades.
 func StatefulSetDeepEqual(new, old *appv1.StatefulSet, excludeReplicas bool) bool {
 	if StatefulsetDeepEqualWithKey(new, old, v1.ComponentResourceHash, excludeReplicas) {
 		return true
 	}
-	return clear_config_env_path_numbers_alwaysEquals(new, old, v1.ComponentResourceHash, excludeReplicas)
-}
-
-func clear_config_env_path_numbers_alwaysEquals(new, old *appv1.StatefulSet, annoKey string, excludeReplicas bool) bool {
 	candidate := new.DeepCopy()
+	changed := false
 	for i := range candidate.Spec.Template.Spec.Containers {
 		container := &candidate.Spec.Template.Spec.Containers[i]
-		if container.Name != string(v1.Component_FE) && container.Name != string(v1.Component_BE) && container.Name != string(v1.Component_CN) && container.Name != string(v1.Component_Broker) {
+		switch v1.ComponentType(container.Name) {
+		case v1.Component_FE, v1.Component_BE, v1.Component_CN, v1.Component_Broker:
+		default:
 			continue
 		}
-		var previous *corev1.Container
 		for j := range old.Spec.Template.Spec.Containers {
-			if old.Spec.Template.Spec.Containers[j].Name == container.Name {
-				previous = &old.Spec.Template.Spec.Containers[j]
-				break
+			previous := &old.Spec.Template.Spec.Containers[j]
+			if previous.Name != container.Name {
+				continue
 			}
-		}
-		if previous == nil {
-			return false
-		}
-		var expected []corev1.EnvVar
-		for _, env := range container.Env {
-			if env.Name == config_env_name {
-				if env.Value != config_env_path || env.ValueFrom != nil {
-					return false
-				}
-			} else {
-				expected = append(expected, env)
+			if preserveLegacyConfigEnv(container, previous) {
+				changed = true
 			}
-		}
-		previousCount, desiredCount := 0, 0
-		for _, env := range previous.Env {
-			if env.Name == config_env_name {
-				previousCount++
+			if preserveLegacyReadinessCommand(container.ReadinessProbe, previous.ReadinessProbe) {
+				changed = true
 			}
+			break
 		}
-		for _, env := range container.Env {
-			if env.Name == config_env_name {
-				desiredCount++
-			}
-		}
-		// This exception is only for surplus duplicates from older versions.
-		// Never suppress adding a newly requested configuration environment.
-		if previousCount < 2 || previousCount <= desiredCount {
-			return false
-		}
-		var compatible []corev1.EnvVar
-		next := 0
-		for _, env := range previous.Env {
-			if env.Name == config_env_name {
-				if env.Value != config_env_path || env.ValueFrom != nil {
-					return false
-				}
-				compatible = append(compatible, env)
-			} else {
-				if next >= len(expected) {
-					return false
-				}
-				compatible = append(compatible, expected[next])
-				next++
-			}
-		}
-		if next != len(expected) {
-			return false
-		}
-		container.Env = compatible
-		// Only preserve the legacy layout when every other managed template field
-		// matches. Replica changes must not trigger a rolling update of these pods.
-		if !StatefulsetDeepEqualWithKey(candidate, old, annoKey, true) {
-			return false
-		}
-		new.Spec.Template.Spec.Containers[i].Env = compatible
-		return StatefulsetDeepEqualWithKey(new, old, annoKey, excludeReplicas)
 	}
-	return false
+	// Check both exceptions together. Scaling can reuse the live pod template,
+	// while any other managed difference keeps the desired template intact.
+	if !changed || !StatefulsetDeepEqualWithKey(candidate, old, v1.ComponentResourceHash, true) {
+		return false
+	}
+	new.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
+	return StatefulsetDeepEqualWithKey(new, old, v1.ComponentResourceHash, excludeReplicas)
+}
+
+func preserveLegacyConfigEnv(container, previous *corev1.Container) bool {
+	// Only surplus copies of the operator's literal mount path are compatible.
+	mount := corev1.EnvVar{Name: config_env_name, Value: config_env_path}
+	var other []corev1.EnvVar
+	count := 0
+	for _, env := range container.Env {
+		if env.Name != config_env_name {
+			other = append(other, env)
+			continue
+		}
+		if env != mount {
+			return false
+		}
+		count++
+	}
+	var compatible []corev1.EnvVar
+	liveCount := 0
+	for _, env := range previous.Env {
+		if env.Name == config_env_name {
+			if env != mount {
+				return false
+			}
+			compatible = append(compatible, mount)
+			liveCount++
+		} else {
+			if len(other) == 0 {
+				return false
+			}
+			compatible = append(compatible, other[0])
+			other = other[1:]
+		}
+	}
+	if len(other) != 0 || liveCount < 2 || liveCount <= count {
+		return false
+	}
+	container.Env = compatible
+	return true
+}
+
+func preserveLegacyReadinessCommand(desired, live *corev1.Probe) bool {
+	if desired == nil || live == nil || desired.Exec == nil || live.Exec == nil {
+		return false
+	}
+	cmd := desired.Exec.Command
+	const dns = `host=$(hostname -f); (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && `
+	const curl = "curl --fail --silent --output /dev/null "
+	var script string
+	switch {
+	case len(cmd) == 6 && slices.Equal(cmd[:4], []string{"bash", "-c", fqdnReadinessScript, "doris-readiness-probe"}):
+		script = dns + curl + "http://$host:" + cmd[4] + cmd[5]
+	case len(cmd) == 9 && slices.Equal(cmd[:4], []string{"bash", "-c", fqdnTLSReadinessScript, "doris-readiness-probe"}):
+		script = fmt.Sprintf(dns+curl+"--cacert %s --cert %s --key %s https://$host:%s%s", cmd[4], cmd[5], cmd[6], cmd[7], cmd[8])
+	case len(cmd) == 12 && slices.Equal(cmd[:6], []string{"curl", "--fail", "--silent", "--output", "/dev/null", "--cacert"}) &&
+		cmd[7] == "--cert" && cmd[9] == "--key" && strings.HasPrefix(cmd[11], "https://localhost:"):
+		script = strings.Join(cmd, " ")
+	default:
+		return false
+	}
+	// Never install a generated shell command. Retain only the exact live argv.
+	if !slices.Equal(live.Exec.Command, []string{"bash", "-c", script}) {
+		return false
+	}
+	desired.Exec.Command = slices.Clone(live.Exec.Command)
+	return true
 }
 
 func StatefulsetDeepEqualWithKey(new, old *appv1.StatefulSet, annoKey string, excludeReplicas bool) bool {

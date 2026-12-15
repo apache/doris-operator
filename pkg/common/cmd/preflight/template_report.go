@@ -24,11 +24,33 @@ import (
 	"strings"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/utils/ptr"
 )
+
+// addClusterConditions repeats what the Operator reports in the status of
+// the existing cluster: a component that waits or is blocked, and a PVC
+// permission migration in progress. The Operator writes these messages
+// without manifest values.
+func (r *report) addClusterConditions(cluster *unstructured.Unstructured) {
+	conditions, _, _ := unstructured.NestedSlice(cluster.Object, "status", "conditions")
+	for _, raw := range conditions {
+		c, _ := raw.(map[string]interface{})
+		kind, _ := c["type"].(string)
+		status, _ := c["status"].(string)
+		if (kind == condition.Reconciled && status == "False") || (kind == condition.VolumePermissionMigration && status == "True") {
+			reason, _ := c["reason"].(string)
+			message, _ := c["message"].(string)
+			r.add(advice, "cluster status", "the Operator reports %s=%s (%s): %s", kind, status, reason, message)
+		}
+	}
+}
 
 type initializerDetails struct {
 	Name        string `json:"name"`
@@ -114,12 +136,7 @@ func (r *report) renderFailure(check string, err error) {
 	case errors.As(err, &cleanup):
 		r.add(blocked, check, "%v", cleanup)
 	case errors.Is(err, errIdentityEvidence):
-		message := "image runtime identity could not be verified; supply explicit UID/GID or verify the image probe and pull access"
-		var probe identityProbeError
-		if errors.As(err, &probe) {
-			message += " (probe: " + probe.cause.Error() + ")"
-		}
-		r.add(pending, check, "%s", message)
+		r.identityFailure(check, err)
 	case apierrors.IsForbidden(err), apierrors.IsUnauthorized(err), apierrors.IsNotFound(err):
 		r.add(pending, check, "required live configuration could not be read (%s)", apiReason(err))
 	default:
@@ -127,6 +144,9 @@ func (r *report) renderFailure(check string, err error) {
 		// include supplied values. Report only known safe failure categories.
 		message := err.Error()
 		for _, reason := range []struct{ keyword, text string }{
+			// These errors quote the annotation value, which can contain a later keyword.
+			{"invalid " + feheap.PolicyAnnotation, "the " + feheap.PolicyAnnotation + " annotation must be auto or legacy"},
+			{"invalid " + runtimeconfig.PolicyAnnotation, "the " + runtimeconfig.PolicyAnnotation + " annotation must be auto, legacy, enabled or disabled"},
 			{"volumePermissionMigration.", "volumePermissionMigration conflicts with the resolved identity or contains an invalid direction"},
 			{"VerifyOnly", "the PVC direction or ownership evidence is incompatible with the requested migration; check the migration ledger and VerifyOnly fields"},
 			{"PVC permission migration", "PVC ownership evidence or migration progress rejects the requested template; check the Operator migration ledger"},
@@ -145,6 +165,44 @@ func (r *report) renderFailure(check string, err error) {
 		}
 		r.add(blocked, check, "the Operator rejected the candidate template; inspect the component configuration")
 	}
+}
+
+// identityFailure reports an image identity probe that did not finish. The
+// Operator runs its own probe with the same image and security context in
+// the same namespace, so a Pod Security rejection or a runAsNonRoot conflict
+// blocks the cluster as well.
+func (r *report) identityFailure(check string, err error) {
+	// The Operator names the probe of the previous image of a migration.
+	previous := strings.Contains(err.Error(), "source runtime identity for ")
+	probe := "image identity probe"
+	if previous {
+		probe = "identity probe of the previous image"
+	}
+	var status apierrors.APIStatus
+	var conflict nonRootConflict
+	if errors.As(err, &status) && apierrors.IsForbidden(err) {
+		if level, controls, ok := podSecurityViolation(status.Status().Message); ok {
+			fix := "for a non-root image, set Pod-level runAsNonRoot: true or declare runAsUser and runAsGroup"
+			switch {
+			case previous:
+				fix = "declare the previous identity as volumePermissionMigration.source with mode VerifyOnly, or use a less strict Pod Security level"
+			case strings.HasPrefix(level, "restricted"):
+				fix += "; a root image cannot run where Pod Security enforces restricted"
+			}
+			r.add(blocked, check, "the %s violates Pod Security %q (%s), and so does the Operator's probe; %s", probe, level, strings.Join(controls, ", "), fix)
+			return
+		}
+	}
+	if errors.As(err, &conflict) {
+		r.add(blocked, check, "the %s did not start: %v", probe, conflict)
+		return
+	}
+	message := "image runtime identity could not be verified; supply explicit UID/GID or verify the image probe and pull access"
+	var failed identityProbeError
+	if errors.As(err, &failed) {
+		message += " (probe: " + failed.cause.Error() + ")"
+	}
+	r.add(pending, check, "%s", message)
 }
 
 func hasHelper(spec corev1.PodSpec) bool {

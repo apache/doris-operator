@@ -145,6 +145,29 @@ func beStartupCheckSetting(main *corev1.Container, config map[string]interface{}
 	return "", "", len(main.EnvFrom) != 0
 }
 
+// NonRootSystemInitialization returns the UID that the init container of a
+// custom systemInitialization runs as when that UID is not 0. The container
+// takes the Pod's identity, which is the image's non-root user after the
+// Operator resolves it. The container is privileged, but its non-root
+// process has no capabilities, so commands such as sysctl fail or are ignored.
+func NonRootSystemInitialization(pod *corev1.PodSpec) (int64, bool) {
+	i := slices.IndexFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == SystemInitContainerName })
+	if i < 0 {
+		return 0, false
+	}
+	var uid *int64
+	if pod.SecurityContext != nil {
+		uid = pod.SecurityContext.RunAsUser
+	}
+	if sc := pod.InitContainers[i].SecurityContext; sc != nil && sc.RunAsUser != nil {
+		uid = sc.RunAsUser
+	}
+	if uid == nil || *uid == 0 {
+		return 0, false
+	}
+	return *uid, true
+}
+
 // BEStartupCheckState describes the effective startup checks in a rendered BE.
 func BEStartupCheckState(main *corev1.Container, config map[string]interface{}) string {
 	_, value, unknown := beStartupCheckSetting(main, config)

@@ -18,6 +18,7 @@ package cn
 
 import (
 	"context"
+	"strings"
 	"testing"
 	"time"
 
@@ -223,6 +224,45 @@ func Test_RenderStatefulSet_WorkloadGroupFollowsIdentity(t *testing.T) {
 		}
 		if privileged != root || helper == root || env != wantEnv {
 			t.Fatalf("uid %d: privileged=%v helper=%v ENABLE_WORKLOAD_GROUP=%q", uid, privileged, helper, env)
+		}
+	}
+}
+
+// A CN registers as a computation node only when its be.conf says so. The
+// Operator warns about the mixed role instead of changing it.
+func Test_Sync_WarnsWhenCNIsNotAComputationNode(t *testing.T) {
+	for conf, warn := range map[string]bool{"": true, "be_port = 9060\n": true, "be_node_role = computation\n": false} {
+		cluster := &v1.DorisCluster{
+			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
+			Spec: v1.DorisClusterSpec{CnSpec: &v1.CnSpec{BaseSpec: v1.BaseSpec{
+				Replicas:                 ptr.To(int32(1)),
+				Image:                    "apache/doris:be-test",
+				ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))},
+			}}},
+		}
+		feEndpoints := &corev1.Endpoints{
+			ObjectMeta: metav1.ObjectMeta{Name: v1.GenerateExternalServiceName(cluster, v1.Component_FE), Namespace: "default"},
+			Subsets:    []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "127.0.0.1"}}}},
+		}
+		objects := []client.Object{feEndpoints}
+		if conf != "" {
+			cluster.Spec.CnSpec.ConfigMapInfo = v1.ConfigMapInfo{ConfigMapName: "cn-config"}
+			objects = append(objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "cn-config", Namespace: "default"},
+				Data: map[string]string{"be.conf": conf}})
+		}
+		cc := newCnController(t, objects...)
+		recorder := record.NewFakeRecorder(100)
+		cc.K8srecorder = recorder
+		if err := cc.Sync(context.Background(), cluster); err != nil {
+			t.Fatal(err)
+		}
+		close(recorder.Events)
+		var warned bool
+		for event := range recorder.Events {
+			warned = warned || strings.HasPrefix(event, "Warning CNNodeRoleNotComputation the be.conf of test-cn does not set be_node_role = computation")
+		}
+		if warned != warn {
+			t.Fatalf("be.conf %q: warned=%v", conf, warned)
 		}
 	}
 }

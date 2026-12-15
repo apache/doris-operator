@@ -107,6 +107,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	if err != nil {
 		return err
 	}
+	sub_controller.CheckSystemInitialization(be.K8srecorder, dcr, st, true)
 	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
 	}
@@ -162,7 +163,6 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
 		WorkloadGroup: beSpec.EnableWorkloadGroup, Config: config}
 	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy, beSpec.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(be.K8srecorder, dcr, err)
 		return nil, fmt.Errorf("spec.beSpec: %w", err)
 	}
 	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {

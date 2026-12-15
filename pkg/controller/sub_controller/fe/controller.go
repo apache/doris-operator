@@ -135,6 +135,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 	if err != nil {
 		return err
 	}
+	sub_controller.CheckSystemInitialization(fc.K8srecorder, cluster, st, false)
 	if !fc.PrepareReconcileResources(ctx, cluster, v1.Component_FE) {
 		klog.Infof("fe controller sync preparing resource for reconciling namespace %s name %s!", cluster.Namespace, cluster.Name)
 		return nil
@@ -160,7 +161,6 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	st := fc.buildFEStatefulSet(cluster, config)
 	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
-		runtimeuser.ReportMigrationError(fc.K8srecorder, cluster, err)
 		return nil, err
 	}
 	if err := feheap.Prepare(cluster, &st); err != nil {

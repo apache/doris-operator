@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
@@ -237,14 +238,53 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 			if !checked || test.want == "" && err != nil || test.want != "" && (err == nil || !strings.Contains(err.Error(), test.want)) {
 				t.Fatalf("checked=%v, want %q, got %v", checked, test.want, err)
 			}
-			want := "Normal WorkloadGroupHelperAttached "
 			if test.want != "" {
-				want = "Warning WorkloadGroupHelperBlocked "
+				// The cluster reconciler reports a blocked helper in the
+				// status and records its Warning event.
+				if classified, ok := condition.From(err); !ok || classified.Waiting || classified.Reason != condition.ReasonWorkloadGroupHelperBlocked {
+					t.Fatalf("rejection is not classified as WorkloadGroupHelperBlocked: %v", err)
+				}
+				if len(recorder.Events) != 0 {
+					t.Fatalf("AdmitHelper recorded %q", <-recorder.Events)
+				}
+				return
 			}
+			want := "Normal WorkloadGroupHelperAttached "
 			if len(recorder.Events) != 1 || !strings.HasPrefix(<-recorder.Events, want) {
 				t.Fatalf("want one %q event", want)
 			}
 		})
+	}
+}
+
+func TestHelperAdmissionMessageOmitsGeneratedName(t *testing.T) {
+	ctx := context.Background()
+	owner, st, _ := fixture(t, 10001)
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	scheme := runtime.NewScheme()
+	_ = corev1.AddToScheme(scheme)
+	_ = appsv1.AddToScheme(scheme)
+	suffixes := []string{"bwv7v", "x8k2p"}
+	calls := 0
+	c := fake.NewClientBuilder().WithScheme(scheme).WithInterceptorFuncs(interceptor.Funcs{Create: func(_ context.Context, _ client.WithWatch, obj client.Object, _ ...client.CreateOption) error {
+		name := obj.GetGenerateName() + suffixes[calls%len(suffixes)]
+		calls++
+		return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, name,
+			fmt.Errorf(`violates PodSecurity "baseline:latest": privileged (container "doris-cgroup-helper" must not set securityContext.privileged=true)`))
+	}}).Build()
+	var messages []string
+	for range suffixes {
+		_, err := CheckHelperAdmission(ctx, c, owner, st)
+		if !apierrors.IsForbidden(err) {
+			t.Fatalf("lost the API status of the rejection: %v", err)
+		}
+		messages = append(messages, err.Error())
+	}
+	if messages[0] != messages[1] || strings.Contains(messages[0], suffixes[0]) ||
+		!strings.Contains(messages[0], `pods "doris-helper-check" is forbidden: violates PodSecurity`) {
+		t.Fatalf("admission messages are not stable: %q", messages)
 	}
 }
 
@@ -459,5 +499,88 @@ sleep() {
 	cmd.Env = append(os.Environ(), "CONFIGMAP_MOUNT_PATH="+config, "TEST_CONTROL="+control)
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "HelperHandshakeTimeout") {
 		t.Fatalf("start without propagation was not diagnosed: %s (%v)", out, err)
+	}
+}
+
+// Policies that reject Pods without an owner admit the Pods of a StatefulSet.
+// The dry-run Pod of the helper check has the same owner, or the cluster's
+// before the StatefulSet exists.
+func TestHelperAdmissionPodHasAnOwner(t *testing.T) {
+	ctx := context.Background()
+	for _, live := range []bool{false, true} {
+		owner, st, base := fixture(t, 10001)
+		if live {
+			existing := st.DeepCopy()
+			existing.UID = "live-statefulset"
+			if err := base.Create(ctx, existing); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := AttachHelper(st, true); err != nil {
+			t.Fatal(err)
+		}
+		var checked *corev1.Pod
+		c := interceptor.NewClient(base.(client.WithWatch), interceptor.Funcs{Create: func(ctx context.Context, w client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+			if pod, ok := obj.(*corev1.Pod); ok && dryRunCreate(opts) {
+				checked = pod.DeepCopy()
+				return nil
+			}
+			return w.Create(ctx, obj, opts...)
+		}})
+		if rollout, err := CheckHelperAdmission(ctx, c, owner, st); err != nil || !rollout || checked == nil {
+			t.Fatalf("live=%v: rollout=%v err=%v", live, rollout, err)
+		}
+		kind, name, uid := "DorisCluster", owner.Name, owner.UID
+		if live {
+			kind, name, uid = "StatefulSet", st.Name, "live-statefulset"
+		}
+		if ref := metav1.GetControllerOf(checked); ref == nil || ref.Kind != kind || ref.Name != name || ref.UID != uid || ref.BlockOwnerDeletion != nil {
+			t.Fatalf("live=%v: owner references %+v", live, checked.OwnerReferences)
+		}
+		if checked.GenerateName != helperCheckName+"-" {
+			t.Fatalf("live=%v: generated name %q", live, checked.GenerateName)
+		}
+	}
+}
+
+func TestAttachHelperConfigInitStripsAddedCapabilities(t *testing.T) {
+	_, st, _ := fixture(t, 10001)
+	mainSC := &corev1.SecurityContext{
+		RunAsUser:                ptr.To(int64(10001)),
+		RunAsGroup:               ptr.To(int64(10001)),
+		RunAsNonRoot:             ptr.To(true),
+		Privileged:               ptr.To(false),
+		AllowPrivilegeEscalation: ptr.To(false),
+		ReadOnlyRootFilesystem:   ptr.To(true),
+		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
+		Capabilities: &corev1.Capabilities{
+			Add:  []corev1.Capability{"SYS_NICE"},
+			Drop: []corev1.Capability{"ALL"},
+		},
+	}
+	st.Spec.Template.Spec.Containers[0].SecurityContext = mainSC
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	var configInit *corev1.Container
+	for i := range st.Spec.Template.Spec.InitContainers {
+		if st.Spec.Template.Spec.InitContainers[i].Name == configName {
+			configInit = &st.Spec.Template.Spec.InitContainers[i]
+			break
+		}
+	}
+	if configInit == nil {
+		t.Fatalf("missing %s init container", configName)
+	}
+	want := mainSC.DeepCopy()
+	want.Capabilities.Add = nil
+	if !reflect.DeepEqual(configInit.SecurityContext, want) {
+		t.Fatalf("config init SecurityContext = %#v, want %#v", configInit.SecurityContext, want)
+	}
+	// Mutating main.SecurityContext afterwards must not mutate configInit.SecurityContext.
+	*mainSC.RunAsUser = 0
+	mainSC.Capabilities.Drop[0] = "NET_RAW"
+	if !reflect.DeepEqual(configInit.SecurityContext, want) {
+		t.Fatalf("mutating main SecurityContext mutated %s SecurityContext: got %#v, want %#v", configName, configInit.SecurityContext, want)
 	}
 }

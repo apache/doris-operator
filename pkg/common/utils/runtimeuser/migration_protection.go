@@ -26,6 +26,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
@@ -90,6 +91,54 @@ func protectRepairClaims(ctx context.Context, c client.Client, cm *corev1.Config
 
 func HasMigrationProtection(pvc *corev1.PersistentVolumeClaim) bool {
 	return controllerutil.ContainsFinalizer(pvc, migrationProtection)
+}
+
+// releaseEndedProtection removes the protection from the claims of a
+// workload that no repair can use any more. state must be the state that the
+// ledger holds, and replaced the attempt that it replaced in this reconcile,
+// if any. A claim is released when the ledger verified it in the current
+// attempt, or when the attempt that protects it was retired, canceled or
+// replaced. The saved repair plan lists neither, and a Pod that starts its
+// repair init later reads that plan and repairs nothing. The protection stays
+// while such an init is running, and while the ledger does not know the
+// attempt, as when the ledger is read from a stale cache. The release is best
+// effort: a later reconcile, or the deletion of the PVC, releases what is left.
+func releaseEndedProtection(ctx context.Context, c client.Client, configMap string, state volumeMigration, replaced string, inventory migrationInventory) {
+	released := make(map[string]bool)
+	for _, a := range inventory.claims {
+		raw, annotated := a.claim.Annotations[migrationProtection]
+		if released[a.claim.Name] || (!annotated && !HasMigrationProtection(a.claim)) || !a.claim.DeletionTimestamp.IsZero() {
+			continue
+		}
+		var lock protectedClaim
+		if err := json.Unmarshal([]byte(raw), &lock); err != nil || lock.ConfigMap != configMap || lock.UID != a.claim.UID {
+			// The PVC finalizer controller handles protection that this
+			// ledger did not add.
+			continue
+		}
+		r := state.Volumes[a.key()]
+		current := state.Attempt != nil && r.Attempt == state.Attempt.ID && r.UID == a.claim.UID
+		if current && r.Repair && r.Phase != "Verified" {
+			// The current attempt still repairs the claim.
+			continue
+		}
+		verified := current && lock.Token == state.Attempt.ID && r.Phase == "Verified"
+		if !verified && (lock.Token == "" || (lock.Token != state.Retired && lock.Token != replaced)) {
+			continue
+		}
+		if a.pod != nil && a.pod.Annotations[migrationAnnotation] == lock.Token && slices.ContainsFunc(a.pod.Status.InitContainerStatuses,
+			func(s corev1.ContainerStatus) bool { return s.Name == permissionRepairName && s.State.Running != nil }) {
+			continue
+		}
+		pvc := a.claim.DeepCopy()
+		controllerutil.RemoveFinalizer(pvc, migrationProtection)
+		delete(pvc.Annotations, migrationProtection)
+		if err := c.Patch(ctx, pvc, client.MergeFromWithOptions(a.claim, client.MergeFromWithOptimisticLock{})); err != nil {
+			klog.Infof("release the volume migration protection of PVC %s/%s: %s", pvc.Namespace, pvc.Name, err.Error())
+			continue
+		}
+		released[a.claim.Name] = true
+	}
 }
 
 // ReleaseMigrationProtection uses a fresh API reader. A claim selected for

@@ -59,10 +59,14 @@ Use immutable tags or digests. For images without a fully specified runtime
 UID/GID, the Operator runs a short image-identity Pod, using the workload's pull
 secrets, service account name, node selector and tolerations. It executes `id`,
 mounts no data or API token, drops all capabilities, and stores the numeric user
-in its termination message. Owned probe Pods are reused and removed by garbage
-collection when the CR is deleted. The Operator service account needs `create`
-on Pods in addition to its existing read permissions, and `create` and `patch`
-on Events to record migration and helper events in the cluster namespace. For
+in its termination message. A probe Pod is named after the CR generation and
+its probe settings, and is reused while they stay the same. The Operator
+deletes the probe Pods of earlier CR generations, such as a probe that could
+not pull its image or could not be scheduled before the CR was corrected.
+Garbage collection removes the others when the CR is deleted. The Operator
+service account needs `create` and `delete` on Pods in addition to its existing
+read permissions, and `create` and `patch` on Events to record migration and
+helper events in the cluster namespace. For
 an upgrade, the previous identity comes from the recorded runtime user,
 explicit settings, or a probe of the image digest observed on existing Pods.
 A root-to-non-root migration that probes the target image keeps the resolved
@@ -75,6 +79,20 @@ In namespaces enforcing Restricted Pod Security, configure numeric UID/GID in th
 container security context to avoid identity probes whose user is not yet known
 to admission. Automatic root-owned volume repair still needs a policy exception
 or storage administrator preparation.
+
+Before the first rollout of a migration, the Operator dry-runs a Pod of the
+new revision, including the Workload Group helper, with the API server. Like
+the Pods of the StatefulSet, the dry-run Pod has the StatefulSet as its owner,
+or the cluster before the StatefulSet exists, so policies that reject Pods
+without an owner admit it. If
+admission rejects it, for example the root repair init in a Restricted
+namespace, the StatefulSet keeps its current template and every Pod keeps
+running. The `Reconciled` condition and a Warning event with the reason
+`VolumePermissionMigrationBlocked` quote the admission response. The Operator
+records nothing for the rejected migration, so you can declare `VerifyOnly` or
+restore the previous image without a rollback. If a later step stops the
+rollout instead, the recorded migration stays until restoring the previous
+image and configuration cancels it or a `VerifyOnly` declaration replaces it.
 
 ### Choose a PVC permission policy
 
@@ -112,6 +130,19 @@ Operator adds neither a repair init nor an automatic `fsGroup` in
 `VerifyOnly`. Kubernetes or a CSI driver can still apply a configured
 `fsGroup`. Use a target and a Pod template that pass namespace admission.
 
+On a running cluster, each old Pod keeps writing until it is replaced. A BE,
+for example, keeps creating tablet directories, snapshots and cache files.
+Files written after the preparation keep the old owner, and the check of the
+new Pod fails on them. Prepare each volume after its old Pod stops, or prepare
+the volumes in advance and prepare a volume again when the check of its new Pod
+fails. Only one Pod can mount a `ReadWriteOncePod` volume, so prepare such a
+volume on the storage side. The check runs again each time the init container
+restarts, so the Pod starts once the files are prepared. Delete the Pod to
+retry at once. The
+`VolumePermissionMigration` condition names the Pod. The log and the
+termination message of `check-volume-permissions` name the first path that the
+target user cannot use, with its owner, mode and modification time.
+
 Helm accepts the same object under the corresponding component values.
 For disaggregated compute groups, set the common object under
 `computeSpec.volumePermissionMigration`. The object under
@@ -125,8 +156,20 @@ The Operator stores progress in a ConfigMap named
 `progress.json` entry records the claim name, PVC UID, ordinal, migration
 direction, phase, and verified Pod revision. A claim reaches `Verified`
 after the permission init succeeds and a Pod on the target revision is
-Ready. The repair instructions omit verified claims. A PVC finalizer
-prevents name reuse while a repair is still armed.
+Ready. The repair instructions omit verified claims. While the repair of a
+claim is armed, the `doris.apache.org/volume-migration-protection`
+annotation and finalizer on the PVC prevent name reuse. The Operator removes
+them once the claim is verified, or once the migration is canceled or
+replaced, and at the latest when the PVC is deleted.
+
+The `VolumePermissionMigration` condition in the cluster status counts the
+verified claims of each migrating component. When a Pod of the migration
+revision cannot start, for example because of `ImagePullBackOff` or a failed
+permission check, the condition reason is `PodWaiting`, the message names the
+Pod and the container, and the Operator records a
+`VolumePermissionMigrationWaiting` Warning event. For a failed permission
+check, the message also says how to resolve it. See
+[Status conditions](#status-conditions).
 
 An unchanged old Pod at each affected ordinal proves that the new
 revision has not mounted those claims. In that case, restoring the
@@ -153,6 +196,46 @@ traversal permissions. Keep `root_squash`; the CPU helper does not solve
 this. Policies prohibiting every UID-0 container also prohibit automatic
 legacy ownership repair. Prepare storage externally in those environments.
 
+## Status conditions
+
+`status.conditions` of a `DorisCluster` or a `DorisDisaggregatedCluster`
+reports what keeps the Operator from applying the desired state. The message
+names each affected component by its field, such as `spec.beSpec` or
+`spec.computeGroups[cg1]`.
+
+| Condition | Status and reason | Meaning |
+| --- | --- | --- |
+| `Reconciled` | `True`, `Reconciled` | Every component reconciled without an error. The component statuses report whether the Pods are ready. |
+| `Reconciled` | `False`, `ImageIdentityPending` | The image identity Pod has not finished, or the Pods of an existing workload have not reported their image yet. This is a normal step, and the Operator checks again within seconds. |
+| `Reconciled` | `False`, `ImageIdentityBlocked` | The image identity Pod cannot finish: admission or quota rejects it, it cannot be scheduled, or its image cannot be pulled or started. It is also used when the image of an existing workload cannot be identified for a migration. |
+| `Reconciled` | `False`, `VolumePermissionMigrationBlocked` | The PVC permission migration rejects the requested change, or admission would reject the Pods of a new migration revision. |
+| `Reconciled` | `False`, `WorkloadGroupHelperBlocked` | The CPU helper cannot be added, or admission rejects or changes it. |
+| `Reconciled` | `False`, `InvalidConfiguration` | The Operator rejects a field or an annotation of the CR, such as an invalid `doris.apache.org/fe-heap-policy`. |
+| `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | Runtime configuration persistence cannot be prepared as requested. |
+| `Reconciled` | `False`, `WaitBackendUpgrade` | An FE image update waits for the backends to finish their update. |
+| `Reconciled` | `False`, `ReconcileFailed` | Another error. The message gives only the error category, and the Operator log has the error. |
+| `VolumePermissionMigration` | `True`, `InProgress` or `PodWaiting` | A PVC permission migration is in progress. See [Monitor or reverse a migration](#monitor-or-reverse-a-migration). |
+| `VolumePermissionMigration` | `False`, `Idle` | The last migration has ended. A cluster that never migrated has no such condition. |
+
+When several components are held, the reason is that of the first blocked
+component, and the message lists every component. A component that
+waits, is blocked or fails does not stop the others. In a `DorisCluster`,
+such a component keeps its last component status and skips its own cleanup
+until it reconciles, and the components reconcile in the order FE, BE, CN,
+Broker. In a `DorisDisaggregatedCluster`, the cleanup of removed compute
+groups waits until every component reconciles. The Operator logs a blocked state and records a
+Warning event with the same reason when the state appears or changes, and
+again every 10 minutes while it lasts. It checks a blocked component again
+after a delay that doubles from 10 seconds to 5 minutes, at once when the CR,
+its StatefulSets or its Pods change, and at the usual interval while the
+cluster is not healthy. Messages keep the reasons of admission and
+authorization, but not the values that other API errors can echo from the
+manifest.
+
+```shell
+kubectl get dcr <name> -o jsonpath='{range .status.conditions[*]}{.type}={.status} {.reason}: {.message}{"\n"}{end}'
+```
+
 ## Privileged helper
 
 `enableWorkloadGroup: true` on BE, CN, or a compute group requests Workload
@@ -166,7 +249,9 @@ records a `WorkloadGroupHelperAttached` event when it rolls out a new or
 changed helper for a component.
 
 Before a new helper rollout, the Operator dry-runs the generated Pod with
-the API server. The server must support restartable init sidecars, enabled by
+the API server. As in the migration check, the dry-run Pod has the
+StatefulSet as its owner, or the cluster before the StatefulSet exists. The
+server must support restartable init sidecars, enabled by
 default from Kubernetes 1.29. Namespace admission must allow the privileged
 sidecar, the host cgroup mount, and mount propagation. At startup the helper
 requires Linux cgroup v2, the CPU controller, and a containerd systemd scope
@@ -194,7 +279,7 @@ the stuck Pod deleted before it replaces it with the corrected template.
 
 | Diagnostic | Where to look |
 | --- | --- |
-| `HelperAdmissionBlocked` | Operator event and API admission response. |
+| `HelperAdmissionBlocked` | The `Reconciled` condition and the Warning event with the reason `WorkloadGroupHelperBlocked`, which quote the API admission response. |
 | `HelperPlatformUnsupported` | Operator output for API-side sidecar support, or helper logs for cgroup v2, controller, and CRI scope. |
 | `HelperHandshakeTimeout` or `HelperHandshakeRejected` | Helper and main startup logs for process identity, sidecar startup, and mount propagation. |
 | `HelperConfigInvalid` | The component security context, config mount, and effective `be.conf`. |

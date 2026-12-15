@@ -87,12 +87,22 @@ case "$mode" in
    fi
   }
   trap cleanup EXIT
+  # Files that the previous process wrote after a storage administrator
+  # prepared the volume keep their old owner. The check fails until they are
+  # prepared too, and runs again with each restart of this init container.
+  retry="Grant this user access to every file and directory on the volume; the check then passes on its next restart."
   for dir in "$@"; do
-   [[ -d "$dir" && ! -L "$dir" && -r "$dir" && -w "$dir" && -x "$dir" ]] ||
-    { echo "Volume is not accessible by $(id): $dir" >&2; exit 1; }
+   if [[ ! -d "$dir" || -L "$dir" || ! -r "$dir" || ! -w "$dir" || ! -x "$dir" ]]; then
+    echo "$(id) cannot use the volume directory $dir ($(stat -c 'owner %u:%g, mode %a' -- "$dir" 2>/dev/null || echo missing)). $retry" >&2
+    exit 1
+   fi
    if [[ "$mode" == verify-deep ]]; then
-    bad=$(find -P "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) -print -quit)
-    [[ -z "$bad" ]] || { echo "Storage administrator must grant $(id) access to: $bad" >&2; exit 1; }
+    bad=$(find -P "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) \
+     -printf '%p (owner %U:%G, mode %m, modified %TY-%Tm-%Td %TH:%TM)' -quit)
+    if [[ -n "$bad" ]]; then
+     echo "$(id) cannot use $bad on $dir. Files written after the volume was prepared, for example by the previous Pod, are a common cause. $retry" >&2
+     exit 1
+    fi
    fi
    probe=$(mktemp -d "$dir/.doris-permission-check.XXXXXXXX")
    touch "$probe/a"

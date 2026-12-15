@@ -110,7 +110,7 @@ type FeSpec struct {
 	// +optional
 	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
 
-	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
+	//the number of fe in election. electionNumber <= replicas, left as observers. default value=1
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
 	CommonSpec `json:",inline"`
@@ -381,6 +381,19 @@ type DorisDisaggregatedClusterStatus struct {
 
 	//is the most recent generation observed for DorisDisaggregatedCluster
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
+
+	// Conditions report the state of reconciliation that the component
+	// statuses do not show. Reconciled is False, with a reason and a message
+	// naming the component, when a configuration, an admission policy or a
+	// pending step stops the Operator from applying the desired state.
+	// VolumePermissionMigration is True while a PVC permission migration is in
+	// progress, and names a Pod of the migration that cannot start.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	// +patchMergeKey=type
+	// +patchStrategy=merge
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
 
 type MetaServiceStatus struct {

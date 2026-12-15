@@ -18,8 +18,11 @@
 package resource
 
 import (
+	"os"
 	"os/exec"
+	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -94,28 +97,89 @@ func TestDefaultBEInitOverridesNonRootPod(t *testing.T) {
 }
 
 func TestDefaultBEInitOnlyRaisesMapCountAndDisablesActiveSwap(t *testing.T) {
+	const (
+		raise   = "vm.max_map_count is 1999999, raising it to 2000000\nsysctl -w vm.max_map_count=2000000\n"
+		minimum = "vm.max_map_count is 2000000, at least 2000000\n"
+		ready   = "vm.max_map_count is 2000000 and swap is off\n"
+		node    = " on the node; this init container is retried until it succeeds. On nodes that are prepared in advance, systemInitMode: NodePrepared leaves it out.\n"
+	)
+	init := constructBeDefaultInitContainer("doris:be")
+	if init.TerminationMessagePolicy != corev1.TerminationMessageFallbackToLogsOnError {
+		t.Fatalf("termination message policy %q", init.TerminationMessagePolicy)
+	}
+	// Kubelet expands $(NAME) in arguments only for the container's own
+	// variables, and turns $$ into $.
+	if len(init.Env) != 0 || strings.Contains(init.Args[1], "$$") {
+		t.Fatal("kubelet would change the script")
+	}
+	swaps := func(names ...string) string {
+		path := filepath.Join(t.TempDir(), "swaps")
+		content := "Filename\t\t\t\tType\t\tSize\t\tUsed\t\tPriority\n"
+		for _, name := range names {
+			content += name + "\tfile\t\t1048572\t\t0\t\t-2\n"
+		}
+		if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
 	for _, tc := range []struct {
-		name, mapCount, activeSwap, want string
+		name, mapCount string
+		swaps          []string
+		// sysctlExit and swapoffExit are the exit codes of the commands.
+		// ignored makes them exit with 0 without changing anything, as
+		// procps sysctl does when it is denied the write.
+		sysctlExit, swapoffExit, exit int
+		ignored                       bool
+		want                          string
 	}{
-		{"low map count", "1999999", "", "sysctl -w vm.max_map_count=2000000\n"},
-		{"at minimum", "2000000", "", ""},
-		{"above minimum", "2000001", "", ""},
-		{"active swap", "2000000", "/swapfile", "swapoff -a\n"},
-		{"both conditions", "1999999", "/swapfile", "sysctl -w vm.max_map_count=2000000\nswapoff -a\n"},
+		{name: "low map count", mapCount: "1999999", want: raise + ready},
+		{name: "at minimum", mapCount: "2000000", want: minimum + ready},
+		{name: "above minimum", mapCount: "2000001",
+			want: "vm.max_map_count is 2000001, at least 2000000\nvm.max_map_count is 2000001 and swap is off\n"},
+		{name: "active swap", mapCount: "2000000", swaps: []string{"/swapfile"},
+			want: minimum + "swap is active on the node (/swapfile), turning it off\nswapoff -a\n" + ready},
+		{name: "two swaps", mapCount: "2000000", swaps: []string{"/swapfile", "/dev/sdb2"},
+			want: minimum + "swap is active on the node (/swapfile /dev/sdb2), turning it off\nswapoff -a\n" + ready},
+		{name: "both conditions", mapCount: "1999999", swaps: []string{"/swapfile"},
+			want: raise + "swap is active on the node (/swapfile), turning it off\nswapoff -a\n" + ready},
+		{name: "sysctl fails", mapCount: "1999999", sysctlExit: 255, exit: 1,
+			want: raise + "sysctl exited with code 255. Set vm.max_map_count to at least 2000000" + node},
+		{name: "sysctl write ignored", mapCount: "1999999", ignored: true, exit: 1,
+			want: raise + "vm.max_map_count is still 1999999. Set vm.max_map_count to at least 2000000" + node},
+		{name: "swap cannot be turned off", mapCount: "2000000", swaps: []string{"/var/lib/swap"}, swapoffExit: 32, exit: 1,
+			want: minimum + "swap is active on the node (/var/lib/swap), turning it off\nswapoff -a\n" +
+				"swapoff -a exited with code 32: swap cannot be turned off from this container. Turn swap off" + node},
+		{name: "swap stays on", mapCount: "2000000", swaps: []string{"/swapfile"}, ignored: true, exit: 1,
+			want: minimum + "swap is active on the node (/swapfile), turning it off\nswapoff -a\n" +
+				"swap is still active (/swapfile). Turn swap off" + node},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			init := constructBeDefaultInitContainer("doris:be")
-			// Replace host reads and writes while running the generated shell script.
+			// Replace host reads and writes while running the generated
+			// shell script. Its awk program reads a copy of /proc/swaps.
 			script := `cat() { printf '%s\n' "$test_map_count"; }
-awk() { printf '%s\n' "$test_active_swap"; }
-sysctl() { printf 'sysctl %s\n' "$*"; }
-swapoff() { printf 'swapoff %s\n' "$*"; }
+awk() { command awk "$1" "$test_swaps"; }
+sysctl() {
+    printf 'sysctl %s\n' "$*"
+    [ "$test_sysctl_exit" = 0 ] || return "$test_sysctl_exit"
+    [ -n "$test_ignored" ] || test_map_count=${2#*=}
+}
+swapoff() {
+    printf 'swapoff %s\n' "$*"
+    [ "$test_swapoff_exit" = 0 ] || return "$test_swapoff_exit"
+    [ -n "$test_ignored" ] || test_swaps=$test_no_swaps
+}
 `
 			cmd := exec.Command(init.Command[0], "-c", script+init.Args[1])
-			cmd.Env = append(cmd.Environ(), "test_map_count="+tc.mapCount, "test_active_swap="+tc.activeSwap)
-			got, err := cmd.CombinedOutput()
-			if err != nil || string(got) != tc.want {
-				t.Fatalf("got %q with %v, want %q", got, err, tc.want)
+			ignored := ""
+			if tc.ignored {
+				ignored = "yes"
+			}
+			cmd.Env = append(cmd.Environ(), "test_map_count="+tc.mapCount, "test_swaps="+swaps(tc.swaps...), "test_no_swaps="+swaps(),
+				"test_sysctl_exit="+strconv.Itoa(tc.sysctlExit), "test_swapoff_exit="+strconv.Itoa(tc.swapoffExit), "test_ignored="+ignored)
+			got, _ := cmd.CombinedOutput()
+			if exit := cmd.ProcessState.ExitCode(); exit != tc.exit || string(got) != tc.want {
+				t.Fatalf("got %q with exit code %d, want %q with %d", got, exit, tc.want, tc.exit)
 			}
 		})
 	}
@@ -216,6 +280,43 @@ func TestBESystemInitChecksEffectiveIdentityAndConfig(t *testing.T) {
 				t.Fatalf("unexpected policy %+v, error %v", policy, err)
 			}
 		})
+	}
+}
+
+func TestNonRootSystemInitialization(t *testing.T) {
+	si := &v1.SystemInitialization{Command: []string{"/sbin/sysctl", "-w", "vm.max_map_count=2000000"}}
+	for _, tc := range []struct {
+		name     string
+		custom   bool
+		pod, own *int64
+		want     int64
+	}{
+		{name: "no custom init", pod: pointer.Int64(10001)},
+		{name: "image identity", custom: true},
+		{name: "root Pod", custom: true, pod: pointer.Int64(0)},
+		{name: "non-root Pod", custom: true, pod: pointer.Int64(10001), want: 10001},
+		{name: "init overrides a non-root Pod with root", custom: true, pod: pointer.Int64(10001), own: pointer.Int64(0)},
+		{name: "init overrides a root Pod", custom: true, pod: pointer.Int64(0), own: pointer.Int64(20001), want: 20001},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// The default init is always present here and runs as root.
+			pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: tc.pod}}
+			if tc.custom {
+				constructInitContainers(false, v1.Component_BE, &pod, si)
+				pod.InitContainers[1].SecurityContext.RunAsUser = tc.own
+			} else {
+				constructInitContainers(false, v1.Component_BE, &pod, nil)
+			}
+			uid, nonRoot := NonRootSystemInitialization(&pod)
+			if uid != tc.want || nonRoot != (tc.want != 0) {
+				t.Fatalf("got %d, %v; want %d", uid, nonRoot, tc.want)
+			}
+		})
+	}
+	pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(10001)}}
+	constructDisaggregatedInitContainers(false, dv1.DisaggregatedBE, &pod, &dv1.SystemInitialization{Command: si.Command})
+	if uid, nonRoot := NonRootSystemInitialization(&pod); !nonRoot || uid != 10001 || pod.InitContainers[1].Name != SystemInitContainerName {
+		t.Fatalf("compute group custom init: %d, %v, %+v", uid, nonRoot, pod.InitContainers)
 	}
 }
 

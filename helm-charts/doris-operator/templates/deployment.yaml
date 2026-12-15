@@ -82,9 +82,7 @@ spec:
           args:
             - --leader-elect
           image: {{ .Values.dorisOperator.image.repository }}:{{ .Values.dorisOperator.image.tag }}
-          {{- if .Values.dorisOperator.image.imagePullPolicy }}
-          imagePullPolicy: {{ .Values.dorisOperator.image.imagePullPolicy }}
-          {{- end }}
+          imagePullPolicy: {{ include "operator.image.pullPolicy" . }}
           name: dorisoperator
           securityContext:
             allowPrivilegeEscalation: false

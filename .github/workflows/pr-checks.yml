@@ -19,12 +19,20 @@ name: PR Checks
 
 on:
   pull_request:
+  # A pull request run can restore only caches saved by its own pull request
+  # or by the default branch. Runs on master save the Go and EnvTest caches
+  # where the first run of every pull request can restore them.
+  push:
+    branches:
+      - master
 
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  # Each master commit gets its own group, so a later push does not cancel
+  # the run that saves the caches.
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
   cancel-in-progress: true
 
 defaults:
@@ -48,6 +56,17 @@ jobs:
         with:
           go-version-file: go.mod
           cache-dependency-path: go.sum
+
+      # The first check, so a missing license header skips the slower steps.
+      # license-eye v0.8.0 builds with the Go version in go.mod; v0.9.0 needs
+      # Go 1.25.
+      - name: Check license headers
+        env:
+          LICENSE_EYE_VERSION: v0.8.0
+        run: |
+          GOBIN="$RUNNER_TEMP/tools" go install \
+            "github.com/apache/skywalking-eyes/cmd/license-eye@$LICENSE_EYE_VERSION"
+          "$RUNNER_TEMP/tools/license-eye" -c .licenserc.yaml header check
 
       - name: Check gofmt
         run: |

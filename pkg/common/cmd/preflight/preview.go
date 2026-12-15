@@ -21,12 +21,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -89,7 +91,14 @@ func (c *templateClient) ReadImageIdentity(ctx context.Context, pod *corev1.Pod)
 	return result, nil
 }
 
-func (c *templateClient) Create(_ context.Context, obj client.Object, _ ...client.CreateOption) error {
+func (c *templateClient) Create(_ context.Context, obj client.Object, opts ...client.CreateOption) error {
+	options := client.CreateOptions{}
+	options.ApplyOptions(opts)
+	if _, pod := obj.(*corev1.Pod); pod && slices.Contains(options.DryRun, metav1.DryRunAll) {
+		// Preparation dry-runs the Pods of a new PVC migration revision. The
+		// report checks the admission of the complete representative Pod.
+		return nil
+	}
 	return c.recordMigration(obj)
 }
 

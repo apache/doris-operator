@@ -20,8 +20,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-
+	"errors"
 	"fmt"
+	"slices"
+	"strconv"
 	"strings"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -33,6 +35,8 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 )
 
 type identity struct {
@@ -85,7 +89,7 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	configured := configuredIdentity(template, main)
 	sc := &configured
 	if sc.RunAsUser != nil && *sc.RunAsUser == 0 && ptr.Deref(sc.RunAsNonRoot, false) {
-		return resolvedIdentity{}, fmt.Errorf("runAsNonRoot conflicts with UID 0")
+		return resolvedIdentity{}, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("runAsNonRoot conflicts with UID 0"))
 	}
 	if sc.RunAsUser != nil && sc.RunAsGroup != nil {
 		return resolvedIdentity{identity: identity{*sc.RunAsUser, *sc.RunAsGroup}}, nil
@@ -96,8 +100,9 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	sc.SeccompProfile = &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault}
 	key, _ := json.Marshal([]interface{}{owner.GetUID(), owner.GetGeneration(), main.Image, sc, template.ImagePullSecrets, template.NodeSelector, template.Tolerations, template.Affinity, template.ServiceAccountName, main.ImagePullPolicy})
 	digest := sha256.Sum256(key)
-	name := fmt.Sprintf("doris-image-user-%x", digest[:12])
-	probe := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace()}, Spec: corev1.PodSpec{
+	name := fmt.Sprintf("%s%x", probePrefix, digest[:12])
+	probe := corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: owner.GetNamespace(),
+		Annotations: map[string]string{probeGenerationAnnotation: strconv.FormatInt(owner.GetGeneration(), 10)}}, Spec: corev1.PodSpec{
 		RestartPolicy: corev1.RestartPolicyNever, AutomountServiceAccountToken: ptr.To(false),
 		ImagePullSecrets: template.ImagePullSecrets, ServiceAccountName: template.ServiceAccountName,
 		NodeSelector: template.NodeSelector, Tolerations: template.Tolerations, Affinity: probeAffinity(template),
@@ -120,40 +125,108 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 			return resolvedIdentity{}, err
 		}
 		if err := c.Create(ctx, &probe); err != nil && !apierrors.IsAlreadyExists(err) {
+			if rejectedByAPI(err) {
+				// Namespace admission or quota rejects the probe until the
+				// configuration or the namespace changes.
+				return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, err)
+			}
 			return resolvedIdentity{}, err
 		}
-		return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe %s", name)
+		return resolvedIdentity{}, condition.Wait(condition.ReasonImageIdentityPending, fmt.Errorf("waiting for image identity probe %s", name))
 	}
 	if err != nil {
 		return resolvedIdentity{}, err
 	}
 	if !metav1.IsControlledBy(&existing, owner) {
-		return resolvedIdentity{}, fmt.Errorf("image probe %s is not owned by this cluster", name)
+		return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image probe %s is not owned by this cluster", name))
 	}
 	for _, status := range existing.Status.ContainerStatuses {
 		if status.Name == "identity" {
 			return readIdentityStatus(status, sc, main.Image)
 		}
 	}
-	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe %s", name)
+	if unschedulable(&existing) {
+		return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image identity probe is waiting (%s)", corev1.PodReasonUnschedulable))
+	}
+	return resolvedIdentity{}, condition.Wait(condition.ReasonImageIdentityPending, fmt.Errorf("waiting for image identity probe %s", name))
+}
+
+const (
+	// probePrefix starts the name of each image identity probe Pod.
+	probePrefix = "doris-image-user-"
+	// probeGenerationAnnotation records the generation of the cluster that
+	// a probe Pod serves.
+	probeGenerationAnnotation = "doris.apache.org/probe-generation"
+)
+
+// DeleteSupersededProbes deletes the image identity probe Pods of the cluster
+// from its earlier generations. A probe's name includes the generation, so
+// the Operator never reads them again. This removes, for example, a probe that
+// cannot pull its image or cannot be scheduled after the cluster is corrected.
+// It keeps a probe without the generation, which an earlier Operator created:
+// the current generation may still read it.
+func DeleteSupersededProbes(ctx context.Context, c client.Client, owner client.Object) error {
+	var pods corev1.PodList
+	if err := c.List(ctx, &pods, client.InNamespace(owner.GetNamespace())); err != nil {
+		return err
+	}
+	var errs []error
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		if !strings.HasPrefix(pod.Name, probePrefix) || !metav1.IsControlledBy(pod, owner) || !pod.DeletionTimestamp.IsZero() {
+			continue
+		}
+		if generation, err := strconv.ParseInt(pod.Annotations[probeGenerationAnnotation], 10, 64); err != nil || generation >= owner.GetGeneration() {
+			continue
+		}
+		if err := c.Delete(ctx, pod, client.Preconditions{UID: &pod.UID}); client.IgnoreNotFound(err) != nil {
+			errs = append(errs, fmt.Errorf("delete superseded image identity probe %s: %w", pod.Name, err))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext, requested string) (resolvedIdentity, error) {
 	if t := status.State.Terminated; t != nil {
 		id, err := parseIdentity(t.Message)
 		if t.ExitCode != 0 || err != nil {
-			return resolvedIdentity{}, fmt.Errorf("image identity probe failed to produce a UID and GID")
+			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image identity probe failed to produce a UID and GID"))
 		}
 		if ptr.Deref(sc.RunAsUser, id.UID) != id.UID || ptr.Deref(sc.RunAsGroup, id.GID) != id.GID ||
 			(id.UID == 0 && ptr.Deref(sc.RunAsNonRoot, false)) {
-			return resolvedIdentity{}, fmt.Errorf("image identity probe contradicts the configured runtime user")
+			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image identity probe contradicts the configured runtime user"))
 		}
 		return resolvedIdentity{id, pinnedImage(requested, status.ImageID)}, nil
 	}
 	if w := status.State.Waiting; w != nil {
-		return resolvedIdentity{}, fmt.Errorf("image identity probe is waiting (%s)", w.Reason)
+		err := fmt.Errorf("image identity probe is waiting (%s)", w.Reason)
+		if stuckWaiting(w.Reason) {
+			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, err)
+		}
+		return resolvedIdentity{}, condition.Wait(condition.ReasonImageIdentityPending, err)
 	}
-	return resolvedIdentity{}, fmt.Errorf("waiting for image identity probe")
+	return resolvedIdentity{}, condition.Wait(condition.ReasonImageIdentityPending, fmt.Errorf("waiting for image identity probe"))
+}
+
+// rejectedByAPI reports a request that the API server rejected: admission,
+// quota or validation keeps rejecting it until something changes.
+func rejectedByAPI(err error) bool {
+	return condition.Rejected(err) || apierrors.IsInvalid(err) || apierrors.IsBadRequest(err)
+}
+
+// stuckWaitingReasons are container waiting reasons that do not resolve
+// without a change, such as new pull credentials or a corrected image.
+var stuckWaitingReasons = []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull",
+	"CreateContainerConfigError", "CreateContainerError", "RunContainerError", "CrashLoopBackOff"}
+
+func stuckWaiting(reason string) bool {
+	return slices.Contains(stuckWaitingReasons, reason)
+}
+
+func unschedulable(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
+		return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable
+	})
 }
 
 func probeAffinity(template *corev1.PodSpec) *corev1.Affinity {
@@ -180,12 +253,17 @@ func pullableImage(id string) string {
 }
 
 // probeStuck reports a probe that cannot finish without a change: namespace
-// admission rejected it, or its image cannot be pulled or started.
+// admission rejected it, it cannot be scheduled, or its image cannot be
+// pulled or started.
 func probeStuck(err error) bool {
-	if apierrors.IsForbidden(err) || apierrors.IsInvalid(err) {
+	if rejectedByAPI(err) {
 		return true
 	}
-	for _, reason := range []string{"ErrImagePull", "ImagePullBackOff", "InvalidImageName", "ErrImageNeverPull", "CreateContainerConfigError", "probe failed"} {
+	if classified, ok := condition.From(err); ok {
+		return !classified.Waiting
+	}
+	// Preflight reads the probe through its own client.
+	for _, reason := range slices.Concat(stuckWaitingReasons, []string{corev1.PodReasonUnschedulable, "probe failed"}) {
 		if strings.Contains(err.Error(), reason) {
 			return true
 		}
@@ -234,40 +312,54 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 	if image := pullableImage(main.Image); image != "" {
 		return image, nil
 	}
+	blocked := func(format string, args ...any) error {
+		return condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf(format, args...))
+	}
 	if old.Spec.Selector == nil || old.UID == "" {
-		return "", fmt.Errorf("cannot identify running Pods for StatefulSet %s", old.Name)
+		return "", blocked("cannot identify running Pods for StatefulSet %s", old.Name)
 	}
 	selector, err := metav1.LabelSelectorAsSelector(old.Spec.Selector)
 	if err != nil {
-		return "", err
+		return "", blocked("cannot identify running Pods for StatefulSet %s: %w", old.Name, err)
 	}
 	var pods corev1.PodList
 	if err := c.List(ctx, &pods, client.InNamespace(old.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return "", err
 	}
 	var digest string
+	starting := false
 	for _, pod := range pods.Items {
 		if !metav1.IsControlledBy(&pod, old) ||
 			(old.Status.UpdateRevision != "" && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != old.Status.UpdateRevision) {
 			continue
 		}
+		starting = starting || (pod.DeletionTimestamp.IsZero() && stuckPodReason(&pod) == "")
 		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name != main.Name || status.ImageID == "" {
 				continue
 			}
 			candidate := imageDigest(status.ImageID)
 			if candidate == "" {
-				return "", fmt.Errorf("no pullable image digest observed for %s", main.Image)
+				return "", blocked("no pullable image digest observed for %s", main.Image)
 			}
 			if digest != "" && digest != candidate {
-				return "", fmt.Errorf("existing Pods have ambiguous image digests for %s", main.Image)
+				return "", blocked("existing Pods have ambiguous image digests for %s", main.Image)
 			}
 			digest = candidate
 		}
 	}
+	if digest == "" {
+		err := fmt.Errorf("no pullable image digest observed for %s", main.Image)
+		if starting {
+			// A Pod reports its image once its container is created.
+			return "", condition.Wait(condition.ReasonImageIdentityPending, err)
+		}
+		// No Pod runs, for example at zero replicas, or none can start.
+		return "", condition.Block(condition.ReasonImageIdentityBlocked, err)
+	}
 	repository := imageRepository(main.Image)
-	if digest == "" || repository == "" {
-		return "", fmt.Errorf("no pullable image digest observed for %s", main.Image)
+	if repository == "" {
+		return "", blocked("no pullable image digest observed for %s", main.Image)
 	}
 	return repository + "@" + digest, nil
 }

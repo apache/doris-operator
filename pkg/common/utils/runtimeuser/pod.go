@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 
@@ -97,7 +98,7 @@ func PrepareBackend(ctx context.Context, c client.Client, owner client.Object, s
 func prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, migration *dorisv1.VolumePermissionMigration) error {
 	request, err := readMigrationRequest(migration)
 	if err != nil {
-		return fmt.Errorf("%w for %s: %w", errVolumeMigration, st.Name, err)
+		return migrationError(st, err)
 	}
 	p := &st.Spec.Template.Spec
 	i := mainIndex(p)
@@ -107,11 +108,11 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	main := &p.Containers[i]
 	configured := configuredIdentity(p, *main)
 	if ptr.Deref(configured.RunAsNonRoot, false) && configured.RunAsUser != nil && *configured.RunAsUser == 0 {
-		return fmt.Errorf("runAsNonRoot conflicts with UID 0")
+		return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("runAsNonRoot conflicts with UID 0"))
 	}
 	if backend != nil {
 		if err := resource.ValidateBESystemInitMode(backend.SystemInitMode, backend.SkipDefaultSystemInit); err != nil {
-			return err
+			return condition.Block(condition.ReasonInvalidConfiguration, err)
 		}
 	}
 	requestedImage := main.Image
@@ -184,6 +185,9 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		}
 		target, err = resolve(ctx, c, owner, p, probeContainer)
 		if err != nil {
+			if rejectedByAPI(err) {
+				err = fmt.Errorf("%w; declare runAsUser and runAsGroup to skip the image identity probe, or set Pod-level runAsNonRoot: true for a non-root image", err)
+			}
 			return fmt.Errorf("target runtime identity for %s: %w", requestedImage, err)
 		}
 	}
@@ -208,7 +212,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 			if ptr.Deref(oldConfig.RunAsUser, request.source.UID) != request.source.UID ||
 				ptr.Deref(oldConfig.RunAsGroup, request.source.GID) != request.source.GID ||
 				(ptr.Deref(oldConfig.RunAsNonRoot, false) && request.source.UID == 0) {
-				return fmt.Errorf("volumePermissionMigration.source conflicts with the previous StatefulSet runtime identity")
+				return migrationError(st, fmt.Errorf("volumePermissionMigration.source conflicts with the previous StatefulSet runtime identity"))
 			}
 			source = request.source
 			sourceOrigin = "declared migration source"
@@ -241,7 +245,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if request.mode == migrationAuto && source != nil && source.UID == 0 && target.UID != 0 &&
 		(configured.RunAsUser == nil || configured.RunAsGroup == nil) && pullableImage(main.Image) == "" {
 		if target.image == "" {
-			return fmt.Errorf("target image %s has no pullable digest for PVC migration", requestedImage)
+			return migrationError(st, fmt.Errorf("target image %s has no pullable digest for PVC migration", requestedImage))
 		}
 		main.Image = target.image
 	}
@@ -249,7 +253,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		// The node initializer uses the same policy as Preflight. Apply it after
 		// image identity resolution, including when only the image supplies a UID.
 		if _, err := resource.ApplyBESystemInitForUser(p, i, target.UID, backend.SystemInitMode, backend.SkipDefaultSystemInit, backend.Config); err != nil {
-			return err
+			return condition.Block(condition.ReasonInvalidConfiguration, err)
 		}
 		// A non-root process gets Workload Group CPU control from the helper
 		// that AttachHelper adds after the configuration initializers.
@@ -259,7 +263,32 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	}
 	plan, err := planVolumeMigration(ctx, c, owner, st, oldState, main, request, source, target.identity, sourceImage, requestedImage)
 	if err != nil {
-		return fmt.Errorf("%w for %s: %w", errVolumeMigration, st.Name, err)
+		return migrationError(st, err)
+	}
+	// publish completes a rendered template. A plan that publishes its
+	// migration attempt for the first time records the attempt and protects
+	// its PVCs only after the Pods of the new revision pass admission.
+	publish := func(err error) error {
+		if err != nil || plan.record == nil {
+			return err
+		}
+		// The Pods of the new revision also carry the Workload Group helper
+		// that is attached after preparation.
+		revision := st
+		if backend != nil && backend.WorkloadGroup {
+			revision = st.DeepCopy()
+			if attachHelper(revision, true) != nil {
+				// AttachHelper reports the configuration error.
+				revision = st
+			}
+		}
+		if err := admitMigration(ctx, c, owner, oldState, revision, target.identity, plan); err != nil {
+			return err
+		}
+		if err := plan.record(ctx); err != nil {
+			return migrationError(st, err)
+		}
+		return nil
 	}
 	if st.Spec.Template.Annotations == nil {
 		st.Spec.Template.Annotations = map[string]string{}
@@ -279,7 +308,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		st.Spec.Template.Annotations[requestedImageAnnotation] = ""
 	}
 	if target.UID == 0 && !plan.verifyOnly {
-		return nil
+		return publish(nil)
 	}
 	if target.UID == 0 {
 		if main.SecurityContext == nil {
@@ -289,7 +318,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		}
 		main.SecurityContext.RunAsUser = ptr.To(target.UID)
 		main.SecurityContext.RunAsGroup = ptr.To(target.GID)
-		return addPermissionContainers(st, main, target.identity, plan)
+		return publish(addPermissionContainers(st, main, target.identity, plan))
 	}
 	if p.SecurityContext == nil {
 		p.SecurityContext = &corev1.PodSecurityContext{}
@@ -318,7 +347,8 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		sc = &corev1.SecurityContext{}
 	}
 	if sc.Privileged != nil && *sc.Privileged {
-		return fmt.Errorf("a non-root Doris main container must not be privileged; enableWorkloadGroup provides CPU control through the helper")
+		return condition.Block(condition.ReasonInvalidConfiguration,
+			fmt.Errorf("a non-root Doris main container must not be privileged; enableWorkloadGroup provides CPU control through the helper"))
 	}
 	sc.RunAsUser = ptr.To(target.UID)
 	sc.RunAsGroup = ptr.To(target.GID)
@@ -330,7 +360,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if backend != nil {
 		setEnv(main, resource.ENABLE_WORKLOAD_GROUP, "false")
 	}
-	return addPermissionContainers(st, main, target.identity, plan)
+	return publish(addPermissionContainers(st, main, target.identity, plan))
 }
 
 func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, target identity, plan volumePlan) error {
@@ -349,9 +379,12 @@ func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, tar
 	if plan.deep {
 		mode = "verify-deep"
 	}
+	// The termination message of a failed init names the path and its owner
+	// in the Pod status.
 	check := corev1.Container{Name: permissionCheckName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
 		Command:         []string{"/bin/bash", "-ec", shellCommand(permissionScript), "permissions", mode},
-		SecurityContext: checkContext, VolumeMounts: mounts, Resources: main.Resources}
+		SecurityContext: checkContext, VolumeMounts: mounts, Resources: main.Resources,
+		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError}
 	for _, mount := range mounts {
 		check.Command = append(check.Command, mount.MountPath)
 	}
@@ -359,7 +392,7 @@ func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, tar
 	if plan.repair {
 		for _, volume := range p.Volumes {
 			if volume.Name == volumePlanVolume {
-				return fmt.Errorf("volume name %s is reserved for PVC migration", volume.Name)
+				return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("volume name %s is reserved for PVC migration", volume.Name))
 			}
 		}
 		p.Volumes = append(p.Volumes, corev1.Volume{Name: volumePlanVolume, VolumeSource: corev1.VolumeSource{
@@ -372,8 +405,9 @@ func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, tar
 			Env: []corev1.EnvVar{{Name: "DORIS_MIGRATION_POD", ValueFrom: &corev1.EnvVarSource{
 				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
 			}}},
-			VolumeMounts: []corev1.VolumeMount{{Name: volumePlanVolume, MountPath: volumePlanMount, ReadOnly: true}},
-			Resources:    main.Resources,
+			VolumeMounts:             []corev1.VolumeMount{{Name: volumePlanVolume, MountPath: volumePlanMount, ReadOnly: true}},
+			Resources:                main.Resources,
+			TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
 			SecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0)),
 				RunAsNonRoot: ptr.To(false), Privileged: ptr.To(false), AllowPrivilegeEscalation: ptr.To(false),
 				Capabilities: &corev1.Capabilities{Drop: []corev1.Capability{"ALL"}, Add: []corev1.Capability{"CHOWN", "FOWNER", "DAC_OVERRIDE"}}},
