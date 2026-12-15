@@ -26,9 +26,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) corev1.PodTemplateSpec {
+func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_CN)
-	resource.AddTerminationGracePeriodSeconds(&podTemplateSpec, config, resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS)
+	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
 	cnContainer := cn.cnContainer(dcr)
@@ -36,7 +38,7 @@ func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.CnSpec.ContainerSecurityContext)
 	podTemplateSpec.Spec.Containers = containers
-	return podTemplateSpec
+	return podTemplateSpec, nil
 }
 
 func (cn *Controller) cnContainer(dcr *v1.DorisCluster) corev1.Container {

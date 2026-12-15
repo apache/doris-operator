@@ -23,8 +23,9 @@ import (
 	appv1 "k8s.io/api/apps/v1"
 )
 
-func (cn *Controller) buildCnStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}) appv1.StatefulSet {
+func (cn *Controller) buildCnStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}) (appv1.StatefulSet, error) {
 	statefulSet := resource.NewStatefulSet(dcr, config, v1.Component_CN)
-	statefulSet.Spec.Template = cn.buildCnPodTemplateSpec(dcr, config)
-	return statefulSet
+	var err error
+	statefulSet.Spec.Template, err = cn.buildCnPodTemplateSpec(dcr, config)
+	return statefulSet, err
 }

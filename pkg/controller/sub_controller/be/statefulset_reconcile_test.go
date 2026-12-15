@@ -35,12 +35,16 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func newBEReplicaTestStatefulSet(n int32) *appsv1.StatefulSet {
+func newBEReplicaTestStatefulSet(t *testing.T, n int32) *appsv1.StatefulSet {
+	t.Helper()
 	bc := &Controller{}
 	dcr := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test"}, Spec: dorisv1.DorisClusterSpec{
 		FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(3)), Image: "doris:fe"}},
 		BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(n), Image: "doris:be"}}}}
-	st := bc.buildBEStatefulSet(dcr, map[string]interface{}{})
+	st, err := bc.buildBEStatefulSet(dcr, map[string]interface{}{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	return &st
 }
 func cacheBEStatefulSetHash(st *appsv1.StatefulSet) {
@@ -59,7 +63,7 @@ func TestBEStatefulSetReconcilesReplicaDrift(t *testing.T) {
 		{"legacy_env_scale_up", 21, 20, 20, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			actual := newBEReplicaTestStatefulSet(tt.cached)
+			actual := newBEReplicaTestStatefulSet(t, tt.cached)
 			if tt.legacy {
 				actual.Spec.Template.Spec.Containers[0].Env = append(actual.Spec.Template.Spec.Containers[0].Env, corev1.EnvVar{Name: "CONFIGMAP_MOUNT_PATH", Value: "/etc/doris"})
 			}
@@ -68,7 +72,7 @@ func TestBEStatefulSetReconcilesReplicaDrift(t *testing.T) {
 			originalTemplate := actual.Spec.Template.DeepCopy()
 			c := fake.NewClientBuilder().WithObjects(actual).Build()
 			bc := &Controller{}
-			desired := newBEReplicaTestStatefulSet(tt.desired)
+			desired := newBEReplicaTestStatefulSet(t, tt.desired)
 			if err := k8s.ApplyStatefulSet(context.Background(), c, desired, bc.statefulSetsEqual); err != nil {
 				t.Fatal(err)
 			}
@@ -83,7 +87,7 @@ func TestBEStatefulSetReconcilesReplicaDrift(t *testing.T) {
 				t.Fatal("replica-only update changed pod template")
 			}
 			t.Logf("replicas=%d pod template unchanged", *got.Spec.Replicas)
-			if !tt.legacy && !bc.statefulSetsEqual(newBEReplicaTestStatefulSet(tt.desired), got) {
+			if !tt.legacy && !bc.statefulSetsEqual(newBEReplicaTestStatefulSet(t, tt.desired), got) {
 				t.Fatal("repeat comparison should be equal")
 			}
 		})
@@ -92,7 +96,7 @@ func TestBEStatefulSetReconcilesReplicaDrift(t *testing.T) {
 func TestBEStatefulSetCreatesMissingResource(t *testing.T) {
 	c := fake.NewClientBuilder().Build()
 	bc := &Controller{}
-	desired := newBEReplicaTestStatefulSet(20)
+	desired := newBEReplicaTestStatefulSet(t, 20)
 	if err := k8s.ApplyStatefulSet(context.Background(), c, desired, bc.statefulSetsEqual); err != nil {
 		t.Fatal(err)
 	}

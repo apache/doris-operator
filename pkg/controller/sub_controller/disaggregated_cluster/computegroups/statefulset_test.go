@@ -113,12 +113,16 @@ func Test_NewPodTemplateSpec_TerminationGracePeriodSeconds(t *testing.T) {
 	}
 
 	dcgs := &DisaggregatedComputeGroupsController{}
-	pts := dcgs.NewPodTemplateSpec(ddc, map[string]string{}, map[string]interface{}{}, cg)
+	defaults := dcgs.NewPodTemplateSpec(ddc, map[string]string{}, nil, cg)
+	if got := pointer.Int64Deref(defaults.Spec.TerminationGracePeriodSeconds, -1); got != 200 {
+		t.Fatalf("expected 200 seconds by default, got %d", got)
+	}
+	pts := dcgs.NewPodTemplateSpec(ddc, map[string]string{}, map[string]interface{}{resource.GRACE_SHUTDOWN_WAIT_SECONDS: "120", resource.GRACE_SHUTDOWN_POST_DELAY_SECONDS: "45"}, cg)
 	if pts.Spec.TerminationGracePeriodSeconds == nil {
 		t.Fatalf("expected BE terminationGracePeriodSeconds")
 	}
-	if *pts.Spec.TerminationGracePeriodSeconds != resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS {
-		t.Errorf("expected BE terminationGracePeriodSeconds=%d, got %d", resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS, *pts.Spec.TerminationGracePeriodSeconds)
+	if *pts.Spec.TerminationGracePeriodSeconds != 215 {
+		t.Errorf("expected BE terminationGracePeriodSeconds=%d, got %d", 215, *pts.Spec.TerminationGracePeriodSeconds)
 	}
 	foundRuntimeVolume := false
 	for _, v := range pts.Spec.Volumes {

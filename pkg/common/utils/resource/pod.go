@@ -102,7 +102,13 @@ const (
 	DISAGGREGATED_MS_MAIN_CONTAINER_NAME = "metaservice"
 
 	DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS int64 = 330
-	DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS int64 = 200
+
+	// The BE waits for local queries, then for fragments on other BEs.
+	defaultBEGraceWaitSeconds      int64 = 120
+	defaultBEGracePostDelaySeconds int64 = 30
+	// Leave time for the preStop script and process exit.
+	beShutdownMarginSeconds                     int64 = 50
+	DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS       = defaultBEGraceWaitSeconds + defaultBEGracePostDelaySeconds + beShutdownMarginSeconds
 )
 
 type ProbeType string
@@ -1206,6 +1212,44 @@ func AddTerminationGracePeriodSeconds(tplSpec *corev1.PodTemplateSpec, config ma
 	if seconds > 0 {
 		tplSpec.Spec.TerminationGracePeriodSeconds = &seconds
 	}
+}
+
+// BEShutdownSettingError names the invalid setting without exposing the
+// supplied value in preflight reports or cluster status.
+type BEShutdownSettingError struct {
+	key string
+}
+
+func (e *BEShutdownSettingError) Error() string {
+	return fmt.Sprintf("be.conf: %s must be an integer between 0 and 2147483647", e.key)
+}
+
+// AddBETerminationGracePeriodSeconds sets the total shutdown budget for BE,
+// CN and compute group Pods. Both settings are Int32 in be.conf. Parse them
+// once and add in int64 so even the largest valid inputs fit.
+func AddBETerminationGracePeriodSeconds(tpl *corev1.PodTemplateSpec, config map[string]interface{}) error {
+	seconds := func(key string, fallback int64) (int64, error) {
+		value, present := config[key]
+		if !present {
+			return fallback, nil
+		}
+		raw, _ := value.(string)
+		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+		if err != nil || n < 0 {
+			return 0, &BEShutdownSettingError{key: key}
+		}
+		return n, nil
+	}
+	wait, err := seconds(GRACE_SHUTDOWN_WAIT_SECONDS, defaultBEGraceWaitSeconds)
+	if err != nil {
+		return err
+	}
+	delay, err := seconds(GRACE_SHUTDOWN_POST_DELAY_SECONDS, defaultBEGracePostDelaySeconds)
+	if err != nil {
+		return err
+	}
+	tpl.Spec.TerminationGracePeriodSeconds = ptr.To(wait + delay + beShutdownMarginSeconds)
+	return nil
 }
 
 // getProbe describe a health check.

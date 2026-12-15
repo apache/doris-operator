@@ -27,6 +27,7 @@ import (
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -58,7 +59,14 @@ func (dcgs *DisaggregatedComputeGroupsController) newCGPodsSelector(ddcName /*Di
 	}
 }
 
+// NewStatefulset retains the original builder API. Reconciliation and
+// preflight use RenderStatefulSet to report invalid shutdown settings.
 func (dcgs *DisaggregatedComputeGroupsController) NewStatefulset(ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, cvs map[string]interface{}) *appv1.StatefulSet {
+	st, _ := dcgs.newStatefulset(ddc, cg, cvs)
+	return st
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) newStatefulset(ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, cvs map[string]interface{}) (*appv1.StatefulSet, error) {
 	st := dcgs.NewDefaultStatefulset(ddc)
 	uniqueId := cg.UniqueId
 	matchLabels := dcgs.newCGPodsSelector(ddc.Name, uniqueId)
@@ -78,16 +86,24 @@ func (dcgs *DisaggregatedComputeGroupsController) NewStatefulset(ddc *dv1.DorisD
 		st.Spec.Replicas = cg.Replicas
 		st.Spec.VolumeClaimTemplates = vcts
 		st.Spec.ServiceName = ddc.GetCGServiceName(cg)
-		pts := dcgs.NewPodTemplateSpec(ddc, matchLabels, cvs, cg)
-		st.Spec.Template = pts
 	}()
-
-	return st
+	var err error
+	st.Spec.Template, err = dcgs.newPodTemplateSpec(ddc, matchLabels, cvs, cg)
+	return st, err
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) NewPodTemplateSpec(ddc *dv1.DorisDisaggregatedCluster, selector map[string]string, cvs map[string]interface{}, cg *dv1.ComputeGroup) corev1.PodTemplateSpec {
+	pts, _ := dcgs.newPodTemplateSpec(ddc, selector, cvs, cg)
+	return pts
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) newPodTemplateSpec(ddc *dv1.DorisDisaggregatedCluster, selector map[string]string, cvs map[string]interface{}, cg *dv1.ComputeGroup) (corev1.PodTemplateSpec, error) {
 	pts := resource.NewPodTemplateSpecWithCommonSpec(cg.SkipDefaultSystemInit, &cg.CommonSpec, dv1.DisaggregatedBE)
-	resource.AddTerminationGracePeriodSeconds(&pts, cvs, resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS)
+	err := resource.AddBETerminationGracePeriodSeconds(&pts, cvs)
+	if err != nil {
+		// Legacy builders cannot return errors. Keep their default on invalid input.
+		pts.Spec.TerminationGracePeriodSeconds = ptr.To(resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS)
+	}
 	//pod template metadata.
 	func() {
 		l := (resource.Labels)(selector)
@@ -130,7 +146,7 @@ func (dcgs *DisaggregatedComputeGroupsController) NewPodTemplateSpec(ddc *dv1.Do
 	cgUniqueId := selector[dv1.DorisDisaggregatedComputeGroupUniqueId]
 	pts.Spec.Affinity = dcgs.ConstructDefaultAffinity(dv1.DorisDisaggregatedComputeGroupUniqueId, cgUniqueId, pts.Spec.Affinity)
 
-	return pts
+	return pts, err
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) NewCGContainer(ddc *dv1.DorisDisaggregatedCluster, cvs map[string]interface{}, cg *dv1.ComputeGroup) corev1.Container {

@@ -24,10 +24,11 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-func (be *Controller) buildBEStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}) appv1.StatefulSet {
+func (be *Controller) buildBEStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}) (appv1.StatefulSet, error) {
 	st := resource.NewStatefulSet(dcr, config, v1.Component_BE)
-	st.Spec.Template = be.buildBEPodTemplateSpec(dcr, config)
-	return st
+	var err error
+	st.Spec.Template, err = be.buildBEPodTemplateSpec(dcr, config)
+	return st, err
 }
 
 func (be *Controller) useNewDefaultValuesInStatefulset(st *appv1.StatefulSet) {
