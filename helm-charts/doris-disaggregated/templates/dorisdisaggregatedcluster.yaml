@@ -66,18 +66,7 @@ spec:
     {{- if .Values.msSpec.resources }}
     {{- toYaml .Values.msSpec.resources | nindent 4 }}
     {{- end }}
-    {{- if .Values.msSpec.nodeSelector }}
-    nodeSelector:
-    {{- toYaml .Values.msSpec.nodeSelector | nindent 6 }}
-    {{- end }}
-    {{- if .Values.msSpec.tolerations }}
-    tolerations:
-    {{- toYaml .Values.msSpec.tolerations | nindent 4 }}
-    {{- end }}
-    {{- if .Values.msSpec.affinity }}
-    affinity:
-    {{- toYaml .Values.msSpec.affinity | nindent 6 }}
-    {{- end }}
+    {{- include "doris-disaggregated.scheduling" .Values.msSpec }}
   feSpec:
     {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
     volumePermissionMigration:
@@ -112,30 +101,20 @@ spec:
     persistentVolumes:
     {{- toYaml .Values.feSpec.persistentVolumes | nindent 4 }}
     {{- end }}
-    {{- if .Values.feSpec.nodeSelector }}
-    nodeSelector:
-    {{- toYaml .Values.feSpec.nodeSelector | nindent 6 }}
-    {{- end }}
-    {{- if .Values.feSpec.tolerations }}
-    tolerations:
-    {{- toYaml .Values.feSpec.tolerations | nindent 4 }}
-    {{- end }}
-    {{- if .Values.feSpec.affinity }}
-    affinity:
-    {{- toYaml .Values.feSpec.affinity | nindent 6 }}
-    {{- end }}
+    {{- include "doris-disaggregated.scheduling" .Values.feSpec }}
   computeGroups:
   {{- $originalContext := . -}}
   {{- range $index, $cgName := .Values.computeGroupNames }}
   - uniqueId: {{ $cgName }}
-    {{- $baseSpec := $originalContext.Values.computeSpec }}
     {{- $groupOverride := index ($originalContext.Values.computeGroupOverrides | default dict) $cgName | default dict }}
-    {{- $compute := mergeOverwrite (deepCopy $baseSpec) (omit $groupOverride "volumePermissionMigration" "securityContext" "containerSecurityContext") }}
-    {{- range $key := list "volumePermissionMigration" "securityContext" "containerSecurityContext" }}
+    {{- $compute := deepCopy $originalContext.Values.computeSpec }}
+    {{- /* Remove inherited fields before merging so an override can replace or clear the whole value. */}}
+    {{- range $key := list "volumePermissionMigration" "securityContext" "containerSecurityContext" "nodeSelector" "tolerations" "affinity" }}
       {{- if hasKey $groupOverride $key }}
-        {{- $_ := set $compute $key (index $groupOverride $key) }}
+        {{- $_ := unset $compute $key }}
       {{- end }}
     {{- end }}
+    {{- $_ := mergeOverwrite $compute $groupOverride }}
     {{- if ne $compute.volumePermissionMigration nil }}
     volumePermissionMigration:
       {{- toYaml $compute.volumePermissionMigration | nindent 6 }}
@@ -178,16 +157,5 @@ spec:
     persistentVolumes:
     {{- toYaml $compute.persistentVolumes | nindent 4 }}
     {{- end }}
-    {{- if $originalContext.Values.computeSpec.nodeSelector }}
-    nodeSelector:
-    {{- toYaml $originalContext.Values.computeSpec.nodeSelector | nindent 6 }}
-    {{- end }}
-    {{- if $originalContext.Values.computeSpec.tolerations }}
-    tolerations:
-    {{- toYaml $originalContext.Values.computeSpec.tolerations | nindent 4 }}
-    {{- end }}
-    {{- if $originalContext.Values.computeSpec.affinity }}
-    affinity:
-    {{- toYaml $originalContext.Values.computeSpec.affinity | nindent 6 }}
-    {{- end }}
+    {{- include "doris-disaggregated.scheduling" $compute }}
   {{- end }}

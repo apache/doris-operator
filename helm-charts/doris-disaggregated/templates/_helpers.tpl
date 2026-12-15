@@ -71,3 +71,11 @@ be config part
 {{- print "/etc/doris" -}}
 {{- end }}
 
+{{/* MS, FE and compute group fields all sit four spaces below the root. */}}
+{{- define "doris-disaggregated.scheduling" -}}
+{{- range $key, $value := pick . "nodeSelector" "tolerations" "affinity" }}
+  {{- if $value }}
+    {{- toYaml (dict $key $value) | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}

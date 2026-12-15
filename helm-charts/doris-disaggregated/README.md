@@ -50,6 +50,41 @@
     ```Bash
     helm install doris-disaggregated -f values.yaml doris-disaggregated
     ```
+
+## Schedule Pods on specific nodes
+
+Set `nodeSelector`, `tolerations`, and `affinity` in `msSpec`, `feSpec`, or
+`computeSpec` using the corresponding Kubernetes Pod fields. A toleration
+allows a Pod onto a matching tainted node. Use a node selector or required
+node affinity to restrict the Pod to a particular set of nodes.
+
+Each compute group inherits these fields from `computeSpec`. An entry in
+`computeGroupOverrides` replaces each specified field in full. Omitted fields
+are inherited independently. To clear an inherited field, use
+`nodeSelector: {}`, `affinity: {}`, or `tolerations: []`. The chart omits
+cleared fields from the cluster manifest. Operator defaults still apply.
+
+```yaml
+computeGroupNames: [batch, interactive, shared]
+computeSpec:
+  nodeSelector: {pool: batch, disk: ssd}
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: doris
+      effect: NoSchedule
+computeGroupOverrides:
+  interactive:
+    nodeSelector: {pool: fast}
+  shared:
+    nodeSelector: {}
+    tolerations: []
+```
+
+Here, `batch` inherits both node labels and the toleration. `interactive`
+requires only `pool: fast` and inherits the toleration. `shared` clears both
+fields.
+
 ## Uninstall cluster
 Please confirm the Doris storage-compute decoupled cluster is not used, when using next command to uninstall `doris-disaggregated`.
 ```Bash
