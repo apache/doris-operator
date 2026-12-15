@@ -65,7 +65,6 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/handler"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
-	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -213,7 +212,7 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	setConditions(&dcr.Status.Conditions, reconciled, migration)
 	if failed != nil {
 		// Record the other components; the failed one is retried.
-		if _, err := r.updateDorisClusterStatus(ctx, dcr); err != nil {
+		if err := r.updateDorisClusterStatus(ctx, dcr); err != nil {
 			klog.Errorf("DorisClusterReconciler update the status of dorisCluster namespace=%s, name=%s failed, err=%s", dcr.Namespace, dcr.Name, err.Error())
 		}
 		return requeueIfError(failed)
@@ -225,14 +224,20 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.fail(ctx, dcr, err, failedCondition(reconciled, err, dcr.Generation), migration)
 	}
 
-	result, err := r.updateDorisClusterStatus(ctx, dcr)
-	if err == nil && upgradePending {
-		result = ctrl.Result{RequeueAfter: sub_controller.UpgradeRequeueAfter}
+	if err := r.updateDorisClusterStatus(ctx, dcr); err != nil {
+		return ctrl.Result{}, err
 	}
-	if err == nil {
-		result = requeueSoonest(result, heldRequeue)
+
+	// A status write and the next check are independent. Held components
+	// already have a retry delay, which can grow for configuration errors.
+	result := ctrl.Result{RequeueAfter: heldRequeue}
+	if upgradePending {
+		result = requeueSoonest(result, sub_controller.UpgradeRequeueAfter)
 	}
-	return result, err
+	if waitingForPods(dcr, unfinished) {
+		result = requeueSoonest(result, heldWaitRequeue)
+	}
+	return result, nil
 }
 
 // stop ends a reconcile that a cluster step stopped before the
@@ -343,54 +348,33 @@ func (r *DorisClusterReconciler) clearNoEffectResources(ctx context.Context, clu
 	return errors.Join(errs...)
 }
 
-func (r *DorisClusterReconciler) updateDorisClusterStatus(ctx context.Context, dcr *dorisv1.DorisCluster) (ctrl.Result, error) {
-	var edcr dorisv1.DorisCluster
-	if err := r.Client.Get(ctx, types.NamespacedName{Namespace: dcr.Namespace, Name: dcr.Name}, &edcr); err != nil {
-		return ctrl.Result{}, err
-	}
-
-	// if the status is not equal before reconcile and now the status is not available we should requeue.
-	if !inconsistentStatus(&dcr.Status, &edcr) {
-		if r.reconcile(dcr) {
-			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
-		}
-	}
-
-	return ctrl.Result{}, retry.RetryOnConflict(retry.DefaultBackoff, func() error {
-		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(dcr), &edcr); err != nil {
+func (r *DorisClusterReconciler) updateDorisClusterStatus(ctx context.Context, dcr *dorisv1.DorisCluster) error {
+	return retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var latest dorisv1.DorisCluster
+		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(dcr), &latest); err != nil {
 			return err
 		}
-		dcr.Status.DeepCopyInto(&edcr.Status)
-		return r.Client.Status().Update(ctx, &edcr)
+		desired := dcr.Status.DeepCopy()
+		keepTransitionTimes(desired, &latest.Status)
+		if sameDorisClusterStatus(desired, &latest.Status) {
+			return nil
+		}
+		latest.Status = *desired
+		return r.Client.Status().Update(ctx, &latest)
 	})
 }
 
-func (r *DorisClusterReconciler) reconcile(dcr *dorisv1.DorisCluster) bool {
-	if dcr.Spec.FeSpec != nil {
-		if dcr.Status.FEStatus.ComponentCondition.Phase != dorisv1.Available {
-			return true
-		}
+// Only poll for Pods of components that applied their desired state.
+// A blocked component may still have an initializing status from an earlier pass.
+func waitingForPods(dcr *dorisv1.DorisCluster, unfinished map[string]bool) bool {
+	pending := func(status *dorisv1.ComponentStatus) bool {
+		return status == nil || status.ComponentCondition.Phase != dorisv1.Available
 	}
-
-	if dcr.Spec.BeSpec != nil {
-		if dcr.Status.BEStatus.ComponentCondition.Phase != dorisv1.Available {
-			return true
-		}
-	}
-
-	if dcr.Spec.CnSpec != nil {
-		if dcr.Status.CnStatus.ComponentCondition.Phase != dorisv1.Available {
-			return true
-		}
-	}
-
-	if dcr.Spec.BrokerSpec != nil {
-		if dcr.Status.BrokerStatus.ComponentCondition.Phase != dorisv1.Available {
-			return true
-		}
-	}
-
-	return false
+	spec, status := &dcr.Spec, &dcr.Status
+	return (spec.FeSpec != nil && !unfinished["spec.feSpec"] && pending(status.FEStatus)) ||
+		(spec.BeSpec != nil && !unfinished["spec.beSpec"] && pending(status.BEStatus)) ||
+		(spec.CnSpec != nil && !unfinished["spec.cnSpec"] && (status.CnStatus == nil || pending(&status.CnStatus.ComponentStatus))) ||
+		(spec.BrokerSpec != nil && !unfinished["spec.brokerSpec"] && pending(status.BrokerStatus))
 }
 
 // clean all resource deploy by DorisCluster
@@ -458,8 +442,29 @@ func (r *DorisClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	builder := r.resourceBuilder(ctrl.NewControllerManagedBy(mgr))
 	builder = r.watchPodBuilder(builder)
+	builder = r.watchFEEndpointsBuilder(builder)
 	builder = r.watchConfigMapBuilder(builder)
 	return builder.Complete(r)
+}
+
+// watchFEEndpointsBuilder enqueues the DorisCluster when the endpoints of its FE access service change.
+// The BE, CN and broker are only created once those endpoints list a ready address, and the endpoints
+// controller often adds the address after the FE pod has already turned ready.
+func (r *DorisClusterReconciler) watchFEEndpointsBuilder(builder *ctrl.Builder) *ctrl.Builder {
+	return builder.Watches(&corev1.Endpoints{}, handler.EnqueueRequestsFromMapFunc(feEndpointsToDorisCluster))
+}
+
+// feEndpointsToDorisCluster maps the endpoints of an FE access service to the DorisCluster that owns the
+// service, using the service labels that the endpoints controller copies onto the endpoints.
+func feEndpointsToDorisCluster(ctx context.Context, endpoints client.Object) []reconcile.Request {
+	labels := endpoints.GetLabels()
+	dorisName := labels[dorisv1.OwnerReference]
+	if dorisName == "" || labels[dorisv1.ComponentLabelKey] != string(dorisv1.Component_FE) ||
+		labels[dorisv1.ServiceRoleForCluster] != string(dorisv1.Service_Role_Access) {
+		return nil
+	}
+
+	return []reconcile.Request{{NamespacedName: types.NamespacedName{Name: dorisName, Namespace: endpoints.GetNamespace()}}}
 }
 
 // Init initial the DorisClusterReconciler for reconcile.

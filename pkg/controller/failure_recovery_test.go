@@ -72,7 +72,9 @@ func TestNativeStatusConflictRefetchesLatestResource(t *testing.T) {
 			return c.SubResource(name).Update(ctx, obj, opts...)
 		}}).Build()
 	r := &DorisClusterReconciler{Client: c}
-	_, err := r.updateDorisClusterStatus(context.Background(), dcr)
+	// A no-op status update does not attempt a write.
+	dcr.Status.FEStatus = &v1.ComponentStatus{ComponentCondition: v1.ComponentCondition{Phase: v1.Initializing}}
+	err := r.updateDorisClusterStatus(context.Background(), dcr)
 	if err != nil || gets < 2 || updates != 2 {
 		t.Fatalf("gets=%d updates=%d err=%v", gets, updates, err)
 	}

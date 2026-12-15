@@ -301,6 +301,7 @@ func (h *heldStates) report(obj client.Object, recorder record.EventRecorder, re
 	var messages []string
 	var requeue time.Duration
 	transient := false
+	feBlocked := false
 	severity := 0
 	for _, r := range results {
 		key := heldKey(obj, r.label)
@@ -338,7 +339,13 @@ func (h *heldStates) report(obj client.Object, recorder record.EventRecorder, re
 			continue
 		}
 		log, after := h.observe(key, reason+"\n"+r.err.Error(), held.Waiting)
-		if requeue == 0 || after < requeue {
+		// FE sorts before its dependents. Waiting for that same blocked FE
+		// must not shorten its backoff. Independent work still retries normally.
+		if r.label == "spec.feSpec" && !held.Waiting {
+			feBlocked = true
+		}
+		dependsOnBlockedFE := feBlocked && reason == condition.ReasonWaitFEAvailable
+		if !dependsOnBlockedFE && (requeue == 0 || after < requeue) {
 			requeue = after
 		}
 		if !log {

@@ -60,8 +60,8 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return nil
 	}
 
-	if !bk.FeAvailable(dcr) {
-		return nil
+	if err := bk.CheckFEAvailable(ctx, dcr, v1.Component_Broker); err != nil {
+		return err
 	}
 	brokerSpec := dcr.Spec.BrokerSpec
 

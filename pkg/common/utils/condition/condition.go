@@ -63,6 +63,8 @@ const (
 	// ReasonRuntimeConfigPersistenceBlocked means that runtime configuration
 	// persistence cannot be prepared as requested.
 	ReasonRuntimeConfigPersistenceBlocked = "RuntimeConfigPersistenceBlocked"
+	// ReasonWaitFEAvailable means the FE access Service has no ready address yet.
+	ReasonWaitFEAvailable = "WaitFEAvailable"
 	// ReasonWaitBackendUpgrade is a normal wait of an FE image update for the
 	// backends to finish their update.
 	ReasonWaitBackendUpgrade = "WaitBackendUpgrade"
