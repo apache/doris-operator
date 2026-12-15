@@ -19,30 +19,35 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 )
 
-// The FE pod turns ready before the endpoints of the FE service list its address, so the BE is skipped
-// on that reconcile and the later endpoints update is the only change left. The BE must still be
-// created. The endpoints controller copies the service labels onto the endpoints, which the watch on
-// the FE endpoints relies on. Without those labels only the requeue of a cluster that is not available
-// yet can create the BE.
+// The FE Pod becomes ready before its Service has an address. No other
+// events follow the address update. Without the Service labels, the watch
+// cannot map the update to the cluster and the wait must retry on its own.
 func TestBECreatedWhenFEEndpointsBecomeReadyAfterFEPod(t *testing.T) {
 	environment := &envtest.Environment{CRDDirectoryPaths: []string{filepath.Join("..", "..", "config", "crd", "bases")}, ErrorIfCRDPathMissing: true}
 	config, err := environment.Start()
@@ -82,12 +87,12 @@ func TestBECreatedWhenFEEndpointsBecomeReadyAfterFEPod(t *testing.T) {
 	})
 
 	for _, tc := range []struct {
-		name            string
-		labelEndpoints  bool
-		beCreatedWithin time.Duration
+		name           string
+		labelEndpoints bool
+		createdWithin  time.Duration
 	}{
-		{name: "watch on labelled FE endpoints", labelEndpoints: true, beCreatedWithin: time.Second},
-		{name: "requeue while BE is not available", labelEndpoints: false, beCreatedWithin: 10 * time.Second},
+		{name: "watch on labelled FE endpoints", labelEndpoints: true, createdWithin: time.Second},
+		{name: "retry while waiting for FE", labelEndpoints: false, createdWithin: 10 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			namespace := &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{GenerateName: "fe-endpoints-"}}
@@ -96,9 +101,14 @@ func TestBECreatedWhenFEEndpointsBecomeReadyAfterFEPod(t *testing.T) {
 			}
 			// An explicit identity skips the image identity probe, which needs a kubelet to run its Pod.
 			identity := &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(1000)), RunAsGroup: ptr.To(int64(1000))}
+			base := func(image string) dorisv1.BaseSpec {
+				return dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: image, SecurityContext: identity}
+			}
 			cluster := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: namespace.Name}, Spec: dorisv1.DorisClusterSpec{
-				FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:fe", SecurityContext: identity}},
-				BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:be", SecurityContext: identity}},
+				FeSpec:     &dorisv1.FeSpec{BaseSpec: base("doris:fe")},
+				BeSpec:     &dorisv1.BeSpec{BaseSpec: base("doris:be")},
+				CnSpec:     &dorisv1.CnSpec{BaseSpec: base("doris:cn")},
+				BrokerSpec: &dorisv1.BrokerSpec{BaseSpec: base("doris:broker")},
 			}}
 			if err := direct.Create(ctx, cluster); err != nil {
 				t.Fatal(err)
@@ -139,18 +149,35 @@ func TestBECreatedWhenFEEndpointsBecomeReadyAfterFEPod(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eventually(t, 10*time.Second, "FE status available", func() bool {
-				current := &dorisv1.DorisCluster{}
+			current := &dorisv1.DorisCluster{}
+			reconciled := func() *metav1.Condition {
 				if err := direct.Get(ctx, client.ObjectKeyFromObject(cluster), current); err != nil {
-					return false
+					return nil
 				}
-				return current.Status.FEStatus != nil && current.Status.FEStatus.ComponentCondition.Phase == dorisv1.Available
+				return meta.FindStatusCondition(current.Status.Conditions, condition.Reconciled)
+			}
+			eventually(t, 10*time.Second, "FE Pod ready while dependents wait for the Service", func() bool {
+				c := reconciled()
+				return c != nil && c.Status == metav1.ConditionFalse && c.Reason == condition.ReasonWaitFEAvailable &&
+					current.Status.FEStatus != nil && current.Status.FEStatus.ComponentCondition.Phase == dorisv1.Available
 			})
-			// Let the reconciles caused by the pod and status updates finish before the endpoints change.
-			time.Sleep(3 * time.Second)
-			beStatefulSetName := dorisv1.GenerateComponentStatefulSetName(cluster, dorisv1.Component_BE)
-			if err := direct.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: beStatefulSetName}, &appsv1.StatefulSet{}); !apierrors.IsNotFound(err) {
-				t.Fatalf("BE StatefulSet must not exist while the FE endpoints have no address, got %v", err)
+			wait := meta.FindStatusCondition(current.Status.Conditions, condition.Reconciled)
+			for _, field := range []string{"spec.beSpec", "spec.cnSpec", "spec.brokerSpec", feServiceName} {
+				if !strings.Contains(wait.Message, field) {
+					t.Fatalf("missing %s in wait message %q", field, wait.Message)
+				}
+			}
+			// Let the Pod and status events drain before publishing the address.
+			time.Sleep(time.Second)
+			dependents := []dorisv1.ComponentType{dorisv1.Component_BE, dorisv1.Component_CN, dorisv1.Component_Broker}
+			getWorkload := func(component dorisv1.ComponentType) error {
+				key := client.ObjectKey{Namespace: namespace.Name, Name: dorisv1.GenerateComponentStatefulSetName(cluster, component)}
+				return direct.Get(ctx, key, &appsv1.StatefulSet{})
+			}
+			for _, component := range dependents {
+				if err := getWorkload(component); !apierrors.IsNotFound(err) {
+					t.Fatalf("expected no %s StatefulSet before the FE address, got %v", component, err)
+				}
 			}
 
 			endpoints.Subsets = []corev1.EndpointSubset{{
@@ -161,10 +188,48 @@ func TestBECreatedWhenFEEndpointsBecomeReadyAfterFEPod(t *testing.T) {
 				t.Fatal(err)
 			}
 
-			eventually(t, tc.beCreatedWithin, "BE StatefulSet created after the FE endpoints became ready", func() bool {
-				return direct.Get(ctx, types.NamespacedName{Namespace: namespace.Name, Name: beStatefulSetName}, &appsv1.StatefulSet{}) == nil
+			eventually(t, tc.createdWithin, "BE, CN and Broker created after the FE address appeared", func() bool {
+				for _, component := range dependents {
+					if err := getWorkload(component); err != nil {
+						return false
+					}
+				}
+				return true
+			})
+			eventually(t, 10*time.Second, "FE wait cleared", func() bool {
+				c := reconciled()
+				return c != nil && c.Status == metav1.ConditionTrue
 			})
 		})
+	}
+}
+
+// The readiness check must use the address of the component being rendered.
+// A failed API read must still be retried as an error.
+func TestCheckFEAvailable(t *testing.T) {
+	ctx := context.Background()
+	cluster := availableDorisCluster()
+	cluster.Spec.BeSpec = &dorisv1.BeSpec{}
+	cluster.Spec.CnSpec = &dorisv1.CnSpec{}
+	cluster.Spec.CnSpec.FeAddress = &dorisv1.FeAddress{Endpoints: dorisv1.Endpoints{Address: []string{"external-fe"}}}
+	c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).Build()
+	d := sc.SubDefaultController{K8sclient: c}
+	if err := d.CheckFEAvailable(ctx, cluster, dorisv1.Component_CN); err != nil {
+		t.Fatalf("CN has an explicit address: %v", err)
+	}
+	err := d.CheckFEAvailable(ctx, cluster, dorisv1.Component_BE)
+	if wait, ok := condition.From(err); !ok || !wait.Waiting || wait.Reason != condition.ReasonWaitFEAvailable {
+		t.Fatalf("expected BE to wait for missing endpoints, got %v", err)
+	}
+
+	readErr := errors.New("cannot read endpoints")
+	d.K8sclient = fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return readErr
+		},
+	}).Build()
+	if err := d.CheckFEAvailable(ctx, cluster, dorisv1.Component_BE); !errors.Is(err, readErr) {
+		t.Fatalf("expected endpoint read failure, got %v", err)
 	}
 }
 

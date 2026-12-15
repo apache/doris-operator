@@ -22,6 +22,7 @@ import (
 	"fmt"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	utils "github.com/apache/doris-operator/pkg/common/utils"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -370,26 +371,24 @@ func (d *SubDefaultController) ClearCommonResources(ctx context.Context, dcr *do
 	return true, nil
 }
 
-func (d *SubDefaultController) FeAvailable(dcr *dorisv1.DorisCluster) bool {
-	addr, _ := dorisv1.GetConfigFEAddrForAccess(dcr, dorisv1.Component_BE)
-	if addr != "" {
-		return true
+// CheckFEAvailable reports a normal wait until the FE access Service has
+// a ready address. A component with an explicit FE address can start directly.
+func (d *SubDefaultController) CheckFEAvailable(ctx context.Context, dcr *dorisv1.DorisCluster, component dorisv1.ComponentType) error {
+	if addr, _ := dorisv1.GetConfigFEAddrForAccess(dcr, component); addr != "" {
+		return nil
 	}
 
-	//if fe deploy in k8s, should wait fe available
-	//1. wait for fe ok.
-	endpoints := corev1.Endpoints{}
-	if err := d.K8sclient.Get(context.Background(), types.NamespacedName{Namespace: dcr.Namespace, Name: dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE)}, &endpoints); err != nil {
-		klog.Infof("SubDefaultController Sync wait fe service name %s available occur failed %s\n", dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE), err.Error())
-		return false
+	key := client.ObjectKey{Namespace: dcr.Namespace, Name: dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE)}
+	var endpoints corev1.Endpoints
+	if err := d.K8sclient.Get(ctx, key, &endpoints); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("read FE endpoints %s: %w", key, err)
 	}
-
-	for _, sub := range endpoints.Subsets {
-		if len(sub.Addresses) > 0 {
-			return true
+	for _, subset := range endpoints.Subsets {
+		if len(subset.Addresses) > 0 {
+			return nil
 		}
 	}
-	return false
+	return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready address on FE Service %s", key))
 }
 
 // RestrictConditionsEqual adds two StatefulSet,

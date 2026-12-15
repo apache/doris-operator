@@ -19,13 +19,17 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -67,69 +71,99 @@ func TestKeepTransitionTimes(t *testing.T) {
 }
 
 func TestUpdateDorisClusterStatus(t *testing.T) {
+	ctx := context.Background()
 	storedTime := metav1.NewTime(time.Now().Add(-time.Minute).Truncate(time.Second))
 	for _, tc := range []struct {
-		name          string
-		storedFEPhase dorisv1.ComponentPhase
-		newBEPhase    dorisv1.ComponentPhase
-		wantRequeue   bool
-		wantWrite     bool
+		name                    string
+		fe, be                  dorisv1.ComponentPhase
+		changePhase, changeHash bool
 	}{
-		// Each reconcile builds the conditions with the current time. When no phase changed, the status
-		// must still compare as unchanged, so the cluster is requeued while the BE is not available.
-		{name: "unchanged phases and BE not available", storedFEPhase: dorisv1.Available, newBEPhase: dorisv1.Initializing, wantRequeue: true, wantWrite: false},
-		// A changed phase is written, and the write itself enqueues the next reconcile.
-		{name: "FE became available", storedFEPhase: dorisv1.Initializing, newBEPhase: dorisv1.Initializing, wantRequeue: false, wantWrite: true},
-		{name: "all components available", storedFEPhase: dorisv1.Available, newBEPhase: dorisv1.Available, wantRequeue: false, wantWrite: true},
+		{name: "unchanged while starting", fe: dorisv1.Available, be: dorisv1.Initializing},
+		{name: "unchanged and available", fe: dorisv1.Available, be: dorisv1.Available},
+		{name: "FE became available", fe: dorisv1.Initializing, be: dorisv1.Initializing, changePhase: true},
+		// Forgetting the new hash would trigger the BE restart again on the next pass.
+		{name: "BE configuration changed while FE starts", fe: dorisv1.Initializing, be: dorisv1.Available, changeHash: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			if err := dorisv1.AddToScheme(scheme); err != nil {
-				t.Fatal(err)
+			stored := availableDorisCluster()
+			stored.Spec.BeSpec = &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1))}}
+			stored.Status.FEStatus.ComponentCondition = dorisv1.ComponentCondition{Phase: tc.fe, LastTransitionTime: storedTime}
+			stored.Status.BEStatus = &dorisv1.ComponentStatus{
+				ComponentCondition:     dorisv1.ComponentCondition{Phase: tc.be, LastTransitionTime: storedTime},
+				CoreConfigMapHashValue: "old",
+				RunningMembers:         []string{"be-0", "be-1"},
 			}
-			stored := &dorisv1.DorisCluster{
-				ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "doris-system"},
-				Spec: dorisv1.DorisClusterSpec{
-					FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:fe"}},
-					BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:be"}},
-				},
-				Status: dorisv1.DorisClusterStatus{
-					FEStatus: &dorisv1.ComponentStatus{ComponentCondition: dorisv1.ComponentCondition{Phase: tc.storedFEPhase, LastTransitionTime: storedTime}},
-					BEStatus: &dorisv1.ComponentStatus{ComponentCondition: dorisv1.ComponentCondition{Phase: dorisv1.Initializing, LastTransitionTime: storedTime}},
-				},
-			}
-			c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(stored).WithObjects(stored).Build()
+			c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithStatusSubresource(stored).WithObjects(stored).Build()
 			r := &DorisClusterReconciler{Client: c}
-			before := &dorisv1.DorisCluster{}
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(stored), before); err != nil {
+			key := client.ObjectKeyFromObject(stored)
+			if err := c.Get(ctx, key, stored); err != nil {
 				t.Fatal(err)
 			}
-
-			reconciled := before.DeepCopy()
-			now := metav1.Now()
-			reconciled.Status.FEStatus.ComponentCondition = dorisv1.ComponentCondition{Phase: dorisv1.Available, LastTransitionTime: now}
-			reconciled.Status.BEStatus.ComponentCondition = dorisv1.ComponentCondition{Phase: tc.newBEPhase, LastTransitionTime: now}
-
-			result, err := r.updateDorisClusterStatus(context.Background(), reconciled)
-			if err != nil {
+			desired := stored.DeepCopy()
+			desired.Status.FEStatus.ComponentCondition.LastTransitionTime = metav1.Now()
+			desired.Status.BEStatus.ComponentCondition.LastTransitionTime = metav1.Now()
+			desired.Status.BEStatus.RunningMembers = []string{"be-1", "be-0"}
+			if tc.changePhase {
+				desired.Status.FEStatus.ComponentCondition.Phase = dorisv1.Available
+			}
+			if tc.changeHash {
+				desired.Status.BEStatus.CoreConfigMapHashValue = "new"
+			}
+			if err := r.updateDorisClusterStatus(ctx, desired); err != nil {
 				t.Fatal(err)
 			}
-			if gotRequeue := result.RequeueAfter > 0; gotRequeue != tc.wantRequeue {
-				t.Fatalf("requeue=%v (RequeueAfter=%v), want %v", gotRequeue, result.RequeueAfter, tc.wantRequeue)
-			}
-
 			after := &dorisv1.DorisCluster{}
-			if err := c.Get(context.Background(), client.ObjectKeyFromObject(stored), after); err != nil {
+			if err := c.Get(ctx, key, after); err != nil {
 				t.Fatal(err)
 			}
-			if gotWrite := after.ResourceVersion != before.ResourceVersion; gotWrite != tc.wantWrite {
-				t.Fatalf("status written=%v, want %v", gotWrite, tc.wantWrite)
+			if wrote := after.ResourceVersion != stored.ResourceVersion; wrote != (tc.changePhase || tc.changeHash) {
+				t.Fatalf("unexpected status write=%v", wrote)
 			}
-			if after.Status.FEStatus.ComponentCondition.Phase != dorisv1.Available {
-				t.Fatalf("stored FE phase=%s, want %s", after.Status.FEStatus.ComponentCondition.Phase, dorisv1.Available)
+			fe := after.Status.FEStatus.ComponentCondition
+			timeChanged := !fe.LastTransitionTime.Equal(&storedTime)
+			if fe.Phase != desired.Status.FEStatus.ComponentCondition.Phase || timeChanged != tc.changePhase {
+				t.Errorf("unexpected FE condition: %+v", fe)
 			}
-			if tc.storedFEPhase == dorisv1.Available && !after.Status.FEStatus.ComponentCondition.LastTransitionTime.Equal(&storedTime) {
-				t.Fatalf("FE LastTransitionTime=%v, want the stored %v because the phase did not change", after.Status.FEStatus.ComponentCondition.LastTransitionTime, storedTime)
+			if got := after.Status.BEStatus.CoreConfigMapHashValue; got != desired.Status.BEStatus.CoreConfigMapHashValue {
+				t.Errorf("BE configuration hash=%s", got)
+			}
+		})
+	}
+}
+
+func TestDorisClusterRetryWhileStarting(t *testing.T) {
+	blocked := condition.Block(condition.ReasonInvalidConfiguration, errors.New("invalid configuration"))
+	waitForFE := condition.Wait(condition.ReasonWaitFEAvailable, errors.New("waiting for FE"))
+	for _, tc := range []struct {
+		name         string
+		fePhase      dorisv1.ComponentPhase
+		feErr, beErr error
+		backoff      bool
+	}{
+		{name: "waiting for Pods", fePhase: dorisv1.Available},
+		{name: "only blocked BE", fePhase: dorisv1.Available, beErr: blocked, backoff: true},
+		{name: "FE starting independently of blocked BE", fePhase: dorisv1.Initializing, beErr: blocked},
+		{name: "BE depends on blocked FE", fePhase: dorisv1.Initializing, feErr: blocked, beErr: waitForFE, backoff: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dcr := availableDorisCluster()
+			dcr.Spec.BeSpec = &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1))}}
+			dcr.Status.FEStatus.ComponentCondition.Phase = tc.fePhase
+			dcr.Status.BEStatus = &dorisv1.ComponentStatus{ComponentCondition: dorisv1.ComponentCondition{Phase: dorisv1.Initializing}}
+			c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithStatusSubresource(dcr).WithObjects(dcr).Build()
+			r := &DorisClusterReconciler{Client: c, Recorder: record.NewFakeRecorder(10), Scs: map[string]sc.SubController{
+				"fe": scriptedDcrController{"feController", &tc.feErr, new(int), nil},
+				"be": scriptedDcrController{"beController", &tc.beErr, new(int), nil},
+			}}
+			for i := 0; i < 3; i++ {
+				result, err := r.Reconcile(context.Background(), ctrl.Request{NamespacedName: client.ObjectKeyFromObject(dcr)})
+				want := heldWaitRequeue
+				if tc.backoff {
+					want = heldBlockRequeueMin << i
+				}
+				if err != nil || result.RequeueAfter != want {
+					t.Fatalf("pass %d: retry=%v err=%v, want %v", i, result.RequeueAfter, err, want)
+				}
 			}
 		})
 	}

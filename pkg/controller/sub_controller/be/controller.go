@@ -64,8 +64,8 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		oldStatus = *(dcr.Status.BEStatus.DeepCopy())
 	}
 	be.InitStatus(dcr, v1.Component_BE)
-	if !be.FeAvailable(dcr) {
-		return nil
+	if err := be.CheckFEAvailable(ctx, dcr, v1.Component_BE); err != nil {
+		return err
 	}
 
 	if dcr.Spec.EnableRestartWhenConfigChange {

@@ -17,6 +17,8 @@
 
 package sub_controller
 
+import "github.com/apache/doris-operator/pkg/common/utils/condition"
+
 // define event type for sub controller, Type  can be one of Normal, Warning.
 type EventType string
 
@@ -70,7 +72,7 @@ var (
 	SecretNotExist                  EventReason = "SecretNotExist"
 	CheckSharePVC                   EventReason = "CheckSharePVC"
 	WaitMetaServiceAvailable        EventReason = "WaitMetaServiceAvailable"
-	WaitFEAvailable                 EventReason = "WaitFEAvailable"
+	WaitFEAvailable                 EventReason = condition.ReasonWaitFEAvailable
 	ServiceApplyedFailed            EventReason = "ServiceApplyedFailed"
 	MSServiceDeletedFailed          EventReason = "MSServiceDeletedFailed"
 	MSStatefulsetDeleteFailed       EventReason = "MSStatefulsetDeleteFailed"
