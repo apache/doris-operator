@@ -273,6 +273,32 @@ func (d *DisaggregatedSubDefaultController) CheckSecretExist(ctx context.Context
 	}
 }
 
+// PreserveLegacyPodSelector handles MS and compute group StatefulSets created
+// when the selector and Pod template shared a label map. Kubernetes requires
+// these extra selector labels on every revision of the Pod template.
+func PreserveLegacyPodSelector(desired, live *appv1.StatefulSet) error {
+	selector, previous := desired.Spec.Selector, live.Spec.Selector
+	if selector == nil || previous == nil || len(previous.MatchLabels) <= len(selector.MatchLabels) {
+		return nil
+	}
+	// Only accept a strict superset of the stable identity labels.
+	for key, value := range selector.MatchLabels {
+		if old, ok := previous.MatchLabels[key]; !ok || old != value {
+			return fmt.Errorf("StatefulSet %s/%s has an incompatible selector for %q", live.Namespace, live.Name, key)
+		}
+	}
+	for key, value := range previous.MatchLabels {
+		if want, ok := desired.Spec.Template.Labels[key]; ok && want != value {
+			return fmt.Errorf("StatefulSet %s/%s requires Pod label %s=%q in its immutable selector, cannot change it to %q", live.Namespace, live.Name, key, value, want)
+		}
+	}
+	desired.Spec.Selector = previous.DeepCopy()
+	desired.Spec.Template.Labels = resource.NewLabels(desired.Spec.Template.Labels, previous.MatchLabels)
+	// Labels pinned by the selector are never eligible for removal.
+	resource.TrackPodLabels(desired)
+	return nil
+}
+
 // RestrictConditionsEqual adds two StatefulSet,
 // It is used to control the conditions for comparing.
 func (d *DisaggregatedSubDefaultController) RestrictConditionsEqual(new *appv1.StatefulSet, old *appv1.StatefulSet) {

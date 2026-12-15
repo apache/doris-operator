@@ -137,3 +137,46 @@ computeGroupOverrides:
 		t.Errorf("missing compute groups: %v", want)
 	}
 }
+
+func TestDisaggregatedPodLabels(t *testing.T) {
+	defaults := renderDisaggregated(t, "")
+	if defaults.MetaService.Labels != nil || defaults.FeSpec.Labels != nil {
+		t.Fatal("default MS and FE labels must be omitted")
+	}
+	for _, g := range defaults.ComputeGroups {
+		if g.Labels != nil {
+			t.Fatalf("default labels for %s must be omitted", g.UniqueId)
+		}
+	}
+	spec := renderDisaggregated(t, `
+msSpec:
+  labels: {team: ops}
+feSpec:
+  labels: {team: frontend}
+computeSpec:
+  labels: {team: analytics, example.com/cost: "123"}
+computeGroupNames: [batch, cleared, shared]
+computeGroupOverrides:
+  batch:
+    labels: {team: offline}
+  cleared:
+    labels: {}
+`)
+	if !reflect.DeepEqual(spec.MetaService.Labels, map[string]string{"team": "ops"}) || !reflect.DeepEqual(spec.FeSpec.Labels, map[string]string{"team": "frontend"}) {
+		t.Fatalf("MS labels %v, FE labels %v", spec.MetaService.Labels, spec.FeSpec.Labels)
+	}
+	want := map[string]map[string]string{
+		"batch":   {"team": "offline"},
+		"cleared": nil,
+		"shared":  {"team": "analytics", "example.com/cost": "123"},
+	}
+	for _, g := range spec.ComputeGroups {
+		if expected, ok := want[g.UniqueId]; !ok || !reflect.DeepEqual(g.Labels, expected) {
+			t.Errorf("group %s labels %v, want %v", g.UniqueId, g.Labels, expected)
+		}
+		delete(want, g.UniqueId)
+	}
+	if len(want) > 0 {
+		t.Errorf("missing groups %v", want)
+	}
+}

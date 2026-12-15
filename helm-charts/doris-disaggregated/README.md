@@ -51,6 +51,38 @@
     helm install doris-disaggregated -f values.yaml doris-disaggregated
     ```
 
+## Label Pods
+
+Set `labels` in `msSpec`, `feSpec` or `computeSpec` to label Pods. Quote numeric
+and boolean values so Kubernetes receives strings. Each compute group inherits
+the labels in `computeSpec`. A group override replaces the whole map. Use
+`labels: {}` to clear the inherited labels for that group.
+
+```yaml
+msSpec:
+  labels: {team: platform}
+feSpec:
+  labels: {team: frontend}
+computeSpec:
+  labels: {team: analytics, example.com/cost: "123"}
+computeGroupNames: [batch, interactive, shared]
+computeGroupOverrides:
+  batch:
+    labels: {team: offline}
+  interactive:
+    labels: {}
+```
+
+Here `batch` gets only the `offline` team label, `interactive` has no custom
+labels and `shared` inherits both labels. The Operator keeps the identity labels
+used by each component’s selector. Changes to Pod template labels can roll Pods.
+
+Upgrade the Operator before changing labels. Older Operators included custom
+MS and compute group labels in the immutable StatefulSet selector. The Operator
+retains those labels even when omitted and reports a conflict if a new value
+would violate the selector. Other labels managed by this chart can be added,
+changed or removed without disturbing labels supplied by other controllers.
+
 ## Schedule Pods on specific nodes
 
 Set `nodeSelector`, `tolerations`, and `affinity` in `msSpec`, `feSpec`, or

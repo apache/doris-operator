@@ -219,6 +219,9 @@ func (dms *DisaggregatedMSController) reconcileStatefulset(ctx context.Context, 
 	if err := k8s.ValidateResourceOwner(ddc, &est); err != nil {
 		return nil, err
 	}
+	if err := sc.PreserveLegacyPodSelector(st, &est); err != nil {
+		return nil, err
+	}
 
 	if err := k8s.ApplyStatefulSet(ctx, dms.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
 		dms.RestrictConditionsEqual(new, est)

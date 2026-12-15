@@ -144,10 +144,19 @@ func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.St
 		return CreateClientObject(ctx, k8sclient, st)
 	}
 
-	//if have restart annotation we should exclude it impacts on hash.
 	if ev {
-		klog.Infof("ApplyStatefulSet Sync exist statefulset name=%s, namespace=%s, equals to new statefulset.", est.Name, est.Namespace)
-		return nil
+		// Adopt existing labels on upgrade without rewriting a running Pod template.
+		keys := st.Annotations[resource.ManagedPodLabelKeys]
+		if keys == est.Annotations[resource.ManagedPodLabelKeys] {
+			return nil
+		}
+		updated := est.DeepCopy()
+		if keys == "" {
+			delete(updated.Annotations, resource.ManagedPodLabelKeys)
+		} else {
+			metav1.SetMetaDataAnnotation(&updated.ObjectMeta, resource.ManagedPodLabelKeys, keys)
+		}
+		return k8sclient.Patch(ctx, updated, client.MergeFromWithOptions(&est, client.MergeFromWithOptimisticLock{}))
 	}
 
 	updated := est.DeepCopy()
@@ -161,6 +170,9 @@ func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.St
 	templateMeta := est.Spec.Template.ObjectMeta.DeepCopy()
 	if templateMeta.Labels == nil {
 		templateMeta.Labels = map[string]string{}
+	}
+	for _, key := range resource.RemovedPodLabels(st, &est) {
+		delete(templateMeta.Labels, key)
 	}
 	for key, value := range st.Spec.Template.Labels {
 		templateMeta.Labels[key] = value
@@ -187,6 +199,7 @@ func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.St
 	if updated.Annotations == nil {
 		updated.Annotations = map[string]string{}
 	}
+	delete(updated.Annotations, resource.ManagedPodLabelKeys)
 	for key, value := range st.Annotations {
 		updated.Annotations[key] = value
 	}

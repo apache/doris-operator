@@ -36,6 +36,44 @@ const (
 	defaultRollingUpdateStartPod int32 = 0
 )
 
+// ManagedPodLabelKeys records which extra Pod labels the Operator may remove.
+// The annotation lives on the StatefulSet so adopting existing labels does not
+// change the Pod template or trigger a rollout.
+const ManagedPodLabelKeys = "doris.disaggregated.cluster/managed-pod-label-keys"
+
+func TrackPodLabels(st *appv1.StatefulSet) {
+	var keys []string
+	for key := range st.Spec.Template.Labels {
+		if _, required := st.Spec.Selector.MatchLabels[key]; !required {
+			keys = append(keys, key)
+		}
+	}
+	if len(keys) == 0 {
+		delete(st.Annotations, ManagedPodLabelKeys)
+		return
+	}
+	slices.Sort(keys)
+	// Commas are not valid in Kubernetes label keys.
+	metav1.SetMetaDataAnnotation(&st.ObjectMeta, ManagedPodLabelKeys, strings.Join(keys, ","))
+}
+
+// RemovedPodLabels distinguishes deleted user labels from labels injected by
+// other controllers, which are invisible to the normal template comparison.
+func RemovedPodLabels(desired, live *appv1.StatefulSet) []string {
+	var removed []string
+	if keys := live.Annotations[ManagedPodLabelKeys]; keys != "" {
+		for _, key := range strings.Split(keys, ",") {
+			if _, exists := live.Spec.Template.Labels[key]; !exists {
+				continue
+			}
+			if _, keep := desired.Spec.Template.Labels[key]; !keep {
+				removed = append(removed, key)
+			}
+		}
+	}
+	return removed
+}
+
 // NewStatefulSet construct statefulset.
 func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, componentType v1.ComponentType) appv1.StatefulSet {
 	bSpec := getBaseSpecFromCluster(dcr, componentType)
@@ -219,7 +257,7 @@ func StatefulsetDeepEqualWithKey(new, old *appv1.StatefulSet, annoKey string, ex
 			return false
 		}
 	}
-	if !statefulSetStrategyEqual(new.Spec.UpdateStrategy, old.Spec.UpdateStrategy) {
+	if len(RemovedPodLabels(new, old)) != 0 || !statefulSetStrategyEqual(new.Spec.UpdateStrategy, old.Spec.UpdateStrategy) {
 		return false
 	}
 	return equality.Semantic.DeepEqual(normalizedPodTemplate(new.Spec.Template, new.Spec.Template), normalizedPodTemplate(old.Spec.Template, new.Spec.Template)) &&
