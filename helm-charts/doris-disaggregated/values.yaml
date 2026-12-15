@@ -58,8 +58,10 @@ msSpec:
     limits:
       cpu: 1
       memory: 1Gi
-  # the node have the labels will have the ms pods.
+  # Scheduling rules for MS Pods. Leave empty to omit them.
   nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # describe the fe specification for deploying.
 feSpec:
@@ -113,15 +115,20 @@ feSpec:
       resources:
         requests:
           storage: 200Gi
+  # Scheduling rules for FE Pods. Leave empty to omit them.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # specify the names of compute groups. this is required. if config
 computeGroupNames:
 - test-cg
 - test-cg1
 
-# describe the compute group spec to deploy.
-# Optional per-group overrides keyed by uniqueId. Migration and security
-# contexts replace their entire value for that group.
+# Optional overrides keyed by compute group name. Omitted fields inherit from
+# computeSpec. Migration, security contexts and each scheduling field are
+# replaced in full when specified. Use nodeSelector: {}, affinity: {} or
+# tolerations: [] to clear the corresponding inherited scheduling rule.
 computeGroupOverrides: {}
 
 computeSpec:
@@ -163,3 +170,7 @@ computeSpec:
       resources:
         requests:
           storage: 500Gi
+  # Scheduling rules for compute group Pods. Leave empty to omit them.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
