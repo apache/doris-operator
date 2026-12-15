@@ -95,7 +95,7 @@ func (r *DorisCluster) ValidateUpdate(ctx context.Context, oldObj, newObj runtim
 	var errors []error
 	errors = append(errors, cluster.validateManagementUser()...)
 	// fe FeSpec.Replicas must greater than or equal to FeSpec.ElectionNumber
-	if cluster.Spec.FeSpec.Replicas != nil && *cluster.Spec.FeSpec.Replicas < cluster.GetElectionNumber() {
+	if fe := cluster.Spec.FeSpec; fe != nil && fe.Replicas != nil && *fe.Replicas < cluster.GetElectionNumber() {
 		errors = append(errors, fmt.Errorf("'FeSpec.Replicas' error: the number of FeSpec.Replicas should greater than or equal to FeSpec.ElectionNumber"))
 	}
 
@@ -103,6 +103,9 @@ func (r *DorisCluster) ValidateUpdate(ctx context.Context, oldObj, newObj runtim
 		return nil, kerrors.NewAggregate(errors)
 	}
 
+	if old, ok := oldObj.(*DorisCluster); ok && old != nil && old.Spec.FeSpec != nil && cluster.Spec.FeSpec == nil {
+		return admission.Warnings{"Removing spec.feSpec deletes the managed FE StatefulSet and both FE Services. Verify that clients and remaining components can reach another FE."}, nil
+	}
 	return nil, nil
 }
 

@@ -311,7 +311,11 @@ func (r *DorisClusterReconciler) saveConditions(ctx context.Context, dcr *dorisv
 // if cluster spec be reverted, doris operator should revert to old.
 // this action is not good, but this will be a good shield for scale down of fe.
 func (r *DorisClusterReconciler) revertDorisClusterSomeFields(ctx context.Context, getDcr, updatedDcr *dorisv1.DorisCluster) error {
-	if *getDcr.Spec.FeSpec.Replicas != *updatedDcr.Spec.FeSpec.Replicas {
+	before, after := getDcr.Spec.FeSpec, updatedDcr.Spec.FeSpec
+	if before == nil || after == nil || before.Replicas == nil || after.Replicas == nil {
+		return nil
+	}
+	if *before.Replicas != *after.Replicas {
 		return k8s.ApplyDorisCluster(ctx, r.Client, updatedDcr)
 	}
 

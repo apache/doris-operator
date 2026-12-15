@@ -37,10 +37,15 @@ type Controller struct {
 }
 
 func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisCluster) (bool, error) {
-	//if the doris is not have fe.
+	// A cluster using an external FE may never have had managed FE resources.
 	if cluster.Status.FEStatus == nil {
 		return true, nil
 	}
+
+	if cluster.Spec.FeSpec == nil {
+		return fc.ClearCommonResources(ctx, cluster, v1.Component_FE)
+	}
+
 	if err := fc.RecycleResources(ctx, cluster, v1.Component_FE); err != nil {
 		klog.Errorf("fe ClearResources recycle pvc resource for reconciling namespace %s name %s!", cluster.Namespace, cluster.Name)
 		return false, err
@@ -54,7 +59,7 @@ func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisClust
 }
 
 func (fc *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
-	//if spec is not exist, status is empty. but before clear status we must clear all resource about be used by ClearResources.
+	// ClearResources has already removed the managed FE workload and Services.
 	if cluster.Spec.FeSpec == nil {
 		cluster.Status.FEStatus = nil
 		return nil

@@ -11,6 +11,12 @@ doriscluster-sample   available   available
 ## scaling
 use kubectl to modify `spec.feSpec.replicas` to scaling fe component of doris.
 ### FE scaling
+
+Change `spec.feSpec.replicas` to scale the FE. Removing the entire `spec.feSpec`
+section from a running DorisCluster deletes its managed FE StatefulSet and both
+FE Services. Switch clients and remaining components to a working external FE
+before removing this section. This cleanup skips FE PVC recycling.
+
 **check fe replicas**
 ```shell
 kubectl -n default get pods -l "app.kubernetes.io/component=fe"

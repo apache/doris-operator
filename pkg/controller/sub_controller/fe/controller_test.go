@@ -150,3 +150,44 @@ func TestFrontendUpgradeWaitRepairsServices(t *testing.T) {
 		t.Fatal("FE upgraded before BE")
 	}
 }
+
+// A previous FE may have been replaced while cleanup was in progress.
+func TestClearResourcesRejectsForeignFE(t *testing.T) {
+	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "cluster"}, Status: v1.DorisClusterStatus{FEStatus: &v1.ComponentStatus{}}}
+	for _, obj := range []client.Object{
+		&appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe"}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "test-fe-internal"}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "test-fe-service"}},
+	} {
+		t.Run(obj.GetName(), func(t *testing.T) {
+			obj.SetNamespace(cluster.Namespace)
+			obj.SetOwnerReferences([]metav1.OwnerReference{{Name: cluster.Name, UID: "different-cluster"}})
+			fc, c := newFeController(t, obj)
+			if done, err := fc.ClearResources(context.Background(), cluster); done || err == nil {
+				t.Fatalf("foreign resource: done=%v err=%v", done, err)
+			}
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(obj), obj); err != nil {
+				t.Fatalf("foreign resource was removed: %v", err)
+			}
+		})
+	}
+}
+
+// A cluster that never had fe returns early on the nil status, before reaching the spec.
+func Test_ClearResources_NoFEStatus(t *testing.T) {
+	fc, _ := newFeController(t)
+	cluster := &v1.DorisCluster{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "test-no-fe",
+			Namespace: "default",
+		},
+	}
+
+	cleared, err := fc.ClearResources(context.Background(), cluster)
+	if err != nil {
+		t.Errorf("Test_ClearResources_NoFEStatus failed, err=%s", err.Error())
+	}
+	if !cleared {
+		t.Error("Test_ClearResources_NoFEStatus expected resources to be cleared")
+	}
+}
