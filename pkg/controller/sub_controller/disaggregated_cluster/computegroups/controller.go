@@ -953,7 +953,10 @@ func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.
 	if cg.Replicas == nil {
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
-	st := dcgs.NewStatefulset(ddc, cg, cvs)
+	st, err := dcgs.newStatefulset(ddc, cg, cvs)
+	if err != nil {
+		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err))
+	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cg.SystemInitMode, SkipDefaultSystemInit: cg.SkipDefaultSystemInit,
 		WorkloadGroup: cg.EnableWorkloadGroup, Config: cvs}
 	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy, cg.VolumePermissionMigration); err != nil {

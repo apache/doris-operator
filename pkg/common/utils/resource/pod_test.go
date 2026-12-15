@@ -677,26 +677,45 @@ func Test_BuildDisaggregatedProbe_ReadinessProbePolicy_WithPolicy(t *testing.T) 
 	}
 }
 
-func Test_AddBETerminationGracePeriodSeconds(t *testing.T) {
+func TestBETerminationGracePeriodSeconds(t *testing.T) {
 	for _, tc := range []struct {
-		name   string
-		config map[string]interface{}
-		want   int64
+		name string
+		conf string
+		want int64
 	}{
-		{"defaults", nil, 200},
-		{"wait only", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "60"}, 140},
-		{"delay only", map[string]interface{}{"grace_shutdown_post_delay_seconds": "10"}, 180},
-		{"both zero", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "0", "grace_shutdown_post_delay_seconds": "0"}, 50},
-		{"invalid", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "-1", "grace_shutdown_post_delay_seconds": "bad"}, 200},
-		{"negative delay", map[string]interface{}{"grace_shutdown_post_delay_seconds": "-1"}, 4294967465},
-		{"overflow", map[string]interface{}{GRACE_SHUTDOWN_WAIT_SECONDS: "9223372036854775807"}, 9223372036854775807},
+		{"defaults", "", 200},
+		{"explicit default wait", "grace_shutdown_wait_seconds = 120", 200},
+		{"wait only", "grace_shutdown_wait_seconds = 60", 140},
+		{"post-delay only", "grace_shutdown_post_delay_seconds = 120", 290},
+		{"both zero", "grace_shutdown_wait_seconds=0\ngrace_shutdown_post_delay_seconds=0", 50},
+		{"trailing spaces", "grace_shutdown_wait_seconds = 0\ngrace_shutdown_post_delay_seconds = 180   \n", 230},
+		{"wait with whitespace", "grace_shutdown_wait_seconds = 300   \n", 380},
+		{"max int32", "grace_shutdown_wait_seconds=2147483647\ngrace_shutdown_post_delay_seconds=2147483647", 4294967344},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			pts := &corev1.PodTemplateSpec{}
-			AddBETerminationGracePeriodSeconds(pts, tc.config)
-			if pts.Spec.TerminationGracePeriodSeconds == nil || *pts.Spec.TerminationGracePeriodSeconds != tc.want {
-				t.Fatalf("expected %d seconds, got %v", tc.want, pts.Spec.TerminationGracePeriodSeconds)
+			cfg, err := ParseDorisConfig([]byte(tc.conf), DEFAULT_ROOT_PATH+"/be", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var tpl corev1.PodTemplateSpec
+			if err := AddBETerminationGracePeriodSeconds(&tpl, cfg); err != nil {
+				t.Fatal(err)
+			}
+			if got := tpl.Spec.TerminationGracePeriodSeconds; got == nil || *got != tc.want {
+				t.Fatalf("expected %d seconds for %q, got %v", tc.want, tc.conf, pointer.Int64Deref(got, -1))
 			}
 		})
+	}
+}
+
+func TestBETerminationRejectsInvalidSeconds(t *testing.T) {
+	for _, key := range []string{GRACE_SHUTDOWN_WAIT_SECONDS, GRACE_SHUTDOWN_POST_DELAY_SECONDS} {
+		for _, value := range []interface{}{"-1", "2147483648", "9223372036854775807", "bad", "", nil, 42} {
+			var tpl corev1.PodTemplateSpec
+			err := AddBETerminationGracePeriodSeconds(&tpl, map[string]interface{}{key: value})
+			if err == nil || !strings.Contains(err.Error(), key) || tpl.Spec.TerminationGracePeriodSeconds != nil {
+				t.Errorf("%s=%v: expected rejection naming the key and no grace period, got %v, %v", key, value, err, tpl.Spec.TerminationGracePeriodSeconds)
+			}
+		}
 	}
 }

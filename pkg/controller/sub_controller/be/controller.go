@@ -22,6 +22,7 @@ import (
 	"fmt"
 
 	"github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
@@ -159,7 +160,10 @@ func (be *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	beSpec := dcr.Spec.BeSpec
-	st := be.buildBEStatefulSet(dcr, config)
+	st, err := be.buildBEStatefulSet(dcr, config)
+	if err != nil {
+		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.beSpec: %w", err))
+	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
 		WorkloadGroup: beSpec.EnableWorkloadGroup, Config: config}
 	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy, beSpec.VolumePermissionMigration); err != nil {

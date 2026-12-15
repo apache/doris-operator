@@ -25,6 +25,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -414,6 +415,86 @@ spec:
 		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("uid %s: got %q, want %q", uid, got, want)
+		}
+	}
+}
+
+func TestPreflightBEShutdownSettings(t *testing.T) {
+	ctx := context.Background()
+	for _, manifest := range []string{
+		`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: demo, namespace: test}
+spec:
+  feSpec: {image: example/fe}
+  beSpec:
+    image: example/be
+    configMapInfo: {configMapName: shutdown}
+    securityContext: {runAsUser: 10001, runAsGroup: 10001}
+  cnSpec:
+    image: example/be
+    configMapInfo: {configMapName: shutdown}
+    securityContext: {runAsUser: 10001, runAsGroup: 10001}
+`,
+		`apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata: {name: demo, namespace: test}
+spec:
+  metaService: {image: example/ms, fdb: {address: "desc:id@127.0.0.1:4500"}}
+  feSpec: {image: example/fe}
+  computeGroups:
+  - uniqueId: cg1
+    image: example/be
+    configMaps: [{name: shutdown, mountPath: /etc/doris}]
+    securityContext: {runAsUser: 10001, runAsGroup: 10001}
+`,
+	} {
+		m, err := decodeManifest(strings.NewReader(manifest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, tc := range []struct {
+			conf   string
+			want   int64
+			badKey string
+		}{
+			{"", 200, ""},
+			{"grace_shutdown_wait_seconds=0\ngrace_shutdown_post_delay_seconds=180   \n", 230, ""},
+			{"grace_shutdown_wait_seconds=2147483648", 0, resource.GRACE_SHUTDOWN_WAIT_SECONDS},
+			{"grace_shutdown_post_delay_seconds=-1", 0, resource.GRACE_SHUTDOWN_POST_DELAY_SECONDS},
+		} {
+			api := testTemplateClient(t)
+			cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "shutdown", Namespace: "test"}, Data: map[string]string{"be.conf": tc.conf}}
+			if err := api.Client.Create(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			components, _, err := buildComponents(ctx, api, m.object)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if len(components) != 3 {
+				t.Fatalf("expected three components, got %d", len(components))
+			}
+			backends := components[1:] // BE and CN follow the FE.
+			if m.object.GetKind() == "DorisDisaggregatedCluster" {
+				backends = components[2:] // The compute group follows the MS and FE.
+			}
+			for _, c := range backends {
+				if tc.badKey == "" {
+					if got := ptr.Deref(c.template.Spec.TerminationGracePeriodSeconds, -1); c.renderErr != nil || got != tc.want {
+						t.Errorf("%s: expected %d seconds, got %d, %v", c.name, tc.want, got, c.renderErr)
+					}
+					continue
+				}
+				if e, ok := condition.From(c.renderErr); !ok || e.Reason != condition.ReasonInvalidConfiguration || c.statefulSet != nil {
+					t.Fatalf("%s: expected to reject %s, got %v", c.name, tc.badKey, c.renderErr)
+				}
+				var results report
+				results.renderFailure(c.name, c.renderErr)
+				if len(results) != 1 || results[0].Status != blocked || !strings.Contains(results[0].Message, tc.badKey) {
+					t.Fatalf("%s: expected BLOCKED naming %s, got %+v", c.name, tc.badKey, results)
+				}
+			}
 		}
 	}
 }

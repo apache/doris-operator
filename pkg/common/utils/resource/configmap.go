@@ -65,7 +65,11 @@ const ARROW_FLIGHT_SQL_PORT = "arrow_flight_sql_port"
 const BRPC_LISTEN_PORT = "brpc_listen_port"
 
 const BROKER_IPC_PORT = "broker_ipc_port"
-const GRACE_SHUTDOWN_WAIT_SECONDS = "grace_shutdown_wait_seconds"
+
+const (
+	GRACE_SHUTDOWN_WAIT_SECONDS       = "grace_shutdown_wait_seconds"
+	GRACE_SHUTDOWN_POST_DELAY_SECONDS = "grace_shutdown_post_delay_seconds"
+)
 
 const ENABLE_FQDN = "enable_fqdn_mode"
 const START_MODEL_FQDN = "FQDN"

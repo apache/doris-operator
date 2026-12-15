@@ -28,7 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) corev1.PodTemplateSpec {
+func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_BE)
 	//if enable fe affinity, should not add fe antiAffinity and set the weight of affinity less than be antiAffinity.
 	if dcr.Spec.BeSpec.EnableFeAffinity == true {
@@ -37,7 +37,9 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 		be.addFeAntiAffinity(&podTemplateSpec)
 	}
 
-	resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config)
+	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
@@ -47,7 +49,7 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.BeSpec.ContainerSecurityContext)
 
 	podTemplateSpec.Spec.Containers = containers
-	return podTemplateSpec
+	return podTemplateSpec, nil
 }
 
 // @Notice, the logic is error, should use MatchExpressions not matchLabels, the label used for select nodes, and the key:value "kubernetes.io/hostname=fe" is not exist in default k8s without assign to node by manual.

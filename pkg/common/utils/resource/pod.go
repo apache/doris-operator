@@ -19,7 +19,6 @@ package resource
 
 import (
 	"fmt"
-	"math"
 	"strconv"
 	"strings"
 
@@ -103,7 +102,13 @@ const (
 	DISAGGREGATED_MS_MAIN_CONTAINER_NAME = "metaservice"
 
 	DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS int64 = 330
-	DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS int64 = 200
+
+	// The BE waits for local queries, then for fragments on other BEs.
+	defaultBEGraceWaitSeconds      int64 = 120
+	defaultBEGracePostDelaySeconds int64 = 30
+	// Leave time for the preStop script and process exit.
+	beShutdownMarginSeconds                     int64 = 50
+	DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS       = defaultBEGraceWaitSeconds + defaultBEGracePostDelaySeconds + beShutdownMarginSeconds
 )
 
 type ProbeType string
@@ -1209,30 +1214,42 @@ func AddTerminationGracePeriodSeconds(tplSpec *corev1.PodTemplateSpec, config ma
 	}
 }
 
-// AddBETerminationGracePeriodSeconds includes both phases of BE shutdown and a
-// 50 second allowance for the preStop hook and process exit.
-func AddBETerminationGracePeriodSeconds(tplSpec *corev1.PodTemplateSpec, config map[string]interface{}) {
-	getSeconds := func(key string, fallback int64) int64 {
-		if value, ok := config[key].(string); ok {
-			if seconds, err := strconv.ParseInt(value, 10, 64); err == nil && seconds >= 0 {
-				return seconds
-			}
+// BEShutdownSettingError names the invalid setting without exposing the
+// supplied value in preflight reports or cluster status.
+type BEShutdownSettingError struct {
+	key string
+}
+
+func (e *BEShutdownSettingError) Error() string {
+	return fmt.Sprintf("be.conf: %s must be an integer between 0 and 2147483647", e.key)
+}
+
+// AddBETerminationGracePeriodSeconds sets the total shutdown budget for BE,
+// CN and compute group Pods. Both settings are Int32 in be.conf. Parse them
+// once and add in int64 so even the largest valid inputs fit.
+func AddBETerminationGracePeriodSeconds(tpl *corev1.PodTemplateSpec, config map[string]interface{}) error {
+	seconds := func(key string, fallback int64) (int64, error) {
+		value, present := config[key]
+		if !present {
+			return fallback, nil
 		}
-		return fallback
-	}
-	wait := getSeconds(GRACE_SHUTDOWN_WAIT_SECONDS, 120)
-	delay := getSeconds("grace_shutdown_post_delay_seconds", 30)
-	// Doris passes this signed Int32 setting to sleep(unsigned int).
-	if value, ok := config["grace_shutdown_post_delay_seconds"].(string); ok {
-		if signed, err := strconv.ParseInt(value, 10, 32); err == nil {
-			delay = int64(uint32(int32(signed)))
+		raw, _ := value.(string)
+		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+		if err != nil || n < 0 {
+			return 0, &BEShutdownSettingError{key: key}
 		}
+		return n, nil
 	}
-	seconds := int64(math.MaxInt64)
-	if wait <= math.MaxInt64-50 && delay <= math.MaxInt64-50-wait {
-		seconds = wait + delay + 50
+	wait, err := seconds(GRACE_SHUTDOWN_WAIT_SECONDS, defaultBEGraceWaitSeconds)
+	if err != nil {
+		return err
 	}
-	tplSpec.Spec.TerminationGracePeriodSeconds = &seconds
+	delay, err := seconds(GRACE_SHUTDOWN_POST_DELAY_SECONDS, defaultBEGracePostDelaySeconds)
+	if err != nil {
+		return err
+	}
+	tpl.Spec.TerminationGracePeriodSeconds = ptr.To(wait + delay + beShutdownMarginSeconds)
+	return nil
 }
 
 // getProbe describe a health check.

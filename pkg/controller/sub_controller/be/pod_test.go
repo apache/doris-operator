@@ -18,9 +18,11 @@ package be
 
 import (
 	"encoding/json"
+	"testing"
+
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"testing"
+	"k8s.io/utils/ptr"
 )
 
 func Test_buildBEPodTemplateSpec(t *testing.T) {
@@ -58,12 +60,20 @@ func Test_buildBEPodTemplateSpec(t *testing.T) {
 	}
 
 	be := &Controller{}
-	pts := be.buildBEPodTemplateSpec(dcr, map[string]interface{}{resource.GRACE_SHUTDOWN_WAIT_SECONDS: "120", "grace_shutdown_post_delay_seconds": "45"})
-	if pts.Spec.TerminationGracePeriodSeconds == nil {
-		t.Fatalf("expected BE terminationGracePeriodSeconds")
-	}
-	if *pts.Spec.TerminationGracePeriodSeconds != 215 {
-		t.Errorf("expected BE terminationGracePeriodSeconds=%d, got %d", 215, *pts.Spec.TerminationGracePeriodSeconds)
+	for _, tc := range []struct {
+		config map[string]interface{}
+		want   int64
+	}{
+		{nil, 200},
+		{map[string]interface{}{resource.GRACE_SHUTDOWN_WAIT_SECONDS: "120", resource.GRACE_SHUTDOWN_POST_DELAY_SECONDS: "45"}, 215},
+	} {
+		pts, err := be.buildBEPodTemplateSpec(dcr, tc.config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := pts.Spec.TerminationGracePeriodSeconds; got == nil || *got != tc.want {
+			t.Errorf("config %v: expected %d seconds, got %d", tc.config, tc.want, ptr.Deref(got, -1))
+		}
 	}
 }
 
@@ -103,5 +113,7 @@ func Test_buildBEPodTemplateSpecWithFEAffinity(t *testing.T) {
 	}
 
 	be := &Controller{}
-	be.buildBEPodTemplateSpec(dcr, map[string]interface{}{})
+	if _, err := be.buildBEPodTemplateSpec(dcr, map[string]interface{}{}); err != nil {
+		t.Fatal(err)
+	}
 }

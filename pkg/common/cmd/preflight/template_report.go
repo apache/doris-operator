@@ -26,6 +26,7 @@ import (
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
@@ -132,7 +133,10 @@ func (r *report) addTemplate(c component) {
 
 func (r *report) renderFailure(check string, err error) {
 	var cleanup cleanupError
+	var shutdown *resource.BEShutdownSettingError
 	switch {
+	case errors.As(err, &shutdown):
+		r.add(blocked, check, "%s", shutdown)
 	case errors.As(err, &cleanup):
 		r.add(blocked, check, "%v", cleanup)
 	case errors.Is(err, errIdentityEvidence):
