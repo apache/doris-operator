@@ -180,8 +180,21 @@ uninstall: manifests ## Delete both Doris CRDs only when no Doris clusters remai
 	kubectl delete --ignore-not-found=$(ignore-not-found) -k config/crd
 
 .PHONY: deploy
+# roleRef is immutable. Only reconcile the old binding with its original
+# ServiceAccount. Replacing a customized binding could discard other subjects.
 deploy: install kustomize ## Install the CRDs and deploy the controller.
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
+	@binding=doris-operator-manager-rolebinding; \
+	current=$$(kubectl get clusterrolebinding "$$binding" --ignore-not-found \
+		-o jsonpath='{.roleRef.name} {.metadata.labels.app\.kubernetes\.io/part-of}{range .subjects[*]} {.kind}:{.namespace}:{.name}{end}'); \
+	if [[ "$$current" == "manager-role doris-operator ServiceAccount:doris-operator-system:doris-operator-controller-manager" ]]; then \
+		$(KUSTOMIZE) build config/controller | \
+			kubectl create --dry-run=client --save-config -f - -l app.kubernetes.io/instance=manager-rolebinding -o yaml | \
+			kubectl auth reconcile -f -; \
+	elif [[ "$$current" == "manager-role "* ]]; then \
+		echo "Refusing to replace customized ClusterRoleBinding $$binding. Review its labels and subjects before upgrading." >&2; \
+		exit 1; \
+	fi
 	$(KUSTOMIZE) build config/controller | kubectl apply -f -
 
 .PHONY: undeploy

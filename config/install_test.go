@@ -28,9 +28,9 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
-// Exercise the Makefile against an isolated API server. Loading the CRDs
-// directly through envtest would miss both manifest selection and apply errors.
-func TestInstallDorisCRDs(t *testing.T) {
+// Run the Makefile and kubectl against an isolated API server.
+func setupInstaller(t *testing.T) func(string, ...string) string {
+	t.Helper()
 	env := &envtest.Environment{UseExistingCluster: ptr.To(false)}
 	if _, err := env.Start(); err != nil {
 		t.Fatal(err)
@@ -55,7 +55,7 @@ func TestInstallDorisCRDs(t *testing.T) {
 	t.Setenv("KUBECONFIG", kubeconfig)
 	t.Setenv("PATH", filepath.Dir(env.ControlPlane.KubectlPath)+string(os.PathListSeparator)+os.Getenv("PATH"))
 
-	run := func(name string, args ...string) string {
+	return func(name string, args ...string) string {
 		t.Helper()
 		cmd := exec.Command(name, args...)
 		cmd.Dir = ".."
@@ -65,7 +65,12 @@ func TestInstallDorisCRDs(t *testing.T) {
 		}
 		return string(out)
 	}
+}
 
+// Loading the CRDs directly through envtest would miss both manifest
+// selection and apply errors.
+func TestInstallDorisCRDs(t *testing.T) {
+	run := setupInstaller(t)
 	const doris = "dorisclusters.doris.selectdb.com"
 	const ddc = "dorisdisaggregatedclusters.disaggregated.cluster.doris.com"
 	// Use the checked-in manifests without regenerating files in the source tree.
@@ -93,4 +98,79 @@ metadata:
 	}
 	run("kubectl", "get", "crd", doris, ddc, "-o", "name")
 	run("kubectl", "get", ddc, "existing", "-o", "name")
+}
+
+func TestDeployManagerBinding(t *testing.T) {
+	run := setupInstaller(t)
+
+	// Use envtest's embedded Kustomize without downloading tools or editing
+	// the image in the checkout. Both deploy and the upgrade use real kubectl.
+	kustomize := filepath.Join(t.TempDir(), "kustomize")
+	if err := os.WriteFile(kustomize, []byte(`#!/bin/sh
+case "$1" in
+  edit) exit 0 ;;
+  build) exec kubectl kustomize "$2" ;;
+  *) exit 1 ;;
+esac
+`), 0700); err != nil {
+		t.Fatal(err)
+	}
+	deploy := []string{"-o", "manifests", "-o", "kustomize", "KUSTOMIZE=" + kustomize, "deploy"}
+
+	const binding = "doris-operator-manager-rolebinding"
+	const role = "doris-operator-manager-doris"
+	const namespace = "doris-operator-system"
+	const account = "doris-operator-controller-manager"
+	checkBinding := func() string {
+		t.Helper()
+		got := run("kubectl", "get", "clusterrolebinding", binding,
+			"-o", "jsonpath={.roleRef.kind}/{.roleRef.name}{range .subjects[*]} {.kind}/{.namespace}/{.name}{end}")
+		if want := "ClusterRole/" + role + " ServiceAccount/" + namespace + "/" + account; got != want {
+			t.Fatalf("manager binding = %q, want %q", got, want)
+		}
+		return run("kubectl", "get", "clusterrolebinding", binding, "-o", "jsonpath={.metadata.uid}")
+	}
+
+	run("make", deploy...)
+	checkBinding()
+	run("kubectl", "get", "clusterrole", role)
+	run("kubectl", "get", "serviceaccount", account, "-n", namespace)
+	if got := run("kubectl", "get", "deployment", account, "-n", namespace,
+		"-o", "jsonpath={.spec.template.spec.serviceAccountName}"); got != account {
+		t.Fatalf("controller uses ServiceAccount %q, want %q", got, account)
+	}
+
+	// Reproduce the old installation, including a name collision with an
+	// unrelated ClusterRole. Upgrading must leave that role untouched.
+	run("kubectl", "create", "clusterrole", "manager-role", "--verb=list", "--resource=namespaces")
+	run("kubectl", "delete", "clusterrolebinding", binding)
+	run("kubectl", "create", "clusterrolebinding", binding, "--clusterrole=manager-role",
+		"--serviceaccount="+namespace+":"+account)
+	run("kubectl", "label", "clusterrolebinding", binding, "app.kubernetes.io/part-of=doris-operator")
+	run("make", deploy...)
+	uid := checkBinding()
+	run("kubectl", "get", "clusterrole", "manager-role")
+	as := "--as=system:serviceaccount:" + namespace + ":" + account
+	run("kubectl", "auth", "can-i", "watch", "dorisclusters.doris.selectdb.com", "-A", as)
+	run("kubectl", "auth", "can-i", "create", "statefulsets.apps", as)
+	run("make", deploy...)
+	if checkBinding() != uid {
+		t.Fatal("redeploy replaced a correct manager binding")
+	}
+
+	// A customized legacy binding requires an explicit decision about who
+	// should receive the manager's permissions.
+	run("kubectl", "delete", "clusterrolebinding", binding)
+	run("kubectl", "create", "clusterrolebinding", binding, "--clusterrole=manager-role",
+		"--serviceaccount="+namespace+":"+account, "--user=other")
+	run("kubectl", "label", "clusterrolebinding", binding, "app.kubernetes.io/part-of=doris-operator")
+	before := run("kubectl", "get", "clusterrolebinding", binding, "-o", "json")
+	cmd := exec.Command("make", deploy...)
+	cmd.Dir = ".."
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "Refusing to replace") {
+		t.Fatalf("expected deploy to refuse a customized binding, got %v\n%s", err, out)
+	}
+	if got := run("kubectl", "get", "clusterrolebinding", binding, "-o", "json"); got != before {
+		t.Fatal("deploy changed a customized manager binding")
+	}
 }
