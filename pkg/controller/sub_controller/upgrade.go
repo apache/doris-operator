@@ -155,32 +155,69 @@ func checkBackendUpgrade(ctx context.Context, reader client.Reader, namespace st
 	if err := reader.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return err
 	}
+	rollout := observePods(&sts, pods.Items, target.container, image, replicas)
+	if rollout.Pending != "" {
+		return wait(rollout.Pending)
+	}
+	return nil
+}
+
+// PodRollout keeps serving capacity separate from progress toward the desired
+// template. A Ready Pod can still be on the old revision between replacements.
+type PodRollout struct {
+	Ready   []*corev1.Pod
+	Updated int32
+	Pending string
+}
+
+// Both the FE upgrade gate and DDC status use the actual controlled Pods.
+// OnDelete can leave currentRevision behind even after every Pod has changed.
+func observePods(sts *appsv1.StatefulSet, pods []corev1.Pod, container, image string, replicas int32) PodRollout {
+	var result PodRollout
 	var count int32
-	for i := range pods.Items {
-		pod := &pods.Items[i]
-		if !metav1.IsControlledBy(pod, &sts) {
+	for i := range pods {
+		pod := &pods[i]
+		if !metav1.IsControlledBy(pod, sts) {
 			continue
 		}
 		count++
-		if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning ||
-			mainContainerImage(pod.Spec.Containers, target.container) != image ||
-			sts.Status.UpdateRevision == "" || pod.Labels[appsv1.StatefulSetRevisionLabel] != sts.Status.UpdateRevision {
-			return wait("Pod " + pod.Name + " has not reached the desired image and revision")
+		updated := pod.DeletionTimestamp.IsZero() && sts.Status.UpdateRevision != "" &&
+			pod.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision &&
+			image != "" && mainContainerImage(pod.Spec.Containers, container) == image
+		if updated {
+			result.Updated++
 		}
-		ready := false
-		for _, condition := range pod.Status.Conditions {
-			if condition.Type == corev1.PodReady && condition.Status == corev1.ConditionTrue {
-				ready = true
+		ready := PodReadyForService(pod)
+		if ready {
+			result.Ready = append(result.Ready, pod)
+		}
+		if result.Pending == "" {
+			switch {
+			case !updated:
+				result.Pending = "Pod " + pod.Name + " has not reached the desired image and revision"
+			case !ready:
+				result.Pending = "Pod " + pod.Name + " is not Ready"
 			}
-		}
-		if !ready {
-			return wait("Pod " + pod.Name + " is not Ready")
 		}
 	}
 	if count != replicas {
-		return wait(fmt.Sprintf("expected %d Pods, found %d", replicas, count))
+		result.Pending = fmt.Sprintf("expected %d Pods, found %d", replicas, count)
 	}
-	return nil
+	return result
+}
+
+// PodReadyForService excludes terminating Pods even while their last
+// PodReady condition remains true.
+func PodReadyForService(pod *corev1.Pod) bool {
+	if !pod.DeletionTimestamp.IsZero() || pod.Status.Phase != corev1.PodRunning {
+		return false
+	}
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			return c.Status == corev1.ConditionTrue
+		}
+	}
+	return false
 }
 
 func mainContainerImage(containers []corev1.Container, name string) string {

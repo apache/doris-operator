@@ -56,6 +56,7 @@ func TestUpdateComponentStatusDowngradesMetaServicePhase(t *testing.T) {
 	sts := &appv1.StatefulSet{
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      ddc.GetMSStatefulsetName(),
+			UID:       "ms",
 			Namespace: ddc.Namespace,
 		},
 		Status: appv1.StatefulSetStatus{
@@ -64,9 +65,10 @@ func TestUpdateComponentStatusDowngradesMetaServicePhase(t *testing.T) {
 	}
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      ddc.GetMSStatefulsetName() + "-0",
-			Namespace: ddc.Namespace,
-			Labels:    selector,
+			Name:            ddc.GetMSStatefulsetName() + "-0",
+			Namespace:       ddc.Namespace,
+			Labels:          selector,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appv1.SchemeGroupVersion.WithKind("StatefulSet"))},
 		},
 		Status: corev1.PodStatus{
 			Phase: corev1.PodRunning,

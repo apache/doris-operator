@@ -32,6 +32,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/metadata"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/common/utils/set"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -366,43 +367,41 @@ func (d *DisaggregatedSubDefaultController) AddClusterSpecForPodTemplate(compone
 
 }
 
-// return which generation had updated the statefulset.
-func (d *DisaggregatedSubDefaultController) ReturnStatefulsetUpdatedGeneration(sts *appv1.StatefulSet, annoGenerationKey string) int64 {
-	if sts == nil {
-		return 0
+// RolloutStatefulSet bypasses the cache after a template write. A ConfigMap
+// change can produce a new revision without changing the DDC generation.
+func (d *DisaggregatedSubDefaultController) RolloutStatefulSet(ddc *v1.DorisDisaggregatedCluster, name string) (*appv1.StatefulSet, error) {
+	var reader client.Reader = d.K8sclient
+	marker := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, name))
+	if _, written := ddc.Annotations[marker]; written && d.APIReader != nil {
+		reader = d.APIReader
 	}
-
-	if len(sts.Annotations) == 0 {
-		return 0
-	}
-
-	g_str := sts.Annotations[annoGenerationKey]
-	//if g_str is empty, g will be zero, this is our expectation, so ignore parse failed or not.
-	g, _ := strconv.ParseInt(g_str, 10, 64)
-	return g
+	var sts appv1.StatefulSet
+	err := reader.Get(context.Background(), types.NamespacedName{Namespace: ddc.Namespace, Name: name}, &sts)
+	return &sts, err
 }
 
-// use statefulset.status.updateRevision and pod `controller-revision-hash` annotation to check pods updated to new revision.
-// if all pods used new updateRevision return true, else return false.
-func (d *DisaggregatedSubDefaultController) StatefulsetControlledPodsAllUseNewUpdateRevision(stsUpdateRevision string, pods []corev1.Pod) bool {
-	if stsUpdateRevision == "" {
-		return false
+// ObserveRollout reads the serving Pods even when the newest template is
+// pending. Only trust updateRevision once the StatefulSet controller has
+// observed its own generation. The DDC generation is a separate write marker.
+func (d *DisaggregatedSubDefaultController) ObserveRollout(ddc *v1.DorisDisaggregatedCluster, sts *appv1.StatefulSet,
+	selector map[string]string, container, requestedImage string, replicas int32) (PodRollout, error) {
+	var pods corev1.PodList
+	if err := d.K8sclient.List(context.Background(), &pods, client.InNamespace(ddc.Namespace), client.MatchingLabels(selector)); err != nil {
+		return PodRollout{}, err
 	}
-
-	if len(pods) == 0 {
-		return false
+	image := mainContainerImage(sts.Spec.Template.Spec.Containers, container)
+	result := observePods(sts, pods.Items, container, image, replicas)
+	marker := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, sts.Name))
+	_, written := ddc.Annotations[marker]
+	if (written && sts.Annotations[v1.UpdateStatefulsetGeneration] != strconv.FormatInt(ddc.Generation, 10)) ||
+		!sts.DeletionTimestamp.IsZero() || sts.Status.ObservedGeneration < sts.Generation ||
+		!runtimeuser.MatchesRequestedImage(sts, image, requestedImage) {
+		result.Updated = 0
+		result.Pending = "waiting for the desired StatefulSet template"
+	} else if sts.Spec.Replicas == nil || *sts.Spec.Replicas != replicas || sts.Status.UpdateRevision == "" {
+		result.Pending = "waiting for StatefulSet replicas and revision"
 	}
-
-	for _, pod := range pods {
-		labels := pod.Labels
-		podControlledRevision := labels[resource.POD_CONTROLLER_REVISION_HASH_KEY]
-		//if use selector filter pods have one controlled by new revision of statefulset, represents the new revision is working.
-		if stsUpdateRevision != podControlledRevision {
-			return false
-		}
-	}
-
-	return true
+	return result, nil
 }
 
 func (d *DisaggregatedSubDefaultController) ReconcilePVC(

@@ -12350,8 +12350,8 @@ spec:
                 items:
                   properties:
                     availableReplicas:
-                      description: Total number of available pods (ready for at least
-                        minReadySeconds) targeted by this statefulset.
+                      description: AvailableReplicas counts running, ready Pods, including
+                        older revisions.
                       format: int32
                       type: integer
                     availableStatus:
@@ -12488,6 +12488,11 @@ spec:
                       description: the unique id of compute group in kubernetes, this
                         field is part of compute group statefulset.
                       type: string
+                    updatedReplicas:
+                      description: UpdatedReplicas counts non-terminating Pods on
+                        the desired image and revision.
+                      format: int32
+                      type: integer
                   type: object
                 type: array
               conditions:
@@ -12496,6 +12501,8 @@ spec:
                   statuses do not show. Reconciled is False, with a reason and a message
                   naming the component, when a configuration, an admission policy or a
                   pending step stops the Operator from applying the desired state.
+                  RolloutComplete is True once all required components have reached their
+                  desired revisions and finished any graceful replacement.
                   VolumePermissionMigration is True while a PVC permission migration is in
                   progress, and names a Pod of the migration that cannot start.
                 items:

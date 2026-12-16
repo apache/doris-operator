@@ -194,119 +194,85 @@ func findEnvValue(envs []corev1.EnvVar, name string) string {
 	return ""
 }
 
-func TestUpdateCGStatus_KeepGracefulPhaseWhenAnnotationExists(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := appv1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add appv1 scheme: %v", err)
-	}
-	if err := corev1.AddToScheme(scheme); err != nil {
-		t.Fatalf("add corev1 scheme: %v", err)
-	}
-
-	replicas := int32(3)
-	sts := &appv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "doris-cg1",
-			Namespace: "default",
-			Annotations: map[string]string{
-				gracefulActionAnnotation: `{"type":"RollingUpdate","phase":"WaitBEAlive"}`,
-			},
-		},
-		Spec: appv1.StatefulSetSpec{
-			Replicas: &replicas,
-			Selector: &metav1.LabelSelector{
-				MatchLabels: map[string]string{
-					dv1.DorisDisaggregatedClusterName:          "doris",
-					dv1.DorisDisaggregatedComputeGroupUniqueId: "cg1",
-					dv1.DorisDisaggregatedPodType:              "compute",
-				},
-			},
-		},
-		Status: appv1.StatefulSetStatus{
-			UpdateRevision: "rev-new",
-		},
-	}
-
-	pods := []runtime.Object{
-		sts,
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "doris-cg1-0",
-				Namespace: "default",
-				Labels: map[string]string{
-					dv1.DorisDisaggregatedClusterName:          "doris",
-					dv1.DorisDisaggregatedComputeGroupUniqueId: "cg1",
-					dv1.DorisDisaggregatedPodType:              "compute",
-					resource.POD_CONTROLLER_REVISION_HASH_KEY:  "rev-new",
-				},
-			},
-			Status: corev1.PodStatus{
-				Phase:             corev1.PodRunning,
-				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-				ContainerStatuses: []corev1.ContainerStatus{{Name: "compute", Ready: true}},
-			},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "doris-cg1-1",
-				Namespace: "default",
-				Labels: map[string]string{
-					dv1.DorisDisaggregatedClusterName:          "doris",
-					dv1.DorisDisaggregatedComputeGroupUniqueId: "cg1",
-					dv1.DorisDisaggregatedPodType:              "compute",
-					resource.POD_CONTROLLER_REVISION_HASH_KEY:  "rev-new",
-				},
-			},
-			Status: corev1.PodStatus{
-				Phase:             corev1.PodRunning,
-				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-				ContainerStatuses: []corev1.ContainerStatus{{Name: "compute", Ready: true}},
-			},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "doris-cg1-2",
-				Namespace: "default",
-				Labels: map[string]string{
-					dv1.DorisDisaggregatedClusterName:          "doris",
-					dv1.DorisDisaggregatedComputeGroupUniqueId: "cg1",
-					dv1.DorisDisaggregatedPodType:              "compute",
-					resource.POD_CONTROLLER_REVISION_HASH_KEY:  "rev-new",
-				},
-			},
-			Status: corev1.PodStatus{
-				Phase:             corev1.PodRunning,
-				Conditions:        []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
-				ContainerStatuses: []corev1.ContainerStatus{{Name: "compute", Ready: true}},
-			},
-		},
-	}
-
-	dcgs := &DisaggregatedComputeGroupsController{}
-	dcgs.K8sclient = fake.NewClientBuilder().WithScheme(scheme).WithRuntimeObjects(pods...).Build()
-
-	ddc := &dv1.DorisDisaggregatedCluster{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        "doris",
-			Namespace:   "default",
-			Annotations: map[string]string{},
-		},
-	}
-	cgs := &dv1.ComputeGroupStatus{
-		UniqueId:        "cg1",
-		StatefulsetName: "doris-cg1",
-		Replicas:        replicas,
-		Phase:           dv1.Ready,
-	}
-
-	if err := dcgs.updateCGStatus(ddc, cgs); err != nil {
-		t.Fatalf("updateCGStatus failed: %v", err)
-	}
-	if cgs.Phase != dv1.GracefulRolling {
-		t.Fatalf("expected phase %s, got %s", dv1.GracefulRolling, cgs.Phase)
-	}
-	if cgs.AvailableReplicas != replicas {
-		t.Fatalf("expected available replicas %d, got %d", replicas, cgs.AvailableReplicas)
+func TestComputeGroupRolloutStatus(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		updated, ready int32
+		want           dv1.Phase
+	}{
+		{"mixed", 1, 3, dv1.Reconciling},
+		{"still starting", 3, 2, dv1.Reconciling},
+		{"terminating", 2, 2, dv1.Reconciling},
+		{"wrong owner", 2, 2, dv1.Reconciling},
+		{"old image", 2, 3, dv1.Reconciling},
+		{"stale generation", 0, 3, dv1.Reconciling},
+		{"stale write marker", 0, 3, dv1.Reconciling},
+		{"graceful", 3, 3, dv1.GracefulRolling},
+		{"decommission", 3, 3, dv1.Decommissioning},
+		{"complete", 3, 3, dv1.Ready},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ddc := newTestDDC()
+			ddc.Generation = 7
+			ddc.Annotations = map[string]string{fmt.Sprintf(dv1.UpdateStatefulsetName, "doris-cg1"): "true"}
+			ddc.Spec.ComputeGroups = []dv1.ComputeGroup{{UniqueId: "cg1", CommonSpec: dv1.CommonSpec{Image: "be:new", Replicas: pointer.Int32(3)}}}
+			ddc.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{{UniqueId: "cg1", StatefulsetName: "doris-cg1", ComputeGroupId: "id", Phase: dv1.Ready}}
+			ctrl := &DisaggregatedComputeGroupsController{}
+			sts := ctrl.NewStatefulset(ddc, &ddc.Spec.ComputeGroups[0], nil)
+			sts.UID = "sts"
+			sts.Generation = 4
+			sts.Annotations = map[string]string{dv1.UpdateStatefulsetGeneration: "7"}
+			sts.Status = appv1.StatefulSetStatus{ObservedGeneration: 4, UpdateRevision: "new", CurrentRevision: "old"}
+			switch tc.name {
+			case "stale generation":
+				sts.Status.ObservedGeneration--
+			case "stale write marker":
+				sts.Annotations[dv1.UpdateStatefulsetGeneration] = "6"
+			case "graceful":
+				sts.Annotations[gracefulActionAnnotation] = `{"type":"RollingUpdate","phase":"WaitBEAlive"}`
+			case "decommission":
+				sts.Annotations[decommissionActionAnnotation] = "active"
+			}
+			objects := []client.Object{sts}
+			for i := 0; i < 3; i++ {
+				labels := ctrl.newCGPodsSelector(ddc.Name, "cg1")
+				labels[appv1.StatefulSetRevisionLabel] = "new"
+				pod := &corev1.Pod{
+					ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", sts.Name, i), Namespace: ddc.Namespace, Labels: labels,
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(sts, appv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+					Spec:   *sts.Spec.Template.Spec.DeepCopy(),
+					Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}},
+				}
+				if tc.name == "mixed" && i < 2 {
+					labels[appv1.StatefulSetRevisionLabel] = "old"
+				}
+				if i == 0 {
+					switch tc.name {
+					case "still starting":
+						pod.Status.Conditions[0].Status = corev1.ConditionFalse
+					case "terminating":
+						now := metav1.Now()
+						pod.DeletionTimestamp = &now
+						pod.Finalizers = []string{"test"}
+					case "wrong owner":
+						pod.OwnerReferences[0].UID = "another"
+					case "old image":
+						pod.Spec.Containers[0].Image = "be:old"
+					}
+				}
+				objects = append(objects, pod)
+			}
+			ctrl.K8sclient = fake.NewClientBuilder().WithObjects(objects...).Build()
+			if err := ctrl.UpdateComponentStatus(ddc); err != nil {
+				t.Fatal(err)
+			}
+			got := ddc.Status.ComputeGroupStatuses[0]
+			health := ddc.Status.ClusterHealth
+			if got.Phase != tc.want || got.AvailableReplicas != tc.ready || got.UpdatedReplicas != tc.updated ||
+				health.CGAvailableCount != 1 || (health.CGFullAvailableCount == 1) != (tc.want == dv1.Ready) {
+				t.Fatalf("unexpected group status %+v, health %+v", got, health)
+			}
+		})
 	}
 }
 
@@ -729,5 +695,47 @@ func newGracefulTestStatefulSet(namespace, name string, replicas int32) *appv1.S
 			CurrentRevision: "rev-old",
 			UpdateRevision:  "rev-old",
 		},
+	}
+}
+
+// Removing one group while another is waiting to render can leave the number
+// of status entries unchanged. The old entry must not satisfy the new spec.
+func TestComputeGroupRolloutUsesDesiredGroups(t *testing.T) {
+	ddc := newTestDDC()
+	ddc.Spec.ComputeGroups = []dv1.ComputeGroup{
+		{UniqueId: "new"},
+		{UniqueId: "scaled", CommonSpec: dv1.CommonSpec{Image: "be:new", Replicas: pointer.Int32(0)}},
+	}
+	ddc.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{
+		{UniqueId: "removed", ComputeGroupId: "old", Phase: dv1.Ready, AvailableReplicas: 3},
+		{UniqueId: "scaled", ComputeGroupId: "id", StatefulsetName: "doris-scaled", Phase: dv1.Scaling},
+	}
+	ctrl := &DisaggregatedComputeGroupsController{}
+	sts := ctrl.NewStatefulset(ddc, &ddc.Spec.ComputeGroups[1], nil)
+	sts.Status.UpdateRevision = "new"
+	ctrl.K8sclient = fake.NewClientBuilder().WithObjects(sts).Build()
+	if err := ctrl.UpdateComponentStatus(ddc); err != nil {
+		t.Fatal(err)
+	}
+	health := ddc.Status.ClusterHealth
+	if health.CGCount != 2 || health.CGFullAvailableCount != 1 || health.CGAvailableCount != 0 {
+		t.Fatalf("wrong counts for a missing group and an intentionally empty group: %+v", health)
+	}
+}
+
+func TestComputeGroupRolloutReadFailureRevokesReady(t *testing.T) {
+	ddc := newTestDDC()
+	ddc.Spec.ComputeGroups = []dv1.ComputeGroup{{UniqueId: "cg"}}
+	ddc.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{{
+		UniqueId: "cg", StatefulsetName: "doris-cg", ComputeGroupId: "id", Phase: dv1.Ready, UpdatedReplicas: 1,
+	}}
+	ctrl := &DisaggregatedComputeGroupsController{}
+	ctrl.K8sclient = fake.NewClientBuilder().Build()
+	if err := ctrl.UpdateComponentStatus(ddc); err == nil {
+		t.Fatal("expected missing StatefulSet")
+	}
+	got := ddc.Status.ComputeGroupStatuses[0]
+	if got.Phase == dv1.Ready || got.UpdatedReplicas != 0 || ddc.Status.ClusterHealth.CGFullAvailableCount != 0 {
+		t.Fatalf("stale completion after read failure: %+v", got)
 	}
 }

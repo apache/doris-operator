@@ -154,18 +154,6 @@ func rolloutTopology(sts *appsv1.StatefulSet, metaPath string) (int32, error) {
 	return int32(voters), nil
 }
 
-func podReady(pod *corev1.Pod) bool {
-	if pod.Status.Phase != corev1.PodRunning || !pod.DeletionTimestamp.IsZero() {
-		return false
-	}
-	for _, c := range pod.Status.Conditions {
-		if c.Type == corev1.PodReady {
-			return c.Status == corev1.ConditionTrue
-		}
-	}
-	return false
-}
-
 // Re-read the real Pods for every decision. A matching label alone does
 // not confer ownership, and a missing ordinal is never safe to skip.
 func (dfc *DisaggregatedFEController) rolloutPods(ctx context.Context, sts *appsv1.StatefulSet) ([]*corev1.Pod, error) {
@@ -263,11 +251,11 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 		return err
 	}
 	for _, p := range pods {
-		if !podReady(p) && p != current {
+		if !sc.PodReadyForService(p) && p != current {
 			return waitFE("waiting for %s to be Ready", p.Name)
 		}
 	}
-	if active && !podReady(current) {
+	if active && !sc.PodReadyForService(current) {
 		return dfc.recoverReplacement(ctx, ddc, desired, sts, current, action, voters)
 	}
 	rows, err := dfc.readFrontends(ctx, ddc, config)
@@ -340,7 +328,7 @@ func (dfc *DisaggregatedFEController) deleteFE(ctx context.Context, ddc *v1.Dori
 		return err
 	}
 	for i, p := range pods {
-		if p.Name != pod.Name && (!podReady(p) || (g != nil && p.UID != g.members[i].pod.UID)) {
+		if p.Name != pod.Name && (!sc.PodReadyForService(p) || (g != nil && p.UID != g.members[i].pod.UID)) {
 			return waitFE("FE Pod %s changed, rechecking before deletion", p.Name)
 		}
 	}

@@ -403,6 +403,8 @@ type DorisDisaggregatedClusterStatus struct {
 	// statuses do not show. Reconciled is False, with a reason and a message
 	// naming the component, when a configuration, an admission policy or a
 	// pending step stops the Operator from applying the desired state.
+	// RolloutComplete is True once all required components have reached their
+	// desired revisions and finished any graceful replacement.
 	// VolumePermissionMigration is True while a PVC permission migration is in
 	// progress, and names a Pod of the migration that cannot start.
 	// +optional
@@ -598,7 +600,11 @@ type ComputeGroupStatus struct {
 	// replicas is the number of Pods created by the StatefulSet controller.
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// Total number of available pods (ready for at least minReadySeconds) targeted by this statefulset.
+	// UpdatedReplicas counts non-terminating Pods on the desired image and revision.
+	// +optional
+	UpdatedReplicas int32 `json:"updatedReplicas,omitempty"`
+
+	// AvailableReplicas counts running, ready Pods, including older revisions.
 	// +optional
 	AvailableReplicas int32 `json:"availableReplicas,omitempty"`
 

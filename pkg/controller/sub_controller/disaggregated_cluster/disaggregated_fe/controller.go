@@ -19,7 +19,6 @@ package disaggregated_fe
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -39,6 +38,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -227,75 +227,42 @@ func (dfc *DisaggregatedFEController) podIsFollower(podName, stfName string, ele
 }
 
 func (dfc *DisaggregatedFEController) UpdateComponentStatus(obj client.Object) error {
-	var masterAliveReplicas int32
-	var availableReplicas int32
-	var creatingReplicas int32
-	var failedReplicas int32
-
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
-
-	stfName := ddc.GetFEStatefulsetName()
+	status := &ddc.Status.FEStatus
+	if status.Phase == v1.Ready {
+		status.Phase = v1.Reconciling
+	}
 	sts := &appv1.StatefulSet{}
-	if err := dfc.reader().Get(context.Background(), types.NamespacedName{Namespace: ddc.Namespace, Name: stfName}, sts); err != nil {
-		klog.Errorf("DisaggregatedFEController UpdateComponentStatus get statefulset %s failed, err=%s", stfName, err.Error())
+	key := types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.GetFEStatefulsetName()}
+	if err := dfc.reader().Get(context.Background(), key, sts); err != nil {
 		return err
 	}
-
-	//check statefulset updated or not, if this reconcile update the sts, should exclude the circumstance that get old sts and the pods not updated.
-	updateStatefulsetKey := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, ddc.GetFEStatefulsetName()))
-	if _, updated := ddc.Annotations[updateStatefulsetKey]; updated {
-		generation := dfc.DisaggregatedSubDefaultController.ReturnStatefulsetUpdatedGeneration(sts, updateStatefulsetKey)
-		//if this reconcile not update statefulset will not check the generation equals or not.
-		if ddc.Generation != generation {
-			return errors.New("waiting statefulset upd ated")
-		}
+	spec := &ddc.Spec.FeSpec
+	rollout, err := dfc.ObserveRollout(ddc, sts, dfc.newFEPodsSelector(ddc.Name),
+		resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME, spec.Image, ptr.Deref(spec.Replicas, v1.DefaultFeReplicaNumber))
+	if err != nil {
+		return err
 	}
-
-	updateRevision := sts.Status.UpdateRevision
-	// FEStatus
-	feSpec := ddc.Spec.FeSpec
 	electionNumber := ddc.GetElectionNumber()
-	selector := dfc.newFEPodsSelector(ddc.Name)
-	var podList corev1.PodList
-	if err := dfc.K8sclient.List(context.Background(), &podList, client.InNamespace(ddc.Namespace), client.MatchingLabels(selector)); err != nil {
-		return err
-	}
-	//check all pods controlled by new statefulset.
-	allUpdated := dfc.DisaggregatedSubDefaultController.StatefulsetControlledPodsAllUseNewUpdateRevision(updateRevision, podList.Items)
-	for _, pod := range podList.Items {
-
-		if k8s.PodIsReady(&pod.Status) && pod.DeletionTimestamp.IsZero() {
-			if dfc.podIsFollower(pod.Name, stfName, int(electionNumber)) {
-				masterAliveReplicas++
-			}
-			availableReplicas++
-		} else if pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending {
-			creatingReplicas++
-		} else {
-			failedReplicas++
+	var voters int32
+	for _, pod := range rollout.Ready {
+		if dfc.podIsFollower(pod.Name, sts.Name, int(electionNumber)) {
+			voters++
 		}
 	}
-
-	// at least one fe PodIsReady FEStatus.AvailableStatu is Available,
-	// ClusterHealth.FeAvailable is true,
-	// for ClusterHealth.Health is yellow
-	ddc.Status.ClusterHealth.FeAvailable = masterAliveReplicas > 0
-	if ddc.Status.ClusterHealth.FeAvailable {
-		ddc.Status.FEStatus.AvailableStatus = v1.Available
-	} else {
-		ddc.Status.FEStatus.AvailableStatus = v1.UnAvailable
+	ddc.Status.ClusterHealth.FeAvailable = voters > 0
+	status.AvailableStatus = v1.UnAvailable
+	if voters > 0 {
+		status.AvailableStatus = v1.Available
 	}
-	// all fe pods  are Ready, FEStatus.Phase is Ready，
-	// for ClusterHealth.Health is green
 	_, active := sts.Annotations[feActionKey]
 	switch {
 	case active || (sts.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType &&
-		sts.Status.UpdateRevision != "" && (sts.Status.ObservedGeneration < sts.Generation || !allUpdated)):
-		ddc.Status.FEStatus.Phase = v1.GracefulRolling
-	case allUpdated && masterAliveReplicas == electionNumber && availableReplicas == *feSpec.Replicas:
-		ddc.Status.FEStatus.Phase = v1.Ready
+		sts.Status.UpdateRevision != "" && sts.Spec.Replicas != nil && rollout.Updated < *sts.Spec.Replicas):
+		status.Phase = v1.GracefulRolling
+	case rollout.Pending == "" && voters == electionNumber:
+		status.Phase = v1.Ready
 	}
-
 	return nil
 }
 

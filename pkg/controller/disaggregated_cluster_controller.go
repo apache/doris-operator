@@ -25,6 +25,7 @@ import (
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
@@ -39,6 +40,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -286,22 +288,8 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		res = clearRes
 	}
 
-	//display new status.
-	disRes, disErr := func() (ctrl.Result, error) {
-		//reorganize status.
-		var stsRes ctrl.Result
-		var stsErr error
-		if stsRes, stsErr = dc.reorganizeStatus(&ddc); stsErr != nil {
-			return stsRes, stsErr
-		}
-
-		//update cr or status
-		if stsRes, stsErr = dc.updateObjectORStatus(ctx, &ddc, hv); stsErr != nil {
-			return stsRes, stsErr
-		}
-
-		return stsRes, stsErr
-	}()
+	dc.reorganizeStatus(&ddc, reconciled)
+	disRes, disErr := dc.updateObjectORStatus(ctx, &ddc, hv)
 	if disErr != nil {
 		msg = msg + disErr.Error()
 	}
@@ -338,30 +326,73 @@ func (dc *DisaggregatedClusterReconciler) clearUnusedResources(ctx context.Conte
 	return ctrl.Result{}, errors.Join(errs...)
 }
 
-func (dc *DisaggregatedClusterReconciler) reorganizeStatus(ddc *dv1.DorisDisaggregatedCluster) (ctrl.Result, error) {
-	for _, sc := range dc.Scs {
-		//update component status.
-		if err := sc.UpdateComponentStatus(ddc); err != nil {
-			klog.Errorf("DorisClusterReconciler reconcile update component %s status failed.err=%s\n", sc.GetControllerName(), err.Error())
-			// if failed, the cluster status is not green, in follow step will return requeue after 5 second. so, return error is not need.
-			//return requeueIfError(err)
+func (dc *DisaggregatedClusterReconciler) reorganizeStatus(ddc *dv1.DorisDisaggregatedCluster, reconciled *metav1.Condition) {
+	observed := true
+	for _, sub := range dc.Scs {
+		if err := sub.UpdateComponentStatus(ddc); err != nil {
+			observed = false
+			klog.Errorf("DDC %s/%s: read %s status: %v", ddc.Namespace, ddc.Name, sub.GetControllerName(), err)
 		}
 	}
 
-	ddc.Status.ObservedGeneration = ddc.Generation
-	ddc.Status.ClusterHealth.Health = dv1.Green
-	if ddc.Status.MetaServiceStatus.AvailableStatus != dv1.Available || ddc.Status.FEStatus.AvailableStatus != dv1.Available || ddc.Status.ClusterHealth.CGAvailableCount <= (ddc.Status.ClusterHealth.CGCount/2) {
-		ddc.Status.ClusterHealth.Health = dv1.Red
-	} else if ddc.Status.MetaServiceStatus.Phase != dv1.Ready || ddc.Status.FEStatus.Phase != dv1.Ready || ddc.Status.ClusterHealth.CGAvailableCount < ddc.Status.ClusterHealth.CGCount {
-		ddc.Status.ClusterHealth.Health = dv1.Yellow
+	status := &ddc.Status
+	status.ObservedGeneration = ddc.Generation
+	health := &status.ClusterHealth
+	rollout := rolloutCondition(ddc, reconciled, observed)
+	setConditions(&status.Conditions, rollout)
+	switch {
+	case status.MetaServiceStatus.AvailableStatus != dv1.Available || status.FEStatus.AvailableStatus != dv1.Available ||
+		health.CGAvailableCount <= health.CGCount/2:
+		health.Health = dv1.Red
+	case health.CGAvailableCount < health.CGCount || rollout.Status != metav1.ConditionTrue:
+		health.Health = dv1.Yellow
+	default:
+		health.Health = dv1.Green
 	}
+}
 
-	//if have any component not ready, should reconcile.
-	if ddc.Status.MetaServiceStatus.Phase != dv1.Ready || ddc.Status.FEStatus.Phase != dv1.Ready || ddc.Status.ClusterHealth.CGAvailableCount != ddc.Status.ClusterHealth.CGCount {
-		return ctrl.Result{Requeue: true}, nil
+// Use the outcome of this pass, never a retained Reconciled=True from an
+// earlier pass. A failed read must also revoke completion at the same generation.
+func rolloutCondition(ddc *dv1.DorisDisaggregatedCluster, reconciled *metav1.Condition, observed bool) *metav1.Condition {
+	c := &metav1.Condition{Type: condition.RolloutComplete, ObservedGeneration: ddc.Generation,
+		Status: metav1.ConditionFalse, Reason: "Progressing", LastTransitionTime: conditionTime()}
+	status := &ddc.Status
+	switch {
+	case reconciled != nil && reconciled.Status == metav1.ConditionFalse:
+		c.Message = reconciled.Message
+		switch reconciled.Reason {
+		case condition.ReasonWaitBackendUpgrade, condition.ReasonWaitFERollout, condition.ReasonWaitFEAvailable, condition.ReasonImageIdentityPending:
+		default:
+			c.Reason = "Blocked"
+		}
+	case !observed:
+		c.Status, c.Reason = metav1.ConditionUnknown, "ObservationFailed"
+		c.Message = "Could not confirm the current rollout. Retrying."
+	case !ddc.DeletionTimestamp.IsZero():
+		c.Message = "Cluster deletion is in progress"
+	case status.MetaServiceStatus.Phase != dv1.Ready:
+		c.Message = "Waiting for the meta service"
+	case status.FEStatus.Phase != dv1.Ready:
+		c.Message = "Waiting for the frontends"
+	case status.ClusterHealth.CGCount == 0 || status.ClusterHealth.CGFullAvailableCount != status.ClusterHealth.CGCount:
+		c.Message = "Waiting for the compute groups"
+		for _, group := range status.ComputeGroupStatuses {
+			if group.Phase != dv1.Ready {
+				c.Message = fmt.Sprintf("Compute group %s: %d/%d updated, %d/%d ready (%s)", group.UniqueId,
+					group.UpdatedReplicas, group.Replicas, group.AvailableReplicas, group.Replicas, group.Phase)
+				break
+			}
+		}
+	case reconciled == nil || reconciled.Status != metav1.ConditionTrue:
+		// A transient write conflict is inconclusive. Keep known progress
+		// above, but do not declare success until a subsequent pass.
+		c.Status, c.Reason = metav1.ConditionUnknown, "ObservationFailed"
+		c.Message = "Waiting for a successful reconciliation"
+	default:
+		c.Status, c.Reason = metav1.ConditionTrue, "Completed"
+		c.Message = "All components are ready at the desired revisions"
 	}
-
-	return ctrl.Result{}, nil
+	return c
 }
 
 // reconcileSub syncs every sub-controller. A waiting or blocked component is
@@ -407,13 +438,20 @@ func (dc *DisaggregatedClusterReconciler) reconcileSub(ctx context.Context, ddc 
 func (dc *DisaggregatedClusterReconciler) stop(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, results []componentResult) (ctrl.Result, error) {
 	reconciled, requeue := dc.held.report(ddc, dc.Recorder, results)
 	migration := dc.held.migrationCondition(ctx, dc.Client, dc.Recorder, ddc, ddc.Status.Conditions, disaggregatedMigrationTargets(ddc))
-	setConditions(&ddc.Status.Conditions, reconciled, migration)
+	setConditions(&ddc.Status.Conditions, reconciled, migration, rolloutCondition(ddc, reconciled, false))
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		var latest dv1.DorisDisaggregatedCluster
 		if err := dc.Get(ctx, client.ObjectKeyFromObject(ddc), &latest); err != nil {
 			return err
 		}
+		if latest.UID != ddc.UID || latest.Generation != ddc.Generation {
+			return nil
+		}
 		changed := false
+		if latest.Status.ClusterHealth.Health == dv1.Green {
+			latest.Status.ClusterHealth.Health = dv1.Yellow
+			changed = true
+		}
 		for _, c := range ddc.Status.Conditions {
 			changed = meta.SetStatusCondition(&latest.Status.Conditions, c) || changed
 		}
@@ -511,6 +549,11 @@ func (dc *DisaggregatedClusterReconciler) updateDorisDisaggregatedClusterStatus(
 	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
 		if err := dc.Get(ctx, types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.Name}, &eddc); err != nil {
 			return err
+		}
+		// A retry can read a new spec. Let its reconcile publish a fresh
+		// observation rather than copying an older rollout over it.
+		if eddc.UID != ddc.UID || eddc.Generation != ddc.Generation {
+			return nil
 		}
 		ddc.Status.DeepCopyInto(&eddc.Status)
 		return dc.Status().Update(ctx, &eddc)
