@@ -23,19 +23,35 @@ Users custom `DorisCluster` CRD to deploy doris as demand.
 - Doris's components need 8c cpu and 8G memory at least to normal start.
 
 ## Installation
-1. Install custom resource definitions:  
-```shell
-kubectl create -f https://raw.githubusercontent.com/apache/doris-operator/$(curl -s https://api.github.com/repos/apache/doris-operator/releases/latest | grep tag_name | cut -d '"' -f4)/config/crd/bases/doris.apache.com_dorisclusters.yaml
+
+Choose a [release](https://github.com/apache/doris-operator/releases) and run all three steps in the same shell. The example uses 26.0.1.
+
+**1. Install both CRDs.** The standard Operator manifest starts both controllers, even if you only create a `DorisCluster`. If the Operator reports `no matches for kind "DorisDisaggregatedCluster"`, repeat this step with the version you run. You can apply the bundle over an existing `DorisCluster` CRD.
+
+```sh
+DORIS_OPERATOR_VERSION=26.0.1
+BASE_URL="https://raw.githubusercontent.com/apache/doris-operator/${DORIS_OPERATOR_VERSION}"
+kubectl apply --server-side -f "${BASE_URL}/config/crd/bases/crds.yaml"
+kubectl wait --for=condition=Established --timeout=60s \
+  crd/dorisclusters.doris.selectdb.com \
+  crd/dorisdisaggregatedclusters.disaggregated.cluster.doris.com
 ```
-2. Install the operator with its RBAC rules:  
-the default deployed namespace is doris, when deploy on specific namespace, please pull yaml and update `namespace` field.
-```shell
-kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl -s  https://api.github.com/repos/apache/doris-operator/releases/latest | grep tag_name | cut -d '"' -f4)/config/operator/operator.yaml
+
+**2. Deploy the Operator in the `doris` namespace.** Pin the image to the same release as the manifests. If you use another namespace, update the namespace references in the manifest before applying it.
+
+```sh
+curl -fsSL "${BASE_URL}/config/operator/operator.yaml" \
+  | sed "s|apache/doris:operator-latest|apache/doris:operator-${DORIS_OPERATOR_VERSION}|g" \
+  | kubectl apply -f -
+kubectl -n doris rollout status deployment/doris-operator --timeout=180s
 ```
-3. Install Doris on Kubernetes:
-```shell
-kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl -s https://api.github.com/repos/apache/doris-operator/releases/latest | grep tag_name | cut -d '"' -f4)/doc/examples/doriscluster-sample.yaml 
+
+**3. Create the sample cluster** in your current namespace. The sample uses ephemeral storage for testing.
+
+```sh
+kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 ```
+
 >[!WARNING]
 >When custom the FE startup configuration, please set  `enable_fqdn_mode=true`. Please refer to [the official doc](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster) for how to use.
 

@@ -186,3 +186,23 @@ esac
 		t.Fatal("deploy changed a customized manager binding")
 	}
 }
+
+// Older quickstarts installed only DorisCluster, even though operator.yaml
+// starts both controllers. Applying the release bundle must repair that
+// installation in place and be safe to repeat.
+func TestUpgradeSingleCRDInstall(t *testing.T) {
+	run := setupInstaller(t)
+	run("kubectl", "create", "-f", "config/crd/bases/doris.apache.com_dorisclusters.yaml")
+	uid := func() string {
+		return run("kubectl", "get", "crd", dorisClusterResource, "-o", "jsonpath={.metadata.uid}")
+	}
+	before := uid()
+	for i := 0; i < 2; i++ {
+		run("kubectl", "apply", "--server-side", "-f", "config/crd/bases/crds.yaml")
+		run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
+		if uid() != before {
+			t.Fatal("applying the CRD bundle replaced the existing DorisCluster definition")
+		}
+		run("kubectl", "get", disaggregatedClusterResource, "--all-namespaces")
+	}
+}
