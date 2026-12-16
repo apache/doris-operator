@@ -266,3 +266,51 @@ func Test_Sync_WarnsWhenCNIsNotAComputationNode(t *testing.T) {
 		}
 	}
 }
+
+func TestCNDefaultInitImage(t *testing.T) {
+	const image = "registry.example/doris:be"
+	for _, tc := range []struct {
+		name, override, want string
+		mode                 *string
+		skip                 bool
+	}{
+		{name: "offline", want: image},
+		{name: "operator", mode: ptr.To("Operator"), want: image},
+		{name: "mirror", override: "registry.example/tool:1", want: "registry.example/tool:1"},
+		{name: "explicit alpine", override: "selectdb/alpine:latest", want: "selectdb/alpine:latest"},
+		{name: "prepared", mode: ptr.To("NodePrepared")},
+		{name: "skipped", skip: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			spec := &v1.CnSpec{SystemInitMode: tc.mode, SkipDefaultSystemInit: tc.skip,
+				BaseSpec: v1.BaseSpec{Image: image, ImagePullPolicy: corev1.PullNever, Replicas: ptr.To(int32(3)),
+					ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}}}
+			if tc.override != "" {
+				spec.SystemInitialization = &v1.SystemInitialization{InitImage: tc.override, Command: []string{"true"}}
+			}
+			cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "cluster"},
+				Spec: v1.DorisClusterSpec{CnSpec: spec}}
+			st, err := newCnController(t).RenderStatefulSet(context.Background(), cluster, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			inits := st.Spec.Template.Spec.InitContainers
+			if tc.want == "" {
+				if len(inits) != 0 {
+					t.Fatalf("unexpected init containers: %v", inits)
+				}
+				return
+			}
+			if len(inits) == 0 || inits[0].Name != "default-init" || inits[0].Image != tc.want {
+				t.Fatalf("expected default-init to use %s, got %v", tc.want, inits)
+			}
+			if tc.override == "" {
+				if len(inits) != 1 || inits[0].ImagePullPolicy != corev1.PullNever {
+					t.Fatal("default-init must follow the CN pull policy")
+				}
+			} else if len(inits) != 2 || inits[1].Name != "init" || inits[1].Image != tc.override || inits[0].ImagePullPolicy != corev1.PullIfNotPresent {
+				t.Fatal("changed the explicit initialization image or its pull policy")
+			}
+		})
+	}
+}
