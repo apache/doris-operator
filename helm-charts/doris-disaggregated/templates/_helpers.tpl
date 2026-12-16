@@ -112,7 +112,12 @@ JAVA_OPTS_FOR_JDK_17={{ $settings.JAVA_OPTS_FOR_JDK_17 | quote }}
 
 {{/* MS, FE and compute group fields all sit four spaces below the root. */}}
 {{- define "doris-disaggregated.podFields" -}}
-{{- range $key, $value := pick . "labels" "nodeSelector" "tolerations" "affinity" "initContainers" "extraVolumes" "extraVolumeMounts" }}
+{{- with .systemInitialization }}
+  {{- if hasKey . "resources" }}
+    {{- fail "use systemInitialization.requests and systemInitialization.limits directly, without systemInitialization.resources" }}
+  {{- end }}
+{{- end }}
+{{- range $key, $value := pick . "systemInitialization" "labels" "nodeSelector" "tolerations" "affinity" "initContainers" "extraVolumes" "extraVolumeMounts" }}
   {{- if $value }}
     {{- toYaml (dict $key $value) | nindent 4 }}
   {{- end }}

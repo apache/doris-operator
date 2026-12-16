@@ -34,6 +34,8 @@ authSecretProviderClass: ""
 runtimeConfigPersistence: null
 
 msSpec:
+  # Optional privileged init. Set requests and limits directly under systemInitialization.
+  systemInitialization: {}
   # User init containers run after the Operator's initialization steps.
   # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
   initContainers: []
@@ -75,6 +77,8 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # Optional privileged init. Set requests and limits directly under systemInitialization.
+  systemInitialization: {}
   # User init containers run after the Operator's initialization steps.
   # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
   initContainers: []
@@ -144,7 +148,7 @@ computeGroupNames:
 - test-cg1
 
 # Optional overrides keyed by compute group name. Omitted fields inherit from
-# computeSpec. Labels, migration, security contexts and each scheduling field are
+# computeSpec. System initialization, labels, migration, security contexts and scheduling fields are
 # replaced in full when specified. Use labels: {}, nodeSelector: {}, affinity: {} or
 # tolerations: [] to clear the corresponding inherited field.
 computeGroupOverrides: {}
@@ -157,6 +161,8 @@ computeSpec:
   # beConf:
   #   mem_limit: "70%"
   #   enable_file_cache: true
+  # Optional privileged init. Set requests and limits directly under systemInitialization.
+  systemInitialization: {}
   # User init containers run after the Operator's initialization steps.
   # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
   initContainers: []

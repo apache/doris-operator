@@ -1436,6 +1436,11 @@ string
 <p>Arguments to the entrypoint.</p>
 </td>
 </tr>
+<tr>
+<td><code>requests</code>, <code>limits</code><br/>Kubernetes core/v1.ResourceList</td>
+<td>Optional resource requests and limits for the privileged <code>init</code> container.
+Set both fields directly under <code>systemInitialization</code>.</td>
+</tr>
 </tbody>
 </table>
 <hr/>

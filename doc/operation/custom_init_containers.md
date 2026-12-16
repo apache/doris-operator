@@ -20,6 +20,35 @@ provides the defaults for each compute group. Use
 `computeGroupOverrides.<name>` to replace an entire list for just that group.
 An omitted list is inherited. Set all three lists to `[]` to clear them together.
 
+## Configure the privileged system initializer
+
+Use `systemInitialization` only for a trusted system command. It creates a
+privileged container named `init`. Its `requests` and `limits` are siblings of
+`command` and `args`. These settings apply only to this container. For ordinary
+initializers, use `initContainers[].resources`.
+
+Both charts accept the following values. For a direct cluster manifest, place
+`feSpec` under `spec`.
+
+```yaml
+feSpec:
+  systemInitialization:
+    initImage: busybox:1.36
+    command: ["/bin/sh", "-c"]
+    args: ["cat /proc/sys/vm/max_map_count"]
+    requests: {cpu: 100m, memory: 64Mi}
+    limits: {cpu: 500m, memory: 128Mi}
+```
+
+In the disaggregated chart a compute group inherits the entire object from
+`computeSpec`. Set `computeGroupOverrides.<name>.systemInitialization` to
+replace it in full, or use `{}` to omit it for that group.
+
+Before upgrading, review saved values with `helm template`. Earlier charts
+ignored some or all of this field and could collapse multiple command arguments
+into one. Previously ignored commands may now run with privileges when Pods
+are replaced. Remove unused settings before upgrading.
+
 ## Trust a private MinIO CA on the FE
 
 Create a Secret named `minio-ca-v1` with the trusted issuer certificate in
