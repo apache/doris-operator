@@ -43,6 +43,9 @@ kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl 
 `make install` 通过服务端应用安装或更新 `DorisCluster` 和 `DorisDisaggregatedCluster` 两种资源定义。
 `make deploy` 会先完成这一步，再部署控制器。两个命令都使用 kubectl 当前选中的集群。
 
+升级时，如果旧的 `doris-operator-manager-rolebinding` 仍指向 `manager-role`，`make deploy` 会重建该绑定，因为 Kubernetes 不允许直接修改角色引用。
+重建前会检查 Operator 标签和控制器的 ServiceAccount。如果标签或账号不匹配，或绑定中还有其他授权对象，部署会停止，请先核对这些授权。
+
 `make undeploy` 删除控制器及其命名空间，包括该命名空间内的资源，保留两种集群级资源定义。
 如需删除这两种定义，请使用 `make uninstall`。它会先检查所有命名空间。只要仍有任意一种 Doris 集群，或检查失败，命令就会停止。
 

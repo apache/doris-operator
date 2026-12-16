@@ -45,6 +45,12 @@ kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl 
 and `DorisDisaggregatedCluster` definitions. `make deploy` runs this step before
 deploying the controller. Both commands use the current kubectl context.
 
+On upgrade, `make deploy` recreates the old `doris-operator-manager-rolebinding`
+if it still points to `manager-role`. Kubernetes makes the role reference immutable.
+The installer checks the operator label and the controller ServiceAccount first.
+If they differ or the binding has extra subjects, it stops so you can review
+those grants before replacing the binding.
+
 `make undeploy` removes the controller and its namespace, including resources in
 that namespace. It leaves the cluster-wide definitions in place. To remove both
 definitions, use `make uninstall`. It checks all namespaces first and stops if
