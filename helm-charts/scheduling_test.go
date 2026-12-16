@@ -30,8 +30,13 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
-// Render a copy so the release version placeholder stays intact in the source chart.
 func renderDisaggregated(t *testing.T, values string) dv1.DorisDisaggregatedClusterSpec {
+	t.Helper()
+	return renderDisaggregatedCluster(t, values).Spec
+}
+
+// Render a copy so the release version placeholder stays intact in the source chart.
+func renderDisaggregatedCluster(t *testing.T, values string) dv1.DorisDisaggregatedCluster {
 	t.Helper()
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is required to render the chart")
@@ -59,7 +64,7 @@ func renderDisaggregated(t *testing.T, values string) dv1.DorisDisaggregatedClus
 	if err := yaml.UnmarshalStrict(out, &cluster); err != nil {
 		t.Fatalf("decode rendered DorisDisaggregatedCluster: %v", err)
 	}
-	return cluster.Spec
+	return cluster
 }
 
 func checkScheduling(t *testing.T, name string, got dv1.CommonSpec, expected string) {
@@ -167,6 +172,32 @@ computeGroupOverrides:
 	}
 	if len(want) != 0 {
 		t.Errorf("missing compute groups: %v", want)
+	}
+}
+
+func TestDisaggregatedClusterLabels(t *testing.T) {
+	if got := renderDisaggregatedCluster(t, "").Labels; got != nil {
+		t.Fatalf("default cluster labels must be omitted, got %v", got)
+	}
+	cluster := renderDisaggregatedCluster(t, `
+Labels: {team: platform, example.com/cost: "123"}
+feSpec:
+  labels: {team: frontend}
+`)
+	want := map[string]string{"team": "platform", "example.com/cost": "123"}
+	if !reflect.DeepEqual(cluster.Labels, want) {
+		t.Errorf("cluster labels = %v, want %v", cluster.Labels, want)
+	}
+	if got := cluster.Spec.FeSpec.Labels; !reflect.DeepEqual(got, map[string]string{"team": "frontend"}) {
+		t.Errorf("unexpected FE Pod labels: %v", got)
+	}
+	if cluster.Spec.MetaService.Labels != nil {
+		t.Error("cluster labels leaked into MS Pod labels")
+	}
+	for _, group := range cluster.Spec.ComputeGroups {
+		if group.Labels != nil {
+			t.Errorf("cluster labels leaked into %s Pod labels", group.UniqueId)
+		}
 	}
 }
 
