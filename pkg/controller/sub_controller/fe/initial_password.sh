@@ -45,11 +45,27 @@ read_field() {
 
 read_field username
 [[ "$field" == root ]] || fail 'Expected root in username file'
-read_field password
-# Only the shell builtin sees the value. Pass raw bytes, including the first
-# SHA-1 digest, through pipes, never via a process argument or environment.
-digest=$(builtin printf '%s' "$field" | openssl dgst -sha1 -binary | openssl dgst -sha1 -binary |
-    od -An -v -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')
+
+# Select by filename. A literal password can itself look like a Doris hash.
+# Count broken projection symlinks as present so a bad hash never falls back.
+present() {
+    [[ -e "/root-credentials/$1" || -L "/root-credentials/$1" ]]
+}
+if present passwordHash; then
+    if present password; then
+        fail 'Provide only one of passwordHash and password'
+    fi
+    read_field passwordHash
+    [[ "$field" =~ ^[*][0-9a-fA-F]{40}$ ]] || fail 'Invalid passwordHash file'
+    digest=$(builtin printf '%s' "${field:1}" | tr 'a-f' 'A-F')
+else
+    present password || fail 'Missing passwordHash or password file'
+    read_field password
+    # Only the shell builtin sees the value. Pass raw bytes, including the first
+    # SHA-1 digest, through pipes, never via a process argument or environment.
+    digest=$(builtin printf '%s' "$field" | openssl dgst -sha1 -binary | openssl dgst -sha1 -binary |
+        od -An -v -tx1 | tr -d ' \n' | tr 'a-f' 'A-F')
+fi
 unset field
 [[ "$digest" =~ ^[0-9A-F]{40}$ ]] || fail 'Cannot compute initial root password hash'
 

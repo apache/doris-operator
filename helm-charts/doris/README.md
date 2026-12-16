@@ -78,7 +78,11 @@ dorisCluster:
 ### Initialize root with Secrets Store CSI
 
 For a new database, reference an existing SecretProviderClass in the release namespace.
-The class must provide readable `username` (root) and `password` (plaintext) files.
+The class must expose `username` (root) and exactly one of these files.
+
+- `passwordHash` supplies the precomputed Doris hash (`*` followed by 40 hexadecimal digits). The initializer uses it directly.
+- `password` supplies plaintext for the initializer to hash with OpenSSL.
+
 Upgrade the CRD and Operator first. Omit `initial_root_password` from FE configuration.
 
 ```yaml

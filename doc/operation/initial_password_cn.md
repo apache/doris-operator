@@ -10,16 +10,20 @@ DorisCluster 资源提供两种方式来配置管理集群节点所需的用户�
 
 ### 引用已有的 SecretProviderClass
 
-先升级 DorisCluster CRD 和 Operator，安装 [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) 和对应的 Provider。在 DorisCluster 所在的命名空间中准备一个允许 FE 服务账号访问的 SecretProviderClass。卷根目录必须提供以下两个文件，且 FE 运行用户对它们有读权限。
+先升级 DorisCluster CRD 和 Operator，安装 [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) 和对应的 Provider。在 DorisCluster 所在的命名空间中准备一个允许 FE 服务账号访问的 SecretProviderClass。卷根目录必须提供内容为 `root` 的 `username` 文件，并从下表中选择一个密码文件。FE 运行用户需要有权读取这两个文件。
 
-| 文件 | 内容 |
-| --- | --- |
-| `username` | 必须为 `root` |
-| `password` | 单行明文密码，至少包含一个非空白字符 |
+| 密码文件 | 内容 | 初始化容器的处理方式 |
+| --- | --- | --- |
+| `passwordHash` | 预先计算的 Doris 两阶段 SHA-1 哈希，以 `*` 开头，后接 40 位十六进制字符 | 校验格式，将字母转为大写，直接使用 |
+| `password` | 单行明文密码，至少包含一个非空白字符 | 使用 OpenSSL 计算两阶段 SHA-1 哈希 |
+
+如需避免通过 CSI 挂载 root 明文密码，请参照下文的 Java 或 Go 示例在集群外计算哈希，将结果存入外部密钥管理系统，让 Provider 仅提供 `username` 和 `passwordHash`。哈希也应作为敏感数据保管。
+
+初始化容器按文件名识别格式，放在 `password` 中的内容始终按明文计算哈希。两个密码文件同时存在、都不存在或哈希格式错误时，初始化会失败。
 
 两个文件末尾均可有一个 LF 或 CRLF。密码中的其他空格会保留。文件内容不能包含内嵌换行或 NUL 字节。
 
-新建 DorisCluster 时可加入以下配置。示例中的 `doris-management` 是已有的 basic-auth Secret，保存与初始密码匹配的 root 管理凭据。
+两种方式使用相同的 DorisCluster 配置。示例中的 `doris-management` 是单独提供的 basic-auth Secret，用于节点注册和 Operator 登录。
 
 ```yaml
 spec:
@@ -28,15 +32,15 @@ spec:
     initialRootPasswordSecretProviderClass: doris-root
 ```
 
-只有 `prepare-initial-root-password` 初始化容器会以只读方式挂载 CSI 卷。它使用 FE 镜像，校验两个文件，在堆内存和运行时配置准备完成后，将两阶段 SHA-1 哈希写入 Pod 内的私有 `fe.conf` 副本。Operator 不读取挂载的凭据，也不会将其复制为 Kubernetes Secret。如无需 CSI 同步 Secret，请勿在类中设置 `secretObjects`。
+只有 `prepare-initial-root-password` 初始化容器会以只读方式挂载 CSI 卷。它使用 FE 镜像，校验两个文件，在堆内存和运行时配置准备完成后，将哈希写入 Pod 内的私有 `fe.conf` 副本。Operator 不读取挂载的凭据，也不会将其复制为 Kubernetes Secret。如无需 CSI 同步 Secret，请勿在类中设置 `secretObjects`。
 
-请使用 FE 默认路径和包含 Bash、OpenSSL 及常用 Unix 工具的镜像。该功能不支持直接挂载 FE 安装目录下的配置文件，也不支持外部 `custom_config_dir` 路径。请勿同时在 `fe.conf` 或 `fe_custom.conf` 中设置 `initial_root_password`。配置冲突、挂载失败或文件无效都会阻止 FE 启动，可查看 DorisCluster 的 conditions、Pod 事件和初始化容器日志排查。
+请使用 FE 默认路径和包含 Bash 及常用 Unix 工具的镜像。选择 `password` 时还需 OpenSSL。该功能不支持直接挂载 FE 安装目录下的配置文件，也不支持外部 `custom_config_dir` 路径。请勿同时在 `fe.conf` 或 `fe_custom.conf` 中设置 `initial_root_password`。配置冲突、挂载失败或文件无效都会阻止 FE 启动，可查看 DorisCluster 的 conditions、Pod 事件和初始化容器日志排查。
 
 首个 FE 仅在创建数据库时初始化 root 密码。保留此字段期间，每个新建的 FE Pod 仍需成功挂载该类。更换挂载的密码或重建 Pod 不会修改已有数据库的密码。
 
 升级已有集群时，省略该字段即可保持原有 Pod 模板，无需安装 CSI 驱动。新增、修改或删除该引用会改变 FE Pod 模板，可能触发滚动重启。
 
-其他节点和 Operator 无法使用该 CSI 挂载登录 FE。请通过 `spec.authSecret` 单独提供管理凭据。若使用专用账号，请先确保账号已存在并拥有 `NODE_PRIV` 权限，此功能不会自动创建该账号。
+**管理凭据独立配置。** `passwordHash` 仅用于初始化，不能用作 `spec.authSecret` 中的登录密码。如果使用 root 管理集群，该 Secret 仍需保存 root 的明文密码。若使用专用账号，请先确保账号已存在并拥有 `NODE_PRIV` 权限，此功能不会自动创建该账号。
 
 ### 在 fe.conf 中设置哈希
 

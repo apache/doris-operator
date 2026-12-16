@@ -129,8 +129,9 @@ type VolumePermissionIdentity struct {
 // FeSpec describes a template for creating copies of a fe software service.
 type FeSpec struct {
 	// InitialRootPasswordSecretProviderClass names a Secrets Store CSI SecretProviderClass
-	// in this namespace. Its username (root) and password files initialize a new
-	// database only. Do not also set initial_root_password in FE configuration.
+	// in this namespace for new databases only. Provide username (root) and exactly
+	// one of passwordHash (a '*' followed by 40 hex digits, double SHA-1) or password
+	// (plaintext). Do not also set initial_root_password in FE configuration.
 	// Management credentials are configured separately with spec.authSecret.
 	// +optional
 	// +kubebuilder:validation:MinLength=1

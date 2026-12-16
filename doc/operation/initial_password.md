@@ -10,16 +10,20 @@ Choose one source for the initial root password. Both options require separate m
 
 ### Use an existing SecretProviderClass
 
-Upgrade the DorisCluster CRD and Operator before setting this field. Install the [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) and a provider. In the DorisCluster namespace, configure a SecretProviderClass that the FE service account can use. It must expose two files at the root of the volume, readable by the FE user.
+Upgrade the DorisCluster CRD and Operator before setting this field. Install the [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) and a provider. In the DorisCluster namespace, configure a SecretProviderClass that the FE service account can use. At the root of the volume, expose a `username` file containing exactly `root` and one of the following files. Both files must be readable by the FE user.
 
-| File | Contents |
-| --- | --- |
-| `username` | Exactly `root` |
-| `password` | The single-line plaintext password, with at least one non-whitespace character |
+| Password file | Contents | What the initializer does |
+| --- | --- | --- |
+| `passwordHash` | Precomputed two-stage SHA-1 hash in Doris format, `*` followed by 40 hexadecimal digits | Validates the format, converts letters to uppercase and uses the hash directly |
+| `password` | Single-line plaintext password with at least one non-whitespace character | Computes the two-stage SHA-1 hash using OpenSSL |
+
+To keep the plaintext root password out of the CSI mount, compute the hash outside the cluster using the Java or Go example below. Store the result in your external secret store and expose only `username` and `passwordHash`. Treat the hash as sensitive.
+
+The file name determines the format. The initializer always hashes the contents of `password` as plaintext. It fails if both password files are present, neither is present or the hash is malformed.
 
 One trailing LF or CRLF is optional. Other spaces are preserved. Embedded line breaks and NUL bytes are invalid.
 
-Add the following fields to a new DorisCluster. In this example, `doris-management` is an existing basic-auth Secret with the matching root credentials.
+Both options use the same DorisCluster settings. In this example, `doris-management` is a separate basic-auth Secret for node registration and Operator login.
 
 ```yaml
 spec:
@@ -30,13 +34,13 @@ spec:
 
 Only the `prepare-initial-root-password` init container mounts the CSI volume, read-only. It uses the FE image, validates both files and adds the two-stage SHA-1 hash to a private copy of `fe.conf` after heap and runtime configuration preparation. The Operator does not read the mounted credentials or create a Secret from them. Keep `secretObjects` unset on the class if you do not want CSI Secret sync.
 
-Use the standard FE paths and an image with Bash, OpenSSL and standard Unix utilities. Direct configuration mounts under the FE home and external `custom_config_dir` paths are unsupported. Do not set `initial_root_password` in `fe.conf` or `fe_custom.conf`. A conflict, a failed mount or invalid input blocks startup. Check the DorisCluster conditions, Pod events and init container logs.
+Use the standard FE paths and an image with Bash and standard Unix utilities. Only the `password` option requires OpenSSL. Direct configuration mounts under the FE home and external `custom_config_dir` paths are unsupported. Do not set `initial_root_password` in `fe.conf` or `fe_custom.conf`. A conflict, a failed mount or invalid input blocks startup. Check the DorisCluster conditions, Pod events and init container logs.
 
 The first FE initializes root only when it creates a database. Every new FE Pod still needs the class while configured. Changing the mounted password or restarting Pods does not rotate an existing database password.
 
 When upgrading an existing cluster, omit the field to keep the current Pod template and avoid a CSI dependency. Adding, changing or removing the class reference changes the FE Pod template and can trigger a rolling restart.
 
-The CSI mount does not provide credentials to joining nodes or the Operator. Configure `spec.authSecret` separately for management. If using a dedicated account, ensure it already exists with `NODE_PRIV`. This option does not provision that account.
+**Configure management credentials separately.** The `passwordHash` file is for initialization only. It cannot serve as the login password in `spec.authSecret`. If you manage the cluster as root, that Secret still needs the plaintext root password. If using a dedicated account, ensure it already exists with `NODE_PRIV`. This option does not provision that account.
 
 ### Set the hash in fe.conf
 

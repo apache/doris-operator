@@ -1602,8 +1602,9 @@ string
 </td>
 <td>
 <p>Optional name of an existing Secrets Store CSI SecretProviderClass in the FE namespace.
-Its username (root) and password files initialize a new database. Omit initial_root_password
-from FE configuration and configure management credentials separately with spec.authSecret.</p>
+For a new database, provide <code>username</code> (root) and exactly one of <code>passwordHash</code>
+(two-stage SHA-1, <code>*</code> followed by 40 hex digits) or <code>password</code> (plaintext).
+Omit <code>initial_root_password</code> from FE configuration and configure management credentials separately with <code>spec.authSecret</code>.</p>
 </td>
 </tr>
 <tr>

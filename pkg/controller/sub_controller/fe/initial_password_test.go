@@ -193,14 +193,32 @@ func TestInitialRootPasswordInvalidConfiguration(t *testing.T) {
 func TestInitialRootPasswordScript(t *testing.T) {
 	const secret = "  p@$$(echo bad) '\"\\*  密码  "
 	const user = "root"
+	const dorisHash = "*A00C34073A26B40AB4307650BFB9309D6BFA6999" // root@123
 	const base = "# initial_root_password = ignored\nquery_port = 9030"
 	const conflict = "  initial_root_password = never-echo-this"
 	for _, tc := range []struct {
-		name, username, password string
-		source, custom, runtime  string
-		want                     string
+		name, username, password, passwordHash string
+		source, custom, runtime                string
+		want                                   string
 	}{
 		{name: "image defaults", username: user, password: "root@123", want: "root@123"},
+		{name: "precomputed", username: user, passwordHash: dorisHash, want: "root@123"},
+		{name: "lowercase hash", username: user, passwordHash: strings.ToLower(dorisHash) + "\r\n", source: base, want: "root@123"},
+		{name: "hash shaped plaintext", username: user, password: dorisHash, want: dorisHash},
+		{name: "both inputs", username: user, password: secret, passwordHash: dorisHash},
+		{name: "empty hash and password", username: user, password: secret, passwordHash: "<empty>"},
+		{name: "hash without username", passwordHash: dorisHash},
+		{name: "hash for other user", username: "not-root", passwordHash: dorisHash},
+		{name: "empty hash", username: user, passwordHash: "<empty>"},
+		{name: "plaintext in hash file", username: user, passwordHash: secret},
+		{name: "missing star", username: user, passwordHash: dorisHash[1:]},
+		{name: "short hash", username: user, passwordHash: dorisHash[:40]},
+		{name: "long hash", username: user, passwordHash: dorisHash + "0"},
+		{name: "invalid hex", username: user, passwordHash: dorisHash[:40] + "G"},
+		{name: "hash with space", username: user, passwordHash: dorisHash + " "},
+		{name: "hash with NUL", username: user, passwordHash: dorisHash + "\x00"},
+		{name: "hash with extra setting", username: user, passwordHash: dorisHash + "\nquery_port=1"},
+		{name: "hash and config conflict", username: user, passwordHash: dorisHash, source: conflict},
 		{name: "special characters", username: user + "\n", password: secret + "\r\n", source: base, want: secret},
 		{name: "prepared", username: user, password: secret, source: base + "\ncustom_config_dir = " + runtimeconfig.RuntimeDir, runtime: "max_connection=100", want: secret},
 		{name: "missing username", password: secret},
@@ -238,6 +256,7 @@ func TestInitialRootPasswordScript(t *testing.T) {
 			}
 			write("/root-credentials/username", tc.username)
 			write("/root-credentials/password", tc.password)
+			write("/root-credentials/passwordHash", tc.passwordHash)
 			write("/opt/apache-doris/fe/conf/fe.conf", base)
 			source := strings.ReplaceAll(tc.source, runtimeconfig.RuntimeDir, root+runtimeconfig.RuntimeDir)
 			write("/root-source/fe.conf", source)
@@ -248,12 +267,16 @@ func TestInitialRootPasswordScript(t *testing.T) {
 				t.Fatal(err)
 			}
 			script := strings.NewReplacer("/root-", root+"/root-", "/opt/apache-doris", root+"/opt/apache-doris", runtimeconfig.RuntimeDir, root+runtimeconfig.RuntimeDir).Replace(initialPasswordScript)
+			if tc.passwordHash != "" && tc.want != "" {
+				// A precomputed hash must work even when the image has no OpenSSL.
+				script = "openssl() { return 127; }\n" + script
+			}
 			first := sha1.Sum([]byte(tc.want))
 			want := fmt.Sprintf("*%X", sha1.Sum(first[:]))
 			for attempt := 0; attempt < 2; attempt++ {
 				log, err := exec.Command("bash", "-ec", script).CombinedOutput()
-				for _, value := range []string{secret, "not-root", "never-echo-this", want} {
-					if strings.Contains(string(log), value) {
+				for _, value := range []string{secret, "not-root", "never-echo-this", want, dorisHash[1:], strings.TrimSpace(tc.passwordHash)} {
+					if value != "" && strings.Contains(strings.ToUpper(string(log)), strings.ToUpper(value)) {
 						t.Fatal("initializer printed sensitive data")
 					}
 				}
