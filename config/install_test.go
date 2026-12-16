@@ -28,6 +28,11 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
+const (
+	dorisClusterResource         = "dorisclusters.doris.selectdb.com"
+	disaggregatedClusterResource = "dorisdisaggregatedclusters.disaggregated.cluster.doris.com"
+)
+
 // Run the Makefile and kubectl against an isolated API server.
 func setupInstaller(t *testing.T) func(string, ...string) string {
 	t.Helper()
@@ -71,11 +76,9 @@ func setupInstaller(t *testing.T) func(string, ...string) string {
 // selection and apply errors.
 func TestInstallDorisCRDs(t *testing.T) {
 	run := setupInstaller(t)
-	const doris = "dorisclusters.doris.selectdb.com"
-	const ddc = "dorisdisaggregatedclusters.disaggregated.cluster.doris.com"
 	// Use the checked-in manifests without regenerating files in the source tree.
 	run("make", "-o", "manifests", "install")
-	run("kubectl", "wait", "--for=condition=Established", "crd/"+doris, "crd/"+ddc)
+	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
 	instance := filepath.Join(t.TempDir(), "ddc.yaml")
 	if err := os.WriteFile(instance, []byte(`apiVersion: disaggregated.cluster.doris.com/v1
 kind: DorisDisaggregatedCluster
@@ -96,8 +99,8 @@ metadata:
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "Refusing to uninstall") {
 		t.Fatalf("expected uninstall to refuse removal, got %v\n%s", err, out)
 	}
-	run("kubectl", "get", "crd", doris, ddc, "-o", "name")
-	run("kubectl", "get", ddc, "existing", "-o", "name")
+	run("kubectl", "get", "crd", dorisClusterResource, disaggregatedClusterResource, "-o", "name")
+	run("kubectl", "get", disaggregatedClusterResource, "existing", "-o", "name")
 }
 
 func TestDeployManagerBinding(t *testing.T) {
@@ -130,9 +133,20 @@ esac
 		}
 		return run("kubectl", "get", "clusterrolebinding", binding, "-o", "jsonpath={.metadata.uid}")
 	}
+	checkPermissions := func() {
+		t.Helper()
+		as := "--as=system:serviceaccount:" + namespace + ":" + account
+		for _, resource := range []string{dorisClusterResource, disaggregatedClusterResource} {
+			run("kubectl", "auth", "can-i", "list", resource, "-A", as)
+			run("kubectl", "auth", "can-i", "watch", resource, "-A", as)
+		}
+		run("kubectl", "auth", "can-i", "create", "statefulsets.apps", as)
+	}
 
 	run("make", deploy...)
 	checkBinding()
+	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
+	checkPermissions()
 	run("kubectl", "get", "clusterrole", role)
 	run("kubectl", "get", "serviceaccount", account, "-n", namespace)
 	if got := run("kubectl", "get", "deployment", account, "-n", namespace,
@@ -149,10 +163,8 @@ esac
 	run("kubectl", "label", "clusterrolebinding", binding, "app.kubernetes.io/part-of=doris-operator")
 	run("make", deploy...)
 	uid := checkBinding()
+	checkPermissions()
 	run("kubectl", "get", "clusterrole", "manager-role")
-	as := "--as=system:serviceaccount:" + namespace + ":" + account
-	run("kubectl", "auth", "can-i", "watch", "dorisclusters.doris.selectdb.com", "-A", as)
-	run("kubectl", "auth", "can-i", "create", "statefulsets.apps", as)
 	run("make", deploy...)
 	if checkBinding() != uid {
 		t.Fatal("redeploy replaced a correct manager binding")
