@@ -794,16 +794,18 @@ func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj clie
 
 	wg.Wait()
 	close(errChan)
-	errMs := ""
+	var errs []error
 	for err := range errChan {
 		if err != nil {
-			errMs += err.Error()
+			errs = append(errs, err)
 		}
 	}
 
 	for _, cgs := range ddc.Status.ComputeGroupStatuses {
 		if cgs.ComputeGroupId == "" {
-			dcgs.recordComputeGroupIds(ddc)
+			if err := dcgs.recordComputeGroupIds(ddc); err != nil {
+				errs = append(errs, err)
+			}
 			break
 		}
 	}
@@ -821,15 +823,15 @@ func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj clie
 	ddc.Status.ClusterHealth.CGCount = int32(len(ddc.Status.ComputeGroupStatuses))
 	ddc.Status.ClusterHealth.CGFullAvailableCount = fullAvailableCount
 	ddc.Status.ClusterHealth.CGAvailableCount = availableCount
-	if errMs == "" {
-		return nil
-	}
-	return errors.New(errMs)
+	return errors.Join(errs...)
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.DorisDisaggregatedCluster) error {
 	// get user and password
-	adminUserName, password := dcgs.GetManagementAdminUserAndPWD(context.Background(), ddc)
+	adminUserName, password, err := dcgs.GetManagementAdminUserAndPWD(context.Background(), ddc)
+	if err != nil {
+		return err
+	}
 
 	// get host and port
 	// When the operator and dcr are deployed in different namespace, it will be inaccessible, so need to add the dcr svc namespace

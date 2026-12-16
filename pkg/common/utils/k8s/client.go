@@ -344,6 +344,22 @@ func GetSecret(ctx context.Context, k8sclient client.Client, namespace, name str
 	return &secret, nil
 }
 
+// GetManagementSecret returns a nil Secret only when authSecret is unset.
+// An explicit reference must resolve before any management SQL is attempted.
+func GetManagementSecret(ctx context.Context, c client.Client, namespace, name string) (*corev1.Secret, error) {
+	if name == "" {
+		return nil, nil
+	}
+	secret, err := GetSecret(ctx, c, namespace, name)
+	if err != nil {
+		return nil, fmt.Errorf("read management Secret %s/%s: %w", namespace, name, err)
+	}
+	if _, ok := secret.Data[corev1.BasicAuthPasswordKey]; !ok {
+		return nil, fmt.Errorf("management Secret %s/%s is missing the password key", namespace, name)
+	}
+	return secret, nil
+}
+
 func CreateSecret(ctx context.Context, k8sclient client.Client, secret *corev1.Secret) error {
 	return k8sclient.Create(ctx, secret)
 }

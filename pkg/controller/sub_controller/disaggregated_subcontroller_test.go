@@ -17,10 +17,15 @@
 package sub_controller
 
 import (
+	"context"
+	"testing"
+
 	v1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/resource"
-	"testing"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestDisaggregatedSubDefaultController_BuildVolumesVolumeMountsAndPVCs_empty_persistentVolume(t *testing.T) {
@@ -115,4 +120,37 @@ func TestDisaggregatedSubDefaultController_PersistentVolumeArrayBuildVolumesVolu
 	if len(msvs) != 2 || len(msvms) != 2 || len(mspvcs) != 2 {
 		t.Errorf("build ms default volumes volumemounts and pvcs failed, the number is not right.")
 	}
+}
+
+func TestDisaggregatedManagementCredentials(t *testing.T) {
+	ctx := context.Background()
+	ddc := &v1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "test"}}
+	c := fake.NewClientBuilder().Build()
+	d := DisaggregatedSubDefaultController{K8sclient: c}
+	check := func(wantUser, wantPassword string) {
+		t.Helper()
+		user, password, err := d.GetManagementAdminUserAndPWD(ctx, ddc)
+		if err != nil || user != wantUser || password != wantPassword {
+			t.Fatalf("unexpected management credentials, error: %v", err)
+		}
+	}
+	check("root", "")
+	ddc.Spec.AdminUser = &v1.AdminUser{Name: "legacy", Password: "legacy-password"}
+	check("legacy", "legacy-password")
+	ddc.Spec.AuthSecret = "management"
+	user, password, err := d.GetManagementAdminUserAndPWD(ctx, ddc)
+	if !apierrors.IsNotFound(err) || user != "" || password != "" {
+		t.Fatalf("missing Secret returned fallback credentials or wrong error: %v", err)
+	}
+
+	secret := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: ddc.Namespace, Name: ddc.Spec.AuthSecret}, Data: map[string][]byte{"password": []byte("configured")}}
+	if err := c.Create(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	check("root", "configured")
+	secret.Data["username"] = []byte("operator")
+	if err := c.Update(ctx, secret); err != nil {
+		t.Fatal(err)
+	}
+	check("operator", "configured")
 }
