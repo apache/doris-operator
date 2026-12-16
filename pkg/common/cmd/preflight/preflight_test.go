@@ -34,6 +34,39 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
+func TestPreflightInitialRootPasswordConflict(t *testing.T) {
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: example, namespace: doris}
+spec:
+  feSpec:
+    image: doris:fe
+    initialRootPasswordSecretProviderClass: root-init
+    configMapInfo: {configMapName: fe-config}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata: {name: fe-config}
+data:
+  fe.conf: "initial_root_password = do-not-print"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	api := testTemplateClient(t)
+	api.manifests = m.configMaps("doris")
+	components, _, err := buildComponents(context.Background(), api, m.object)
+	if err != nil || len(components) != 1 || components[0].renderErr == nil {
+		t.Fatalf("expected an FE render error, got %v", err)
+	}
+	var results report
+	results.renderFailure(components[0].name, components[0].renderErr)
+	if len(results) != 1 || results[0].Status != blocked || !strings.Contains(results[0].Message, "initial_root_password") ||
+		strings.Contains(results[0].Message, "do-not-print") {
+		t.Fatal("expected a blocking conflict without the configured value")
+	}
+}
+
 func TestPreflightRenderIntegratedAndDisaggregatedInit(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml     string

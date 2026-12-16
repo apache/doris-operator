@@ -5,10 +5,45 @@ DorisCluster resources provide two ways to configure the username and password r
 - Configuring the username and password for cluster management can be divided into three cases: initializing the root user password during cluster deployment;   
 - automatically setting a non-root user with management permissions in the root passwordless deployment; setting the root user password after deploying the cluster in root passwordless mode.    
 ## Configuring the Root User Password during Cluster Deployment
+
+Choose one source for the initial root password. Both options require separate management credentials for node registration and Operator SQL operations.
+
+### Use an existing SecretProviderClass
+
+Upgrade the DorisCluster CRD and Operator before setting this field. Install the [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) and a provider. In the DorisCluster namespace, configure a SecretProviderClass that the FE service account can use. It must expose two files at the root of the volume, readable by the FE user.
+
+| File | Contents |
+| --- | --- |
+| `username` | Exactly `root` |
+| `password` | The single-line plaintext password, with at least one non-whitespace character |
+
+One trailing LF or CRLF is optional. Other spaces are preserved. Embedded line breaks and NUL bytes are invalid.
+
+Add the following fields to a new DorisCluster. In this example, `doris-management` is an existing basic-auth Secret with the matching root credentials.
+
+```yaml
+spec:
+  authSecret: doris-management
+  feSpec:
+    initialRootPasswordSecretProviderClass: doris-root
+```
+
+Only the `prepare-initial-root-password` init container mounts the CSI volume, read-only. It uses the FE image, validates both files and adds the two-stage SHA-1 hash to a private copy of `fe.conf` after heap and runtime configuration preparation. The Operator does not read the mounted credentials or create a Secret from them. Keep `secretObjects` unset on the class if you do not want CSI Secret sync.
+
+Use the standard FE paths and an image with Bash, OpenSSL and standard Unix utilities. Direct configuration mounts under the FE home and external `custom_config_dir` paths are unsupported. Do not set `initial_root_password` in `fe.conf` or `fe_custom.conf`. A conflict, a failed mount or invalid input blocks startup. Check the DorisCluster conditions, Pod events and init container logs.
+
+The first FE initializes root only when it creates a database. Every new FE Pod still needs the class while configured. Changing the mounted password or restarting Pods does not rotate an existing database password.
+
+When upgrading an existing cluster, omit the field to keep the current Pod template and avoid a CSI dependency. Adding, changing or removing the class reference changes the FE Pod template and can trigger a rolling restart.
+
+The CSI mount does not provide credentials to joining nodes or the Operator. Configure `spec.authSecret` separately for management. If using a dedicated account, ensure it already exists with `NODE_PRIV`. This option does not provision that account.
+
+### Set the hash in fe.conf
+
 Doris supports configuring the root user's password in encrypted form in fe.conf. To configure the root user's password during the first deployment of Doris, follow these steps so that Doris Operator can automatically manage the cluster nodes:  
 **1. Generate the Root Encrypted Password**  
 Doris supports [setting the root user's password in the fe.conf](https://doris.apache.org/zh-CN/docs/admin-manual/config/fe-config?_highlight=initial_#initial_root_password) in encrypted form. The password encryption is implemented using two-stage SHA-1 encryption. The code implementation is as follows:  
-Java Code for Two-Stage SHA-2 Encryption:  
+Java code for two-stage SHA-1 hashing
 ```java
 import org.apache.commons.codec.digest.DigestUtils;
 public static void main( String[] args ) {

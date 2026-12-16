@@ -1595,6 +1595,19 @@ Endpoints
 <tbody>
 <tr>
 <td>
+<code>initialRootPasswordSecretProviderClass</code><br/>
+<em>
+string
+</em>
+</td>
+<td>
+<p>Optional name of an existing Secrets Store CSI SecretProviderClass in the FE namespace.
+Its username (root) and password files initialize a new database. Omit initial_root_password
+from FE configuration and configure management credentials separately with spec.authSecret.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>electionNumber</code><br/>
 <em>
 int32

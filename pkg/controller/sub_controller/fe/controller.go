@@ -19,7 +19,9 @@ package fe
 
 import (
 	"context"
+
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -165,6 +167,12 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	st := fc.buildFEStatefulSet(cluster, config)
+	class := cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass
+	if class != "" {
+		if err := validateInitialRootPassword(class, config, &st); err != nil {
+			return nil, condition.Block(condition.ReasonInvalidConfiguration, err)
+		}
+	}
 	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
@@ -173,6 +181,9 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	}
 	if err := runtimeconfig.Prepare(ctx, fc.K8sclient, fc.K8srecorder, cluster, &st, config); err != nil {
 		return nil, err
+	}
+	if class != "" {
+		prepareInitialRootPassword(class, &st.Spec.Template.Spec)
 	}
 	return &st, nil
 }

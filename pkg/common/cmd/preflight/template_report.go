@@ -159,6 +159,8 @@ func (r *report) renderFailure(check string, err error) {
 			{"runAsNonRoot", "the resolved identity conflicts with runAsNonRoot"},
 			{"systemInitMode", "systemInitMode value or its combination with skipDefaultSystemInit is invalid"},
 			{"SKIP_CHECK_ULIMIT", "the configuration skips BE startup checks in a mode that requires them"},
+			{"initialRootPasswordSecretProviderClass conflicts", "remove initial_root_password from fe.conf before using initialRootPasswordSecretProviderClass"},
+			{"initialRootPasswordSecretProviderClass", "check the initialRootPasswordSecretProviderClass name and the FE configuration mounts and paths"},
 			{"FDB", "verify the FoundationDB coordinator configuration or FDB ConfigMap"},
 			{"runtime configuration", "runtime configuration persistence cannot be prepared with the requested volume configuration"},
 		} {
