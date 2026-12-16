@@ -22,19 +22,36 @@ Doris-Operator 用于在 Kubernetes 上创建、配置和管理 Doris 集群，�
 - Kubernetes 1.19+  
 - Doris 的 FE 和 BE 组件正常启动至少需要8c和8G资源
 
-## 安装  
-1. 安装 DorisCluster 资源定义：  
-```  
-kubectl create -f https://raw.githubusercontent.com/apache/doris-operator/$(curl -s https://api.github.com/repos/apache/doris-operator/releases/latest | grep tag_name | cut -d '"' -f4)/config/crd/bases/doris.apache.com_dorisclusters.yaml
+## 安装
+
+选择一个[发布版本](https://github.com/apache/doris-operator/releases)，在同一个终端会话中执行以下三步。示例使用 26.0.1。
+
+**1. 安装两种资源定义（CRD）。** 默认的 Operator 部署清单会启动两个控制器，即使只创建 `DorisCluster`，也需要安装两种 CRD。如果 Operator 报错 `no matches for kind "DorisDisaggregatedCluster"`，可使用当前运行的版本重新执行这一步，保留已有的 `DorisCluster` 定义并补齐缺失的定义。
+
+```sh
+DORIS_OPERATOR_VERSION=26.0.1
+BASE_URL="https://raw.githubusercontent.com/apache/doris-operator/${DORIS_OPERATOR_VERSION}"
+kubectl apply --server-side -f "${BASE_URL}/config/crd/bases/crds.yaml"
+kubectl wait --for=condition=Established --timeout=60s \
+  crd/dorisclusters.doris.selectdb.com \
+  crd/dorisdisaggregatedclusters.disaggregated.cluster.doris.com
 ```
-2. 安装 Doris-Operator 服务以及所依赖的 RBAC 权限等相关资源：
+
+**2. 在 `doris` 命名空间部署 Operator。** 将镜像固定为与部署清单相同的版本。如果使用其他命名空间，请先修改清单中对应的命名空间引用。
+
+```sh
+curl -fsSL "${BASE_URL}/config/operator/operator.yaml" \
+  | sed "s|apache/doris:operator-latest|apache/doris:operator-${DORIS_OPERATOR_VERSION}|g" \
+  | kubectl apply -f -
+kubectl -n doris rollout status deployment/doris-operator --timeout=180s
 ```
-kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl -s https://api.github.com/repos/apache/doris-operator/releases/latest | grep tag_name | cut -d '"' -f4)/config/operator/operator.yaml
+
+**3. 在当前命名空间创建示例集群。** 示例使用临时存储，仅供测试。
+
+```sh
+kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 ```
-3. 在 Kubernetes 上部署 Doris 集群：
-```  
-kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl -s https://api.github.com/repos/apache/doris-operator/releases/latest | grep tag_name | cut -d '"' -f4)/doc/examples/doriscluster-sample.yaml
-```
+
 >[!WARNING]
 >1. 当定制化 FE 启动配置时，请设置 `enable_fqdn_mode=true`。请参考[官方文档](https://doris.apache.org/zh-CN/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)了解更详细的使用介绍。
 
