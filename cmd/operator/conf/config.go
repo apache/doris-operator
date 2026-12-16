@@ -25,15 +25,16 @@ import (
 var Default_Secret_Name = "doris-operator-secret-cert"
 
 type EnvVariables struct {
-	EnableWebhook     bool
-	OperatorNamespace string
-	OperatorName      string
-	ServiceName       string
+	StartDisaggregatedOperator bool
+	EnableWebhook              bool
+	OperatorNamespace          string
+	OperatorName               string
+	ServiceName                string
 }
 
 // get envs
 func ParseEnvs() *EnvVariables {
-	ev := &EnvVariables{}
+	ev := &EnvVariables{StartDisaggregatedOperator: os.Getenv("START_DISAGGREGATED_OPERATOR") == "true"}
 	enableWebhook := os.Getenv("ENABLE_WEBHOOK")
 	if enableWebhook == "true" {
 		ev.EnableWebhook = true

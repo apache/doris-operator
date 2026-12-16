@@ -93,7 +93,7 @@ spec:
             - name: ENABLE_WEBHOOK
               value: "{{ template  "webhook.enable" . }}"
             - name: START_DISAGGREGATED_OPERATOR
-              value: "true"
+              value: {{ dig "startDisaggregatedOperator" true .Values.dorisOperator | quote }}
             - name: OPERATOR_NAMESPACE
               valueFrom:
                 fieldRef:
