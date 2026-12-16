@@ -37,6 +37,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller/broker"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/cn"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/computegroups"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/disaggregated_fe"
@@ -227,9 +228,12 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 		items = append(items, item{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
 			cn.New(api, discardEvents).RenderStatefulSet})
 	}
+	if spec := cluster.Spec.BrokerSpec; spec != nil && !spec.PodExtensions.Empty() {
+		items = append(items, item{v1.Component_Broker, "spec.brokerSpec", &spec.BaseSpec, nil, nil, broker.New(api, discardEvents).RenderStatefulSet})
+	}
 	var components []component
 	for _, item := range items {
-		c := component{name: item.key, namespace: cluster.Namespace, be: item.kind != v1.Component_FE, migration: item.migration, nodeMode: item.nodeMode}
+		c := component{name: item.key, namespace: cluster.Namespace, be: item.kind == v1.Component_BE || item.kind == v1.Component_CN, migration: item.migration, nodeMode: item.nodeMode}
 		var configMaps []*corev1.ConfigMap
 		for _, ref := range resource.GetMountConfigMapInfo(item.base.ConfigMapInfo) {
 			cm, err := getConfigMap(ctx, api, nil, client.ObjectKey{Namespace: cluster.Namespace, Name: ref.ConfigMapName})

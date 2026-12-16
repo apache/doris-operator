@@ -83,6 +83,7 @@ kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 ## 文档
 
 - [动态配置持久化与旧集群迁移](doc/operation/runtime_config_persistence.md)
+- [自定义初始化容器与共享卷](doc/operation/custom_init_containers.md)
 
 ## 开源支持
 - [CN Forum](https://ask.selectdb.com/)

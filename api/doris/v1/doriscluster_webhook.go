@@ -78,7 +78,7 @@ func (r *DorisCluster) ValidateCreate(ctx context.Context, obj runtime.Object) (
 	}
 	klog.Info("validate create", "name", cluster.Name)
 
-	if errs := cluster.validateManagementUser(); len(errs) != 0 {
+	if errs := cluster.validateConfiguration(); len(errs) != 0 {
 		return nil, kerrors.NewAggregate(errs)
 	}
 
@@ -93,7 +93,7 @@ func (r *DorisCluster) ValidateUpdate(ctx context.Context, oldObj, newObj runtim
 	}
 	klog.Info("validate update", "name", cluster.Name)
 	var errors []error
-	errors = append(errors, cluster.validateManagementUser()...)
+	errors = append(errors, cluster.validateConfiguration()...)
 	// fe FeSpec.Replicas must greater than or equal to FeSpec.ElectionNumber
 	if fe := cluster.Spec.FeSpec; fe != nil && fe.Replicas != nil && *fe.Replicas < cluster.GetElectionNumber() {
 		errors = append(errors, fmt.Errorf("'FeSpec.Replicas' error: the number of FeSpec.Replicas should greater than or equal to FeSpec.ElectionNumber"))
@@ -115,6 +115,28 @@ func (r *DorisCluster) ValidateDelete(ctx context.Context, obj runtime.Object) (
 
 	// TODO(user): fill in your validation logic upon object deletion.
 	return nil, nil
+}
+
+func (r *DorisCluster) validateConfiguration() []error {
+	errs := r.validateManagementUser()
+	check := func(field string, p *PodExtensions) {
+		if err := p.ValidatePodExtensions(field); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if fe := r.Spec.FeSpec; fe != nil {
+		check("spec.feSpec", &fe.PodExtensions)
+	}
+	if be := r.Spec.BeSpec; be != nil {
+		check("spec.beSpec", &be.PodExtensions)
+	}
+	if cn := r.Spec.CnSpec; cn != nil {
+		check("spec.cnSpec", &cn.PodExtensions)
+	}
+	if broker := r.Spec.BrokerSpec; broker != nil {
+		check("spec.brokerSpec", &broker.PodExtensions)
+	}
+	return errs
 }
 
 func (r *DorisCluster) validateManagementUser() []error {

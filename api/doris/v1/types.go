@@ -277,6 +277,7 @@ type ReadinessProbePolicy struct {
 
 // BaseSpec describe the foundation spec of pod about doris components.
 type BaseSpec struct {
+	PodExtensions `json:",inline"`
 
 	// pod start timeout, unit is second
 	StartTimeout int32 `json:"startTimeout,omitempty"`

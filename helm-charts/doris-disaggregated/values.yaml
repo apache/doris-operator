@@ -32,6 +32,12 @@ adminUser: {}
 runtimeConfigPersistence: null
 
 msSpec:
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  env: []
   # Custom labels for MS Pods.
   labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}
@@ -67,6 +73,12 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
+  env: []
   # Custom labels for FE Pods.
   labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}
@@ -143,6 +155,11 @@ computeSpec:
   # beConf:
   #   mem_limit: "70%"
   #   enable_file_cache: true
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
   # Custom labels for compute group Pods.
   labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}

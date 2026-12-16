@@ -265,3 +265,12 @@ doris cluster broker PVC
           mountPath: {{ .mountPath }}
     {{- end }}
 {{- end }}
+
+{{/* Keep Kubernetes lists intact, including init container order. */}}
+{{- define "doriscluster.podExtensions" -}}
+{{- range $key, $value := pick . "initContainers" "extraVolumes" "extraVolumeMounts" }}
+  {{- if $value }}
+    {{- toYaml (dict $key $value) | nindent 4 }}
+  {{- end }}
+{{- end }}
+{{- end }}
