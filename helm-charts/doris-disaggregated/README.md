@@ -51,6 +51,42 @@
     helm install doris-disaggregated -f values.yaml doris-disaggregated
     ```
 
+## Configure BE startup settings
+
+Set `computeSpec.beConf` to add or replace individual settings in `be.conf`.
+Each compute group inherits those settings. Use
+`computeGroupOverrides.<name>.beConf` to override keys for one group.
+
+```yaml
+computeGroupNames: [batch, interactive]
+computeSpec:
+  beConf:
+    mem_limit: "70%"
+    enable_file_cache: true
+computeGroupOverrides:
+  batch:
+    beConf:
+      mem_limit: "80%"
+```
+
+Both groups enable the file cache. The memory limit is 80% for `batch` and
+70% for `interactive`. The chart preserves the default JVM options, cache path
+and storage path unless you override those keys. A group with a nonempty
+`beConf` override gets its own ConfigMap. Other groups share `be-configmap`.
+
+Use single-line values. Quote JSON and large integers as YAML strings to
+preserve their exact text. For `JAVA_OPTS_FOR_JDK_17`, the chart adds the
+surrounding quotes in `be.conf`. The BE entrypoint sets `deploy_mode` to
+`cloud`. Keep credentials out of ConfigMaps. Check persistent volume mounts
+before changing storage or cache paths on existing groups.
+
+Upgrade the Operator to a version that supports [managed Pod labels](#label-pods)
+before using `beConf`. The chart reserves the Pod label
+`doris.apache.com/be-conf-hash` for a digest of the effective file. Changing
+the file or switching ConfigMaps can roll the affected group. Remove a group
+override to inherit the shared configuration again. Restoring the chart
+defaults removes the digest label.
+
 ## Label Pods
 
 Set `labels` in `msSpec`, `feSpec` or `computeSpec` to label Pods. Quote numeric

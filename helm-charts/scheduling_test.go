@@ -38,7 +38,7 @@ func renderDisaggregated(t *testing.T, values string) dv1.DorisDisaggregatedClus
 }
 
 // Render a copy so the release version placeholder stays intact in the source chart.
-func renderTemplate(t *testing.T, chartName, template, values string) []byte {
+func templateCommand(t *testing.T, chartName, template, values string) *exec.Cmd {
 	t.Helper()
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is required to render the chart")
@@ -57,6 +57,12 @@ func renderTemplate(t *testing.T, chartName, template, values string) []byte {
 	}
 	cmd := exec.Command("helm", "template", "test", chart, "--show-only", template, "-f", "-")
 	cmd.Stdin = strings.NewReader(values)
+	return cmd
+}
+
+func renderTemplate(t *testing.T, chartName, template, values string) []byte {
+	t.Helper()
+	cmd := templateCommand(t, chartName, template, values)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {

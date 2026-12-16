@@ -58,7 +58,7 @@ spec:
       {{- else }}
       configMapNamespaceName:
         name: {{ include "ms.fdb.configmap.name" . }}
-        namespace: {{ include "ms.fdb.namespace" . }}
+        namespace: {{ include "ms.fdb.namespace" . | quote }}
       {{- end }}
     configMaps:
     - name: {{ include "ms.configmap.name" . }}
@@ -104,6 +104,8 @@ spec:
     {{- end }}
     {{- include "doris-disaggregated.podFields" .Values.feSpec }}
   computeGroups:
+  {{- $defaultConf := include "doris-disaggregated.beConf" (list) }}
+  {{- $hashLabel := "doris.apache.com/be-conf-hash" }}
   {{- $originalContext := . -}}
   {{- range $index, $cgName := .Values.computeGroupNames }}
   - uniqueId: {{ $cgName }}
@@ -116,6 +118,15 @@ spec:
       {{- end }}
     {{- end }}
     {{- $_ := mergeOverwrite $compute $groupOverride }}
+    {{- $conf := include "doris-disaggregated.beConf" (list $.Values.computeSpec.beConf $groupOverride.beConf) }}
+    {{- $labels := deepCopy ($compute.labels | default dict) }}
+    {{- if hasKey $labels $hashLabel }}
+      {{- fail (printf "%s is reserved for the be.conf digest" $hashLabel) }}
+    {{- end }}
+    {{- if ne $conf $defaultConf }}
+      {{- $_ := set $labels $hashLabel (printf "%s\n" $conf | sha256sum | trunc 32) }}
+      {{- $_ := set $compute "labels" $labels }}
+    {{- end }}
     {{- if ne $compute.volumePermissionMigration nil }}
     volumePermissionMigration:
       {{- toYaml $compute.volumePermissionMigration | nindent 6 }}
@@ -151,7 +162,7 @@ spec:
     {{- toYaml $compute.resources | nindent 4 }}
     {{- end }}
     configMaps:
-    - name: {{ include "be.configmap.name" . }}
+    - name: {{ include "be.configmap.name" (dict "root" $ "group" $cgName "override" $groupOverride.beConf) }}
       mountPath: {{ include "be.configmap.mountpath" . }}
     logNotStore: {{ $compute.logNotStore }}
     {{- if $compute.persistentVolumes }}
