@@ -127,6 +127,7 @@ func NewDorisMasterSqlDB(dbConf DBConfig, tlsConfig *TLSConfig, secret *corev1.S
 	}
 	master, _, err := loadBalanceDBClient.GetFollowers()
 	if err != nil {
+		loadBalanceDBClient.Close()
 		klog.Errorf("NewDorisMasterSqlDB GetFollowers master failed, err:%s", err.Error())
 		return nil, err
 	}
@@ -280,10 +281,16 @@ func (db *DB) GetFollowers() (*Frontend, []*Frontend, error) {
 	for _, fe := range frontends {
 		if fe.Role == FE_FOLLOWER_ROLE {
 			res = append(res, fe)
-			if fe.IsMaster {
-				master = fe
-			}
 		}
+		if fe.IsMaster {
+			if master != nil || fe.Role != FE_FOLLOWER_ROLE {
+				return nil, nil, errors.New("SHOW FRONTENDS returned ambiguous master membership")
+			}
+			master = fe
+		}
+	}
+	if master == nil {
+		return nil, nil, errors.New("SHOW FRONTENDS returned no master")
 	}
 	return master, res, nil
 }

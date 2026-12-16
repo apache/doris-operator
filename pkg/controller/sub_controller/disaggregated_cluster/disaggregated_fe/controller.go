@@ -21,16 +21,18 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"github.com/apache/doris-operator/pkg/common/utils/feheap"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -49,6 +51,7 @@ var (
 
 type DisaggregatedFEController struct {
 	sc.DisaggregatedSubDefaultController
+	showFrontends func(context.Context, *v1.DorisDisaggregatedCluster) ([]*mysql.Frontend, error)
 }
 
 func New(mgr ctrl.Manager) *DisaggregatedFEController {
@@ -117,18 +120,20 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	}
 
 	// Keep Service repair active while an FE image change waits for BE.
-	reader := dfc.APIReader
-	if reader == nil {
-		reader = dfc.K8sclient
-	}
-	if err := sc.CheckFrontendUpgrade(ctx, reader, ddc); err != nil {
+	if err := sc.CheckFrontendUpgrade(ctx, dfc.reader(), ddc); err != nil {
 		if sc.IsBackendUpgradePending(err) {
 			dfc.K8srecorder.Event(ddc, string(sc.EventNormal), sc.WaitBackendUpgrade, err.Error())
 		}
 		return err
 	}
 
+	if grace := st.Spec.Template.Spec.TerminationGracePeriodSeconds; grace != nil && *grace < resource.DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS {
+		dfc.K8srecorder.Eventf(ddc, corev1.EventTypeWarning, "ShortFEGracePeriod", "FE termination grace of %ds is below the default %ds and may interrupt running queries", *grace, resource.DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS)
+	}
 	event, err = dfc.reconcileStatefulset(ctx, st, ddc)
+	if _, held := condition.From(err); held {
+		return err
+	}
 	if err != nil {
 		if event != nil {
 			dfc.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
@@ -223,8 +228,8 @@ func (dfc *DisaggregatedFEController) UpdateComponentStatus(obj client.Object) e
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
 
 	stfName := ddc.GetFEStatefulsetName()
-	sts, err := k8s.GetStatefulSet(context.Background(), dfc.K8sclient, ddc.Namespace, stfName)
-	if err != nil {
+	sts := &appv1.StatefulSet{}
+	if err := dfc.reader().Get(context.Background(), types.NamespacedName{Namespace: ddc.Namespace, Name: stfName}, sts); err != nil {
 		klog.Errorf("DisaggregatedFEController UpdateComponentStatus get statefulset %s failed, err=%s", stfName, err.Error())
 		return err
 	}
@@ -252,7 +257,7 @@ func (dfc *DisaggregatedFEController) UpdateComponentStatus(obj client.Object) e
 	allUpdated := dfc.DisaggregatedSubDefaultController.StatefulsetControlledPodsAllUseNewUpdateRevision(updateRevision, podList.Items)
 	for _, pod := range podList.Items {
 
-		if ready := k8s.PodIsReady(&pod.Status); ready {
+		if k8s.PodIsReady(&pod.Status) && pod.DeletionTimestamp.IsZero() {
 			if dfc.podIsFollower(pod.Name, stfName, int(electionNumber)) {
 				masterAliveReplicas++
 			}
@@ -267,13 +272,20 @@ func (dfc *DisaggregatedFEController) UpdateComponentStatus(obj client.Object) e
 	// at least one fe PodIsReady FEStatus.AvailableStatu is Available,
 	// ClusterHealth.FeAvailable is true,
 	// for ClusterHealth.Health is yellow
-	if masterAliveReplicas > 0 {
+	ddc.Status.ClusterHealth.FeAvailable = masterAliveReplicas > 0
+	if ddc.Status.ClusterHealth.FeAvailable {
 		ddc.Status.FEStatus.AvailableStatus = v1.Available
-		ddc.Status.ClusterHealth.FeAvailable = true
+	} else {
+		ddc.Status.FEStatus.AvailableStatus = v1.UnAvailable
 	}
 	// all fe pods  are Ready, FEStatus.Phase is Ready，
 	// for ClusterHealth.Health is green
-	if allUpdated && masterAliveReplicas == electionNumber && availableReplicas == *(feSpec.Replicas) {
+	_, active := sts.Annotations[feActionKey]
+	switch {
+	case active || (sts.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType &&
+		sts.Status.UpdateRevision != "" && (sts.Status.ObservedGeneration < sts.Generation || !allUpdated)):
+		ddc.Status.FEStatus.Phase = v1.GracefulRolling
+	case allUpdated && masterAliveReplicas == electionNumber && availableReplicas == *feSpec.Replicas:
 		ddc.Status.FEStatus.Phase = v1.Ready
 	}
 
@@ -282,7 +294,8 @@ func (dfc *DisaggregatedFEController) UpdateComponentStatus(obj client.Object) e
 
 // initial fe status before sync resources. status changing with sync steps, and generate the last status by classify pods.
 func (dfc *DisaggregatedFEController) initialFEStatus(ddc *v1.DorisDisaggregatedCluster) {
-	if ddc.Status.FEStatus.Phase == v1.Reconciling || ddc.Status.FEStatus.Phase == v1.ScaleDownFailed || ddc.Status.FEStatus.Phase == v1.Scaling {
+	switch ddc.Status.FEStatus.Phase {
+	case v1.Reconciling, v1.ScaleDownFailed, v1.Scaling, v1.GracefulRolling:
 		return
 	}
 	feStatus := v1.FEStatus{
@@ -294,7 +307,7 @@ func (dfc *DisaggregatedFEController) initialFEStatus(ddc *v1.DorisDisaggregated
 
 func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
 	var est appv1.StatefulSet
-	if err := dfc.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
+	if err := dfc.reader().Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
 		if err = k8s.CreateClientObject(ctx, dfc.K8sclient, st); err != nil {
 			klog.Errorf("disaggregatedFEController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 			return &sc.Event{Type: sc.EventWarning, Reason: sc.FECreateResourceFailed, Message: err.Error()}, err
@@ -308,6 +321,15 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 
 	if err := k8s.ValidateResourceOwner(cluster, &est); err != nil {
 		return nil, err
+	}
+
+	// Do not decommission observers, prune their claims or overwrite the
+	// active template while an FE is being replaced.
+	if cluster.DeletionTimestamp.IsZero() && est.DeletionTimestamp.IsZero() {
+		if err := dfc.reconcileRollout(ctx, cluster, st, &est); err != nil {
+			cluster.Status.FEStatus.Phase = v1.GracefulRolling
+			return nil, err
+		}
 	}
 
 	var replicas int32
@@ -336,7 +358,10 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 		cluster.Status.FEStatus.Phase = v1.Scaling
 	}
 
-	// apply fe StatefulSet
+	return dfc.applyStatefulSet(ctx, st, cluster)
+}
+
+func (dfc *DisaggregatedFEController) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
 	if err := k8s.ApplyStatefulSet(ctx, dfc.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
 		dfc.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
@@ -371,29 +396,36 @@ func (dfc *DisaggregatedFEController) recycleResources(ctx context.Context, ddc 
 	return nil
 }
 
-// dropFEBySQLClient only delete the fe nodes whose pod number is greater than the expected number (cluster.Spec.FeSpec.Replicas) by calling the drop_node interface
-func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8sclient client.Client, cluster *v1.DorisDisaggregatedCluster) error {
-	// get adminuserName and pwd
+func (dfc *DisaggregatedFEController) masterDB(ctx context.Context, cluster *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*mysql.DB, error) {
 	adminUserName, password := dfc.GetManagementAdminUserAndPWD(ctx, cluster)
 
-	// get host and port
-	// When the operator and dcr are deployed in different namespace, it will be inaccessible, so need to add the dcr svc namespace
 	host := cluster.GetFEVIPAddresss()
-	confMap := dfc.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
 	queryPort := resource.GetPort(confMap, resource.QUERY_PORT)
 	tlsConfig, secretName := dfc.DisaggregatedSubDefaultController.FindSecretTLSConfig(confMap, cluster)
-	secret, _ := k8s.GetSecret(context.Background(), dfc.K8sclient, cluster.Namespace, secretName)
+	var secret *corev1.Secret
+	if secretName != "" {
+		var err error
+		secret, err = k8s.GetSecret(ctx, dfc.K8sclient, cluster.Namespace, secretName)
+		if err != nil {
+			return nil, err
+		}
+	}
 
-	// connect to doris sql to get master node
-	// It may not be the master, or even the node that needs to be deleted, causing the deletion SQL to fail.
 	dbConf := mysql.DBConfig{
 		User:     adminUserName,
 		Password: password,
 		Host:     host,
 		Port:     strconv.FormatInt(int64(queryPort), 10),
 		Database: "mysql",
+		Timeout:  5 * time.Second,
 	}
-	masterDBClient, err := mysql.NewDorisMasterSqlDB(dbConf, tlsConfig, secret)
+	return mysql.NewDorisMasterSqlDB(dbConf, tlsConfig, secret)
+}
+
+// dropFEBySQLClient only delete the fe nodes whose pod number is greater than the expected number (cluster.Spec.FeSpec.Replicas) by calling the drop_node interface
+func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8sclient client.Client, cluster *v1.DorisDisaggregatedCluster) error {
+	confMap := dfc.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+	masterDBClient, err := dfc.masterDB(ctx, cluster, confMap)
 	if err != nil {
 		klog.Errorf("NewDorisMasterSqlDB failed, get fe node connection err:%s", err.Error())
 		return err

@@ -68,6 +68,10 @@ const (
 	// ReasonWaitBackendUpgrade is a normal wait of an FE image update for the
 	// backends to finish their update.
 	ReasonWaitBackendUpgrade = "WaitBackendUpgrade"
+	// ReasonWaitFERollout covers a disaggregated FE replacement or rejoin.
+	ReasonWaitFERollout = "WaitFERollout"
+	// ReasonFERolloutBlocked requires operator intervention before replacing another FE.
+	ReasonFERolloutBlocked = "FERolloutBlocked"
 	// ReasonReconcileFailed covers the other errors. Its message gives only
 	// the error category; the Operator log has the error.
 	ReasonReconcileFailed = "ReconcileFailed"

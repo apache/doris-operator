@@ -63,6 +63,11 @@ func (dfc *DisaggregatedFEController) NewStatefulset(ddc *v1.DorisDisaggregatedC
 	//add last supplementary spec. if add new config in ddc spec and the config need add in pod, use the follow function to add.
 	dfc.DisaggregatedSubDefaultController.AddClusterSpecForPodTemplate(v1.DisaggregatedFE, confMap, &ddc.Spec, &pts)
 	st := dfc.NewDefaultStatefulset(ddc)
+	// No ordering is needed for a single FE. For a group, transfer control
+	// in the same write as the template so Kubernetes never picks a voter.
+	if spec.Replicas != nil && *spec.Replicas > 1 {
+		st.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.OnDeleteStatefulSetStrategyType}
+	}
 	//metadata
 	func() {
 		st.Name = ddc.GetFEStatefulsetName()

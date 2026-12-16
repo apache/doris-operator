@@ -543,7 +543,7 @@ func (d *DisaggregatedSubDefaultController) PersistentVolumeBuildVolumesVolumeMo
 			pathName[logPath] = FELogStoreName
 			requiredPaths = append(requiredPaths, logPath)
 		}
-		metaPath := d.getFEMetaPath(confMap)
+		metaPath := d.GetFEMetaPath(confMap)
 		pathName[metaPath] = FEMetaStoreName
 		requiredPaths = append(requiredPaths, metaPath)
 	case v1.DisaggregatedBE:
@@ -606,7 +606,7 @@ func (d *DisaggregatedSubDefaultController) PersistentVolumeArrayBuildVolumesVol
 	//find storage mountPaths.
 	switch componentType {
 	case v1.DisaggregatedFE:
-		metaPath := d.getFEMetaPath(confMap)
+		metaPath := d.GetFEMetaPath(confMap)
 		requiredPaths = append(requiredPaths, metaPath)
 	case v1.DisaggregatedBE:
 		cachePaths, _ := d.getCacheMaxSizeAndPaths(confMap)
@@ -851,7 +851,7 @@ func (d *DisaggregatedSubDefaultController) getFEEmptyDirVolumesVolumeMounts(con
 		},
 		{
 			Name:      FEMetaStoreName,
-			MountPath: d.getFEMetaPath(confMap),
+			MountPath: d.GetFEMetaPath(confMap),
 		},
 	}
 	return vs, vms
@@ -881,7 +881,7 @@ func (d *DisaggregatedSubDefaultController) getLogPath(confMap map[string]interf
 	}
 }
 
-func (d *DisaggregatedSubDefaultController) getFEMetaPath(confMap map[string]interface{}) string {
+func (d *DisaggregatedSubDefaultController) GetFEMetaPath(confMap map[string]interface{}) string {
 	v := confMap[FEMetaPathKey]
 	if v == nil {
 		return resource.DEFAULT_ROOT_PATH + "/fe/doris-meta"

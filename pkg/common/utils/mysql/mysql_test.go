@@ -323,3 +323,27 @@ func TestNewDorisSqlDBBoundsStalledHandshake(t *testing.T) {
 		t.Fatal("SQL timeout did not bound the stalled handshake")
 	}
 }
+
+func TestMasterDiscoveryRejectsElections(t *testing.T) {
+	for name, rows := range map[string]*sqlmock.Rows{
+		"no master":   sqlmock.NewRows([]string{"Role", "IsMaster"}).AddRow("FOLLOWER", false),
+		"two masters": sqlmock.NewRows([]string{"Role", "IsMaster"}).AddRow("FOLLOWER", true).AddRow("FOLLOWER", true),
+		"observer":    sqlmock.NewRows([]string{"Role", "IsMaster"}).AddRow("OBSERVER", true),
+	} {
+		t.Run(name, func(t *testing.T) {
+			conn, mock, err := sqlmock.New()
+			if err != nil {
+				t.Fatal(err)
+			}
+			db := &DB{DB: sqlx.NewDb(conn, "mysql")}
+			defer db.Close()
+			mock.ExpectQuery("show frontends").WillReturnRows(rows)
+			if master, _, err := db.GetFollowers(); err == nil || master != nil {
+				t.Fatalf("accepted ambiguous master %+v", master)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
