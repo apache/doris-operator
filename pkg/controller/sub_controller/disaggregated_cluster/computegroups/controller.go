@@ -81,7 +81,13 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 		return nil
 	}
 
+	// Inspect the entire spec before the first group can migrate a Service.
+	// The webhook is optional, and old clusters can already contain conflicts.
+	conflicts := ddc.ServiceNameConflicts(nil)
 	if !dcgs.feAvailable(ddc) {
+		if len(conflicts) != 0 {
+			return condition.Block(condition.ReasonInvalidConfiguration, conflicts.First())
+		}
 		dcgs.K8srecorder.Event(ddc, string(sc.EventNormal), string(sc.WaitFEAvailable), "fe have not ready.")
 		return nil
 	}
@@ -95,9 +101,14 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 
 	var errs []error
 	cgs := ddc.Spec.ComputeGroups
-	for i, _ := range cgs {
-
-		if event, err := dcgs.computeGroupSync(ctx, ddc, &cgs[i]); err != nil {
+	for i := range cgs {
+		group := &cgs[i]
+		if err := errors.Join(conflicts[ddc.GetCGServiceName(group)], conflicts[ddc.GetCGExternalServiceName(group)]); err != nil {
+			errs = append(errs, &sc.ComponentError{Label: fmt.Sprintf("spec.computeGroups[%s]", group.UniqueId),
+				Err: condition.Block(condition.ReasonInvalidConfiguration, err)})
+			continue
+		}
+		if event, err := dcgs.computeGroupSync(ctx, ddc, group); err != nil {
 			if event != nil {
 				dcgs.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
 			}
@@ -166,22 +177,11 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	dcgs.CheckSecretMountPath(ddc, cg.Secrets)
 	dcgs.CheckSecretExist(ctx, ddc, cg.Secrets)
 
-	// Reconcile internal headless service.
-	// During upgrade from older versions, the existing service may not be headless (has a ClusterIP assigned).
-	// Since K8s does not allow changing spec.clusterIP on an existing service, we must delete and recreate it.
-	if err := dcgs.reconcileInternalService(ctx, internalSvc); err != nil {
-		klog.Errorf("disaggregatedComputeGroupsController reconcile internal service namespace %s name %s failed, err=%s", internalSvc.Namespace, internalSvc.Name, err.Error())
+	if err := dcgs.reconcileServices(ctx, internalSvc, externalSvc); err != nil {
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
 	}
 
-	// Reconcile external service for load-balanced access.
-	event, err := dcgs.DefaultReconcileService(ctx, externalSvc)
-	if err != nil {
-		klog.Errorf("disaggregatedComputeGroupsController reconcile external service namespace %s name %s failed, err=%s", externalSvc.Namespace, externalSvc.Name, err.Error())
-		return event, err
-	}
-
-	event, err = dcgs.reconcileStatefulset(ctx, st, ddc, cg)
+	event, err := dcgs.reconcileStatefulset(ctx, st, ddc, cg)
 	if err != nil {
 		klog.Errorf("disaggregatedComputeGroupsController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return event, err
@@ -195,35 +195,79 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	return event, err
 }
 
-// reconcileInternalService reconciles the internal headless service for a compute group.
-// If the existing service is not headless (upgrade scenario), it deletes and recreates it,
-// because K8s does not allow mutating spec.clusterIP from a valid IP to "None".
-func (dcgs *DisaggregatedComputeGroupsController) reconcileInternalService(ctx context.Context, svc *corev1.Service) error {
-	var existingSvc corev1.Service
-	err := dcgs.K8sclient.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, &existingSvc)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			return k8s.CreateClientObject(ctx, dcgs.K8sclient, svc)
+// A pre-split compute group has a single non-headless Service. Its ClusterIP
+// is immutable. Only replace a positively identified legacy Service.
+func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.Context, internal, external *corev1.Service) error {
+	var old corev1.Service
+	err := dcgs.K8sclient.Get(ctx, client.ObjectKeyFromObject(internal), &old)
+	if err != nil && !apierrors.IsNotFound(err) {
+		return err
+	}
+	if apierrors.IsNotFound(err) || old.Spec.ClusterIP == corev1.ClusterIPNone {
+		if _, err := dcgs.DefaultReconcileService(ctx, internal); err != nil {
+			return err
 		}
+		_, err = dcgs.DefaultReconcileService(ctx, external)
 		return err
 	}
 
-	if err := k8s.ValidateResourceOwnership(svc, &existingSvc); err != nil {
+	if err := k8s.ValidateServiceOwnership(internal, &old); err != nil {
 		return err
 	}
-	// If the existing service is already headless, use normal reconcile path.
-	if existingSvc.Spec.ClusterIP == "None" {
-		_, err = dcgs.DefaultReconcileService(ctx, svc)
+	if getUniqueIdFromClientObject(&old) != getUniqueIdFromClientObject(internal) ||
+		old.Labels[dv1.ServiceRoleForCluster] != "" || !equality.Semantic.DeepEqual(old.Spec.Selector, internal.Spec.Selector) {
+		return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("cannot identify Service %s/%s as the legacy Service for compute group %q, refusing to delete it", old.Namespace, old.Name, getUniqueIdFromClientObject(internal)))
+	}
+
+	// Preserve the old entry point if the access name is occupied. A fixed
+	// NodePort must be released before it can be assigned to the new Service.
+	transfer := sharesNodePort(&old, external)
+	if !transfer {
+		if _, err := dcgs.DefaultReconcileService(ctx, external); err != nil {
+			return err
+		}
+	}
+	reader := dcgs.APIReader
+	if reader == nil {
+		reader = dcgs.K8sclient
+	}
+	var access corev1.Service
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(external), &access); err == nil {
+		if err := k8s.ValidateServiceOwnership(external, &access); err != nil {
+			return err
+		}
+		if !access.DeletionTimestamp.IsZero() || access.Spec.ClusterIP == corev1.ClusterIPNone {
+			return fmt.Errorf("access Service %s/%s is terminating or headless", access.Namespace, access.Name)
+		}
+	} else if !transfer || !apierrors.IsNotFound(err) {
 		return err
 	}
 
-	// Existing service is not headless — delete and recreate.
-	klog.Infof("reconcileInternalService existing service %s/%s is not headless (clusterIP=%s), deleting and recreating as headless.",
-		existingSvc.Namespace, existingSvc.Name, existingSvc.Spec.ClusterIP)
-	if err = k8s.DeleteService(ctx, dcgs.K8sclient, svc.Namespace, svc.Name); err != nil {
+	// Never delete a replacement or a Service that changed after validation.
+	if err := dcgs.K8sclient.Delete(ctx, &old, client.Preconditions{UID: &old.UID, ResourceVersion: &old.ResourceVersion}); err != nil {
 		return err
 	}
-	return k8s.CreateClientObject(ctx, dcgs.K8sclient, svc)
+	if err := k8s.CreateClientObject(ctx, dcgs.K8sclient, internal); err != nil {
+		return err
+	}
+	if transfer {
+		_, err = dcgs.DefaultReconcileService(ctx, external)
+	}
+	return err
+}
+
+func sharesNodePort(old, external *corev1.Service) bool {
+	for _, p := range external.Spec.Ports {
+		if p.NodePort == 0 {
+			continue
+		}
+		for _, q := range old.Spec.Ports {
+			if q.NodePort == p.NodePort {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reconcileStatefulset return bool means reconcile print error message.

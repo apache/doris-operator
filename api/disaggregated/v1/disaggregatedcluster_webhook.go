@@ -62,7 +62,7 @@ func (ddc *DorisDisaggregatedCluster) ValidateCreate(ctx context.Context, obj ru
 	}
 	klog.Info("validate create", "name", cluster.Name)
 
-	if errs := cluster.validate(); len(errs) != 0 {
+	if errs := cluster.validate(nil); len(errs) != 0 {
 		return nil, kerrors.NewAggregate(errs)
 	}
 
@@ -77,7 +77,11 @@ func (ddc *DorisDisaggregatedCluster) ValidateUpdate(ctx context.Context, oldObj
 	}
 	klog.Info("validate update", "name", cluster.Name)
 
-	if errs := cluster.validate(); len(errs) != 0 {
+	previous, ok := oldObj.(*DorisDisaggregatedCluster)
+	if !ok {
+		return nil, fmt.Errorf("expected a previous DorisDisaggregatedCluster but got %T", oldObj)
+	}
+	if errs := cluster.validate(previous); len(errs) != 0 {
 		return nil, kerrors.NewAggregate(errs)
 	}
 
@@ -92,8 +96,11 @@ func (ddc *DorisDisaggregatedCluster) ValidateDelete(ctx context.Context, obj ru
 	return nil, nil
 }
 
-func (ddc *DorisDisaggregatedCluster) validate() []error {
+func (ddc *DorisDisaggregatedCluster) validate(previous *DorisDisaggregatedCluster) []error {
 	var errs []error
+	if err := ddc.ServiceNameConflicts(previous).First(); err != nil {
+		errs = append(errs, err)
+	}
 	errs = append(errs, ddc.validateManagementUser()...)
 	if err := ddc.validateFEReplicas(); err != nil {
 		errs = append(errs, err)

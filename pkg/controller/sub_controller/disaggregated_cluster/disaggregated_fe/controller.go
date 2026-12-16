@@ -66,6 +66,13 @@ func New(mgr ctrl.Manager) *DisaggregatedFEController {
 
 func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Object) error {
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
+	conflicts := ddc.ServiceNameConflicts(nil)
+	if err := conflicts[ddc.GetFEInternalServiceName()]; err != nil {
+		return condition.Block(condition.ReasonInvalidConfiguration, err)
+	}
+	if err := conflicts[ddc.GetFEServiceName()]; err != nil {
+		return condition.Block(condition.ReasonInvalidConfiguration, err)
+	}
 	//deploying fe when ms is available.
 	if !dfc.msAvailable(ddc) {
 		dfc.K8srecorder.Event(ddc, string(sc.EventNormal), string(sc.WaitMetaServiceAvailable), "meta service have not ready.")

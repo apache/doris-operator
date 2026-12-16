@@ -19,6 +19,9 @@ package k8s
 
 import (
 	"fmt"
+
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -59,4 +62,24 @@ func validateOwnerReference(expected metav1.OwnerReference, existing client.Obje
 		}
 	}
 	return fmt.Errorf("resource %s/%s is not owned by %s (%s), refusing to adopt it", existing.GetNamespace(), existing.GetName(), expected.Name, expected.UID)
+}
+
+// ValidateServiceOwnership also checks compute group identity. DDC components
+// share a single owner UID. After one group is removed its Service can still
+// occupy a name requested by another component until cleanup completes.
+func ValidateServiceOwnership(desired, existing *corev1.Service) error {
+	if err := ValidateResourceOwnership(desired, existing); err != nil {
+		return err
+	}
+	if desired.Spec.Selector[dv1.DorisDisaggregatedClusterName] == "" {
+		return nil
+	}
+	key := dv1.DorisDisaggregatedComputeGroupUniqueId
+	want := desired.Spec.Selector[key]
+	for _, id := range []string{existing.Labels[key], existing.Spec.Selector[key]} {
+		if id != "" && id != want {
+			return fmt.Errorf("Service %s/%s belongs to compute group %q, refusing to repurpose it", desired.Namespace, desired.Name, id)
+		}
+	}
+	return nil
 }
