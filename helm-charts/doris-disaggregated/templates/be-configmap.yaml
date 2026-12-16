@@ -15,15 +15,26 @@
 # specific language governing permissions and limitations
 # under the License.
 
+{{ $shared := include "be.configmap.name" (dict) -}}
+{{- $configs := dict $shared (include "doris-disaggregated.beConf" (list .Values.computeSpec.beConf)) -}}
+{{- range $group := .Values.computeGroupNames -}}
+  {{- $override := index ($.Values.computeGroupOverrides | default dict) $group | default dict -}}
+  {{- with $override.beConf -}}
+    {{- $name := include "be.configmap.name" (dict "root" $ "group" $group "override" .) -}}
+    {{- $_ := set $configs $name (include "doris-disaggregated.beConf" (list $.Values.computeSpec.beConf .)) -}}
+  {{- end -}}
+{{- end -}}
+{{- range $name, $conf := $configs -}}
+{{- if ne $name $shared }}
+---
+{{ end -}}
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ include "be.configmap.name" . }}
+  name: {{ $name }}
   labels:
     app.kubernetes.io/component: be
 data:
   be.conf: |
-    # For jdk 17, this JAVA_OPTS will be used as default JVM options
-    JAVA_OPTS_FOR_JDK_17="-Xmx1024m -DlogPath=$LOG_DIR/jni.log -Xlog:gc*:$LOG_DIR/be.gc.log.$CUR_DATE:time,uptime:filecount=10,filesize=50M -Djavax.security.auth.useSubjectCredsOnly=false -Dsun.security.krb5.debug=true -Dsun.java.command=DorisBE -XX:-CriticalJNINatives -XX:+IgnoreUnrecognizedVMOptions --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED --add-opens=java.management/sun.management=ALL-UNNAMED"
-    file_cache_path = [{"path":"/opt/apache-doris/be/file_cache","total_size":107374182400,"query_limit":107374182400}]
-    storage_root_path = /opt/apache-doris/be/storage
+    {{- $conf | nindent 4 }}
+{{- end -}}

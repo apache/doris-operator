@@ -63,9 +63,48 @@ fe config part
 {{/*
 be config part
 */}}
+{{/* ConfigMap names also serve as volume names (DNS labels of at most 63 characters). */}}
 {{- define "be.configmap.name" -}}
-{{- print "be-configmap" -}}
+be-configmap
+{{- if .override -}}
+{{- $id := printf "%s/%s" (include "doris-disaggregated.name" .root) .group -}}
+-{{ .group | lower | replace "_" "-" | replace "." "-" | trunc 32 }}-{{ $id | sha256sum | trunc 16 }}
+{{- end -}}
+{{- end -}}
+
+{{/* Render both the mounted file and its rollout digest from the same ordered settings. */}}
+{{- define "doris-disaggregated.beConf" -}}
+{{- $settings := dict
+    "JAVA_OPTS_FOR_JDK_17" "-Xmx1024m -DlogPath=$LOG_DIR/jni.log -Xlog:gc*:$LOG_DIR/be.gc.log.$CUR_DATE:time,uptime:filecount=10,filesize=50M -Djavax.security.auth.useSubjectCredsOnly=false -Dsun.security.krb5.debug=true -Dsun.java.command=DorisBE -XX:-CriticalJNINatives -XX:+IgnoreUnrecognizedVMOptions --add-opens=java.base/java.lang=ALL-UNNAMED --add-opens=java.base/java.lang.invoke=ALL-UNNAMED --add-opens=java.base/java.lang.reflect=ALL-UNNAMED --add-opens=java.base/java.io=ALL-UNNAMED --add-opens=java.base/java.net=ALL-UNNAMED --add-opens=java.base/java.nio=ALL-UNNAMED --add-opens=java.base/java.util=ALL-UNNAMED --add-opens=java.base/java.util.concurrent=ALL-UNNAMED --add-opens=java.base/java.util.concurrent.atomic=ALL-UNNAMED --add-opens=java.base/sun.nio.ch=ALL-UNNAMED --add-opens=java.base/sun.nio.cs=ALL-UNNAMED --add-opens=java.base/sun.security.action=ALL-UNNAMED --add-opens=java.base/sun.util.calendar=ALL-UNNAMED --add-opens=java.security.jgss/sun.security.krb5=ALL-UNNAMED --add-opens=java.management/sun.management=ALL-UNNAMED"
+    "file_cache_path" `[{"path":"/opt/apache-doris/be/file_cache","total_size":107374182400,"query_limit":107374182400}]`
+    "storage_root_path" "/opt/apache-doris/be/storage" -}}
+{{- range $layer := . -}}
+  {{- if and (ne $layer nil) (not (kindIs "map" $layer)) -}}
+    {{- fail "beConf must be a map of BE settings" -}}
+  {{- end -}}
+  {{- range $key, $value := $layer -}}
+    {{- if not (regexMatch "^[a-zA-Z_][a-zA-Z0-9_]*$" $key) -}}
+      {{- fail (printf "invalid beConf key %q" $key) -}}
+    {{- end -}}
+    {{- if eq $key "deploy_mode" -}}
+      {{- fail "beConf.deploy_mode is managed by the BE entrypoint" -}}
+    {{- end -}}
+    {{- if or (eq $value nil) (kindIs "map" $value) (kindIs "slice" $value) (regexMatch "[\\r\\n]" (toString $value)) -}}
+      {{- fail (printf "beConf.%s must be a single-line scalar" $key) -}}
+    {{- end -}}
+    {{- /* toString formats large integers such as 1073741824 in scientific notation. */ -}}
+    {{- if not (kindIs "string" $value) -}}
+      {{- $value = mustToJson $value -}}
+    {{- end -}}
+    {{- $_ := set $settings $key $value -}}
+  {{- end -}}
+{{- end -}}
+# For jdk 17, this JAVA_OPTS will be used as default JVM options
+JAVA_OPTS_FOR_JDK_17={{ $settings.JAVA_OPTS_FOR_JDK_17 | quote }}
+{{- range $key, $value := omit $settings "JAVA_OPTS_FOR_JDK_17" }}
+{{ $key }} = {{ $value }}
 {{- end }}
+{{- end -}}
 
 {{- define "be.configmap.mountpath" -}}
 {{- print "/etc/doris" -}}

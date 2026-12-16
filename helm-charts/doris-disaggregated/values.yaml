@@ -39,8 +39,8 @@ msSpec:
   containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
   fdb:
-    # specify the fdb cluster deployed namespace.
-    namespace: {}
+    # The FoundationDB namespace defaults to the Helm release namespace.
+    namespace: ""
     # the fdb cluster name which deployed by fdb-kubernetes-operator. if use doris-foundationdb, the value default is `test-cluster`,
     # if updated or not use doris-foundationdb deployed, should config it by manual.
     fdbClusterName: test-cluster
@@ -136,6 +136,13 @@ computeGroupNames:
 computeGroupOverrides: {}
 
 computeSpec:
+  # Extra or replacement be.conf settings. Each computeGroupOverrides.<name>.beConf
+  # inherits this map and overrides individual keys. Changes roll affected Pods.
+  beConf: {}
+  # Example
+  # beConf:
+  #   mem_limit: "70%"
+  #   enable_file_cache: true
   # Custom labels for compute group Pods.
   labels: {}
   # volumePermissionMigration: {mode: VerifyOnly}
