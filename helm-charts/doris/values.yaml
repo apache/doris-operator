@@ -240,7 +240,10 @@ feSpec:
     #   storageClassName: ""
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
-    # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+    # command: ["/sbin/sysctl"]
+    # args: ["-w", "vm.max_map_count=2000000"]
+    # requests: {cpu: 100m, memory: 64Mi}
+    # limits: {cpu: 500m, memory: 128Mi}
   serviceAccount: ""
 
 beSpec:
@@ -428,7 +431,10 @@ beSpec:
     #   storageClassName: ""
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
-    # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+    # command: ["/sbin/sysctl"]
+    # args: ["-w", "vm.max_map_count=2000000"]
+    # requests: {cpu: 100m, memory: 64Mi}
+    # limits: {cpu: 500m, memory: 128Mi}
   serviceAccount: ""
 
 cnSpec:
@@ -614,7 +620,10 @@ cnSpec:
     #   storageClassName: ""
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
-    # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+    # command: ["/sbin/sysctl"]
+    # args: ["-w", "vm.max_map_count=2000000"]
+    # requests: {cpu: 100m, memory: 64Mi}
+    # limits: {cpu: 500m, memory: 128Mi}
   serviceAccount: ""
   # specific cn auto scale policy
   autoScalingPolicy:
@@ -783,5 +792,8 @@ brokerSpec:
     #   storageClassName: ""
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
-    # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+    # command: ["/sbin/sysctl"]
+    # args: ["-w", "vm.max_map_count=2000000"]
+    # requests: {cpu: 100m, memory: 64Mi}
+    # limits: {cpu: 500m, memory: 128Mi}
   serviceAccount: ""

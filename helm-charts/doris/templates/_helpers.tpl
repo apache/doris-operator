@@ -268,7 +268,12 @@ doris cluster broker PVC
 
 {{/* Keep Kubernetes lists intact, including init container order. */}}
 {{- define "doriscluster.podExtensions" -}}
-{{- range $key, $value := pick . "initContainers" "extraVolumes" "extraVolumeMounts" }}
+{{- with .systemInitialization }}
+  {{- if hasKey . "resources" }}
+    {{- fail "use systemInitialization.requests and systemInitialization.limits directly, without systemInitialization.resources" }}
+  {{- end }}
+{{- end }}
+{{- range $key, $value := pick . "systemInitialization" "initContainers" "extraVolumes" "extraVolumeMounts" }}
   {{- if $value }}
     {{- toYaml (dict $key $value) | nindent 4 }}
   {{- end }}

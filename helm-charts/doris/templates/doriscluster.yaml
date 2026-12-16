@@ -149,15 +149,6 @@ spec:
     persistentVolumes:
     {{- template "doriscluster.fe.pvc" . }}
     {{- end }}
-    {{- if .Values.feSpec.systemInitialization }}
-    systemInitialization:
-    {{- if .Values.feSpec.systemInitialization.initImage }}
-      initImage: {{ .Values.feSpec.systemInitialization.initImage }}
-    {{- end }}
-    {{- if .Values.feSpec.systemInitialization.command }}
-      command: {{ .Values.feSpec.systemInitialization.command }}
-    {{- end }}
-    {{- end }}
     {{- if .Values.feSpec.serviceAccount }}
     serviceAccount: {{ .Values.feSpec.serviceAccount }}
     {{- end }}
@@ -264,15 +255,6 @@ spec:
     {{- template "doriscluster.be.pvc" . }}
     {{- end }}
 
-    {{- if .Values.beSpec.systemInitialization }}
-    systemInitialization:
-    {{- if .Values.beSpec.systemInitialization.initImage }}
-      initImage: {{ .Values.beSpec.systemInitialization.initImage }}
-    {{- end }}
-    {{- if .Values.beSpec.systemInitialization.command }}
-      command: {{ .Values.beSpec.systemInitialization.command }}
-    {{- end }}
-    {{- end }}
     {{- if .Values.beSpec.serviceAccount }}
     serviceAccount: {{ .Values.beSpec.serviceAccount }}
     {{- end }}
@@ -380,15 +362,6 @@ spec:
     persistentVolumes:
     {{- template "doriscluster.cn.pvc" . }}
     {{- end }}
-    {{- if .Values.cnSpec.systemInitialization }}
-    systemInitialization:
-    {{- if .Values.cnSpec.systemInitialization.initImage }}
-      initImage: {{ .Values.cnSpec.systemInitialization.initImage }}
-    {{- end }}
-    {{- if .Values.cnSpec.systemInitialization.command }}
-      command: {{ .Values.cnSpec.systemInitialization.command }}
-    {{- end }}
-    {{- end }}
     {{- if .Values.cnSpec.serviceAccount }}
     serviceAccount: {{ .Values.cnSpec.serviceAccount }}
     {{- end }}
@@ -468,15 +441,6 @@ spec:
     {{- if .Values.brokerSpec.persistentVolumeClaim }}
     persistentVolumes:
     {{- template "doriscluster.broker.pvc" . }}
-    {{- end }}
-    {{- if .Values.brokerSpec.systemInitialization }}
-    systemInitialization:
-    {{- if .Values.brokerSpec.systemInitialization.initImage }}
-      initImage: {{ .Values.brokerSpec.systemInitialization.initImage }}
-    {{- end }}
-    {{- if .Values.brokerSpec.systemInitialization.command }}
-      command: {{ .Values.brokerSpec.systemInitialization.command }}
-    {{- end }}
     {{- end }}
     {{- if .Values.brokerSpec.serviceAccount }}
     serviceAccount: {{ .Values.brokerSpec.serviceAccount }}
