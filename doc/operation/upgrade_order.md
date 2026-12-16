@@ -8,8 +8,7 @@ backends have reached their current desired images and are Ready:
 
 Users can update FE and BE images in one CR patch, or submit the BE patch first
 and the FE patch later. The check uses the complete current CR and actual
-workloads, so it also works after an operator restart. There is no additional
-upgrade phase to persist and no new CRD field to install.
+workloads, so it also works after an operator restart.
 
 Before updating FE, the backend StatefulSet must contain the desired main
 container image and replica count, and its controller must have observed its
@@ -49,6 +48,45 @@ This ordering check establishes Kubernetes rollout readiness. It does not
 validate Doris version compatibility or provide uninterrupted service for
 single-replica components; application health checks remain the responsibility
 of the upgrade caller and the existing Doris probes/graceful rollout logic.
+
+## Check rollout completion in DorisDisaggregatedCluster
+
+Install the matching CRD before upgrading the Operator so that the API
+server stores the new `status.computeGroupStatuses[].updatedReplicas` field.
+An older revision can still serve traffic. For example, three ready Pods
+with one updated Pod means two replacements are still pending.
+
+- `availableReplicas` counts running, ready Pods owned by the StatefulSet
+  that are not terminating. `updatedReplicas` counts Pods on its target
+  revision and image, including replacements that are still starting.
+  An omitted count is zero.
+- `cgAvailableCount` counts groups with at least one ready Pod.
+  `cgFullAvailableCount` counts groups that reached Ready. An unfinished
+  rollout keeps an otherwise green cluster yellow. The existing red
+  thresholds for unavailable components still apply.
+- `Reconciled` describes the Operator's attempt to apply the spec.
+  `RolloutComplete` also waits for the StatefulSet controllers, the target
+  Pods, and any outstanding graceful replacements. A group scaled to zero
+  needs no serving Pods once its StatefulSet has converged.
+
+For a spec update, check that `RolloutComplete` is True **and** that its
+`observedGeneration` matches the generation you requested. Immediately
+after a patch the API can still serve the previous generation's status.
+The following check exits successfully only for the current generation.
+
+```sh
+kubectl -n "$namespace" get ddc "$cluster" -o json |
+  jq -e '.metadata.generation as $g | any(.status.conditions[]?;
+    .type == "RolloutComplete" and .status == "True" and .observedGeneration == $g)'
+```
+
+During an update, inspect the condition reason and message. `Progressing`
+indicates an outstanding step. `Blocked` names a problem preventing the
+update. `Unknown` with reason `ObservationFailed` means the Operator could
+not confirm the result and will retry. For changes outside the spec such
+as a ConfigMap edit, verify that the expected template reached the
+StatefulSet before relying on its rollout status. Such changes can leave
+the cluster generation unchanged.
 
 ## Master-aware FE updates in DorisDisaggregatedCluster
 

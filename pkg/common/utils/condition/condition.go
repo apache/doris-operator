@@ -36,6 +36,9 @@ const (
 	// every component. When it is False, the reason and message name what
 	// stopped it.
 	Reconciled = "Reconciled"
+	// RolloutComplete reports whether the DDC workloads have finished
+	// applying the requested templates and replica counts.
+	RolloutComplete = "RolloutComplete"
 	// VolumePermissionMigration is True while a PVC permission migration is
 	// in progress, and False after the last one ends.
 	VolumePermissionMigration = "VolumePermissionMigration"

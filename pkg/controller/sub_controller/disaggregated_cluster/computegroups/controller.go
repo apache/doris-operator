@@ -46,6 +46,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -821,21 +822,27 @@ func (dcgs *DisaggregatedComputeGroupsController) GetControllerName() string {
 func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj client.Object) error {
 	ddc := obj.(*dv1.DorisDisaggregatedCluster)
 	cgss := ddc.Status.ComputeGroupStatuses
-	if len(cgss) == 0 {
-		klog.Errorf("disaggregatedComputeGroupsController updateComponentStatus compute group status is empty!")
-		return nil
+	// A group may still be waiting to render or an old status may be
+	// waiting for cleanup. Count only the groups in the current spec.
+	groups := make(map[string]*dv1.ComputeGroup, len(ddc.Spec.ComputeGroups))
+	for i := range ddc.Spec.ComputeGroups {
+		group := &ddc.Spec.ComputeGroups[i]
+		groups[group.UniqueId] = group
 	}
-
 	errChan := make(chan error, len(cgss))
-	wg := sync.WaitGroup{}
-	wg.Add(len(cgss))
-	for i, _ := range cgss {
-		go func(idx int) {
+	var wg sync.WaitGroup
+	for i := range cgss {
+		cgs := &cgss[i]
+		group := groups[cgs.UniqueId]
+		if group == nil {
+			continue
+		}
+		wg.Add(1)
+		go func() {
 			defer wg.Done()
-			errChan <- dcgs.updateCGStatus(ddc, &cgss[idx])
-		}(i)
+			errChan <- dcgs.updateCGStatus(ddc, group, cgs)
+		}()
 	}
-
 	wg.Wait()
 	close(errChan)
 	var errs []error
@@ -854,19 +861,20 @@ func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj clie
 		}
 	}
 
-	var fullAvailableCount int32
-	var availableCount int32
-	for _, cgs := range ddc.Status.ComputeGroupStatuses {
+	health := &ddc.Status.ClusterHealth
+	health.CGCount = int32(len(ddc.Spec.ComputeGroups))
+	health.CGAvailableCount, health.CGFullAvailableCount = 0, 0
+	for _, cgs := range cgss {
+		if groups[cgs.UniqueId] == nil {
+			continue
+		}
 		if cgs.Phase == dv1.Ready {
-			fullAvailableCount++
+			health.CGFullAvailableCount++
 		}
 		if cgs.AvailableReplicas > 0 {
-			availableCount++
+			health.CGAvailableCount++
 		}
 	}
-	ddc.Status.ClusterHealth.CGCount = int32(len(ddc.Status.ComputeGroupStatuses))
-	ddc.Status.ClusterHealth.CGFullAvailableCount = fullAvailableCount
-	ddc.Status.ClusterHealth.CGAvailableCount = availableCount
 	return errors.Join(errs...)
 }
 
@@ -931,60 +939,35 @@ func (dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1
 	return nil
 }
 
-func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisDisaggregatedCluster, cgs *dv1.ComputeGroupStatus) error {
-	stfName := cgs.StatefulsetName
-	sts, err := k8s.GetStatefulSet(context.Background(), dcgs.K8sclient, ddc.Namespace, stfName)
+func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisDisaggregatedCluster, group *dv1.ComputeGroup, cgs *dv1.ComputeGroupStatus) error {
+	// An earlier Ready observation cannot establish the current rollout.
+	// Preserve the phases owned by the scale-down and graceful workflows.
+	wasReady := cgs.Phase == dv1.Ready
+	if wasReady {
+		cgs.Phase = dv1.Reconciling
+	}
+	cgs.UpdatedReplicas = 0
+	cgs.Replicas = ptr.Deref(group.Replicas, int32(1))
+	sts, err := dcgs.RolloutStatefulSet(ddc, cgs.StatefulsetName)
 	if err != nil {
-		klog.Errorf("DisaggregatedComputeGroupsController updateCGStatus get statefulset %s failed, err=%s", stfName, err.Error())
 		return err
 	}
-
-	//check statefulset updated or not, if this reconcile update the sts, should exclude the circumstance that get old sts and the pods not updated.
-	updateStatefulsetKey := strings.ToLower(fmt.Sprintf(dv1.UpdateStatefulsetName, stfName))
-	if _, updated := ddc.Annotations[updateStatefulsetKey]; updated {
-		generation := dcgs.DisaggregatedSubDefaultController.ReturnStatefulsetUpdatedGeneration(sts, updateStatefulsetKey)
-		//if this reconcile not update statefulset will not check the generation equals or not.
-		if ddc.Generation != generation {
-			return errors.New("waiting statefulset updated")
-		}
-	}
-
-	selector := dcgs.newCGPodsSelector(ddc.Name, cgs.UniqueId)
-	var podList corev1.PodList
-	if err := dcgs.K8sclient.List(context.Background(), &podList, client.InNamespace(ddc.Namespace), client.MatchingLabels(selector)); err != nil {
+	rollout, err := dcgs.ObserveRollout(ddc, sts, dcgs.newCGPodsSelector(ddc.Name, cgs.UniqueId),
+		resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME, group.Image, cgs.Replicas)
+	if err != nil {
 		return err
 	}
-
-	updateRevision := sts.Status.UpdateRevision
-	//check all pods controlled by new statefulset.
-	allUpdated := dcgs.DisaggregatedSubDefaultController.StatefulsetControlledPodsAllUseNewUpdateRevision(updateRevision, podList.Items)
-
-	var availableReplicas int32
-	var creatingReplicas int32
-	var failedReplicas int32
-	//get all pod status that controlled by st.
-	for _, pod := range podList.Items {
-		if ready := k8s.PodIsReady(&pod.Status); ready {
-			availableReplicas++
-		} else if pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending {
-			creatingReplicas++
-		} else {
-			failedReplicas++
-		}
-	}
-
-	cgs.AvailableReplicas = availableReplicas
+	cgs.AvailableReplicas = int32(len(rollout.Ready))
+	cgs.UpdatedReplicas = rollout.Updated
 	if hasGracefulAction(sts) {
-		switch cgs.Phase {
-		case dv1.Ready:
+		if wasReady {
 			cgs.Phase = dv1.GracefulRolling
-		case dv1.Reconciling, dv1.GracefulRolling, dv1.GracefulScaling, dv1.GracefulDeleting:
-			// Keep the phase in a reconciling/graceful state while the StatefulSet
-			// still carries graceful-action annotation.
 		}
 		return nil
 	}
-	if allUpdated && availableReplicas == cgs.Replicas {
+	if sts.Annotations[decommissionActionAnnotation] != "" {
+		cgs.Phase = dv1.Decommissioning
+	} else if rollout.Pending == "" {
 		cgs.Phase = dv1.Ready
 	}
 	return nil

@@ -527,6 +527,18 @@ int32
 </tr>
 <tr>
 <td>
+<code>updatedReplicas</code><br/>
+<em>
+int32
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>UpdatedReplicas counts non-terminating Pods on the desired image and revision.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>availableReplicas</code><br/>
 <em>
 int32
@@ -534,7 +546,7 @@ int32
 </td>
 <td>
 <em>(Optional)</em>
-<p>Total number of available pods (ready for at least minReadySeconds) targeted by this statefulset.</p>
+<p>AvailableReplicas counts running, ready Pods, including older revisions.</p>
 </td>
 </tr>
 </tbody>
@@ -823,6 +835,16 @@ ClusterHealth
 </td>
 <td>
 <p>ComputeGroupStatuses reflect a list of computeGroup status.</p>
+</td>
+</tr>
+<tr>
+<td>
+<code>conditions</code><br/>
+<em>[]metav1.Condition</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>RolloutComplete reports whether all components have reached the desired revisions and completed graceful replacement. Check its observedGeneration against metadata.generation. See <a href="operation/upgrade_order.md">upgrade order and rollout status</a>.</p>
 </td>
 </tr>
 </tbody>

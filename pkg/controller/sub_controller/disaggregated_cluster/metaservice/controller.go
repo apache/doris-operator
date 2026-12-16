@@ -19,10 +19,7 @@ package metaservice
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"strconv"
 	"strings"
 
@@ -30,12 +27,14 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -74,10 +73,6 @@ func (dms *DisaggregatedMSController) GetControllerName() string {
 }
 
 func (dms *DisaggregatedMSController) UpdateComponentStatus(obj client.Object) error {
-	var availableReplicas int32
-	var creatingReplicas int32
-	var failedReplicas int32
-
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
 
 	msSpec := ddc.Spec.MetaService
@@ -91,57 +86,24 @@ func (dms *DisaggregatedMSController) UpdateComponentStatus(obj client.Object) e
 	}
 	ddc.Status.MetaServiceStatus.MsToken = token
 
-	stsName := ddc.GetMSStatefulsetName()
-	sts, err := k8s.GetStatefulSet(context.Background(), dms.K8sclient, ddc.Namespace, stsName)
+	status := &ddc.Status.MetaServiceStatus
+	status.Phase = v1.Reconciling
+	sts, err := dms.RolloutStatefulSet(ddc, ddc.GetMSStatefulsetName())
 	if err != nil {
-		klog.Errorf("DisaggregatedMSController UpdateComponentStatus get statefulset %s failed, err=%s", stsName, err.Error())
 		return err
 	}
-
-	//check statefulset updated or not, if this reconcile update the sts, so we should exclude the circumstance that get old sts and the pods not updated.
-	updateStatefulsetKey := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, ddc.GetMSStatefulsetName()))
-	if _, updated := ddc.Annotations[updateStatefulsetKey]; updated {
-		generation := dms.DisaggregatedSubDefaultController.ReturnStatefulsetUpdatedGeneration(sts, updateStatefulsetKey)
-		//if this reconcile not update statefulset will not check the generation equals or not.
-		if ddc.Generation != generation {
-			return errors.New("waiting statefulset updated")
-		}
-	}
-
-	updateRevision := sts.Status.UpdateRevision
-	selector := dms.newMSPodsSelector(ddc.Name)
-	var podList corev1.PodList
-	if err := dms.K8sclient.List(context.Background(), &podList, client.InNamespace(ddc.Namespace), client.MatchingLabels(selector)); err != nil {
+	rollout, err := dms.ObserveRollout(ddc, sts, dms.newMSPodsSelector(ddc.Name),
+		resource.DISAGGREGATED_MS_MAIN_CONTAINER_NAME, msSpec.Image, ptr.Deref(msSpec.Replicas, v1.DefaultMetaserviceNumber))
+	if err != nil {
 		return err
 	}
-
-	//check all pods controlled by new statefulset.
-	allUpdated := dms.DisaggregatedSubDefaultController.StatefulsetControlledPodsAllUseNewUpdateRevision(updateRevision, podList.Items)
-	for _, pod := range podList.Items {
-		if ready := k8s.PodIsReady(&pod.Status); ready {
-			availableReplicas++
-		} else if pod.Status.Phase == corev1.PodRunning || pod.Status.Phase == corev1.PodPending {
-			creatingReplicas++
-		} else {
-			failedReplicas++
-		}
+	status.AvailableStatus = v1.UnAvailable
+	if len(rollout.Ready) > 0 {
+		status.AvailableStatus = v1.Available
 	}
-
-	if availableReplicas > 0 {
-		ddc.Status.MetaServiceStatus.AvailableStatus = v1.Available
+	if rollout.Pending == "" {
+		status.Phase = v1.Ready
 	}
-
-	//all pods ready and controlled by new update revision.
-	msReplicas := int32(2)
-	if ddc.Spec.MetaService.Replicas != nil {
-		msReplicas = *ddc.Spec.MetaService.Replicas
-	}
-	if availableReplicas == msReplicas && allUpdated {
-		ddc.Status.MetaServiceStatus.Phase = v1.Ready
-	} else {
-		ddc.Status.MetaServiceStatus.Phase = v1.Reconciling
-	}
-
 	return nil
 }
 

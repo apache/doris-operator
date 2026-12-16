@@ -20,14 +20,17 @@ package controller
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/metaservice"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -37,8 +40,9 @@ import (
 )
 
 type fakeDisaggregatedSubController struct {
-	name     string
-	clearErr error
+	name      string
+	clearErr  error
+	statusErr error
 }
 
 func (f fakeDisaggregatedSubController) Sync(ctx context.Context, obj client.Object) error {
@@ -54,7 +58,7 @@ func (f fakeDisaggregatedSubController) GetControllerName() string {
 }
 
 func (f fakeDisaggregatedSubController) UpdateComponentStatus(obj client.Object) error {
-	return nil
+	return f.statusErr
 }
 
 var _ sc.DisaggregatedSubController = fakeDisaggregatedSubController{}
@@ -91,6 +95,7 @@ func TestReorganizeStatusConsidersMetaServiceHealth(t *testing.T) {
 			ddc.Status.FEStatus.Phase = dv1.Ready
 			ddc.Status.ClusterHealth.CGCount = 1
 			ddc.Status.ClusterHealth.CGAvailableCount = 1
+			ddc.Status.ClusterHealth.CGFullAvailableCount = 1
 
 			reconciler := &DisaggregatedClusterReconciler{
 				Scs: map[string]sc.DisaggregatedSubController{
@@ -98,10 +103,7 @@ func TestReorganizeStatusConsidersMetaServiceHealth(t *testing.T) {
 				},
 			}
 
-			_, err := reconciler.reorganizeStatus(ddc)
-			if err != nil {
-				t.Fatalf("reorganizeStatus returned error: %v", err)
-			}
+			reconciler.reorganizeStatus(ddc, &metav1.Condition{Status: metav1.ConditionTrue})
 			if ddc.Status.ClusterHealth.Health != tt.wantHealth {
 				t.Fatalf("health = %s, want %s", ddc.Status.ClusterHealth.Health, tt.wantHealth)
 			}
@@ -220,6 +222,7 @@ func TestReconcileRefreshesExternalFDBWhileHealthy(t *testing.T) {
 			ddc.Status.ClusterHealth.Health = dv1.Green
 			ddc.Status.ClusterHealth.CGCount = 1
 			ddc.Status.ClusterHealth.CGAvailableCount = 1
+			ddc.Status.ClusterHealth.CGFullAvailableCount = 1
 			if tc.unhealthy {
 				ddc.Status.MetaServiceStatus.AvailableStatus = dv1.UnAvailable
 			}
@@ -233,5 +236,68 @@ func TestReconcileRefreshesExternalFDBWhileHealthy(t *testing.T) {
 				t.Fatalf("retry=%v, want %v", result.RequeueAfter, tc.interval)
 			}
 		})
+	}
+}
+
+func TestDDCRolloutBetweenReplacements(t *testing.T) {
+	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Generation: 5}}
+	s := &ddc.Status
+	s.MetaServiceStatus = dv1.MetaServiceStatus{Phase: dv1.Ready, AvailableStatus: dv1.Available}
+	s.FEStatus = dv1.FEStatus{Phase: dv1.Ready, AvailableStatus: dv1.Available}
+	s.ClusterHealth = dv1.ClusterHealth{CGCount: 2, CGAvailableCount: 2, CGFullAvailableCount: 1}
+	s.ComputeGroupStatuses = []dv1.ComputeGroupStatus{
+		{UniqueId: "stable", Phase: dv1.Ready},
+		{UniqueId: "rolling", Phase: dv1.GracefulRolling, Replicas: 3, AvailableReplicas: 3, UpdatedReplicas: 1},
+	}
+	r := &DisaggregatedClusterReconciler{}
+	applied := &metav1.Condition{Type: condition.Reconciled, Status: metav1.ConditionTrue, ObservedGeneration: 5}
+	check := func(result *metav1.Condition, health dv1.Health, state metav1.ConditionStatus, reason, detail string) {
+		t.Helper()
+		r.reorganizeStatus(ddc, result)
+		got := meta.FindStatusCondition(s.Conditions, condition.RolloutComplete)
+		if got == nil || got.ObservedGeneration != ddc.Generation || got.Status != state || got.Reason != reason ||
+			!strings.Contains(got.Message, detail) || s.ClusterHealth.Health != health {
+			t.Fatalf("unexpected health %s, condition %+v", s.ClusterHealth.Health, got)
+		}
+	}
+	check(applied, dv1.Yellow, metav1.ConditionFalse, "Progressing", "rolling: 1/3 updated, 3/3 ready")
+	check(nil, dv1.Yellow, metav1.ConditionFalse, "Progressing", "1/3 updated")
+	s.ComputeGroupStatuses[1].UpdatedReplicas = 3
+	check(applied, dv1.Yellow, metav1.ConditionFalse, "Progressing", "GracefulRolling")
+	s.ClusterHealth.CGFullAvailableCount = 2
+	s.ComputeGroupStatuses[1].Phase = dv1.Ready
+	s.FEStatus.Phase = dv1.GracefulRolling
+	check(applied, dv1.Yellow, metav1.ConditionFalse, "Progressing", "frontends")
+	s.FEStatus.Phase = dv1.Ready
+	check(applied, dv1.Green, metav1.ConditionTrue, "Completed", "")
+	r.Scs = map[string]sc.DisaggregatedSubController{"cg": fakeDisaggregatedSubController{statusErr: errors.New("read failed")}}
+	check(applied, dv1.Yellow, metav1.ConditionUnknown, "ObservationFailed", "")
+	r.Scs = nil
+	check(nil, dv1.Yellow, metav1.ConditionUnknown, "ObservationFailed", "")
+	check(&metav1.Condition{Status: metav1.ConditionFalse, Reason: condition.ReasonFERolloutBlocked, Message: "no quorum"}, dv1.Yellow, metav1.ConditionFalse, "Blocked", "no quorum")
+	check(applied, dv1.Green, metav1.ConditionTrue, "Completed", "")
+	s.ClusterHealth.CGAvailableCount = 1
+	s.ClusterHealth.CGFullAvailableCount = 1
+	check(applied, dv1.Red, metav1.ConditionFalse, "Progressing", "compute groups")
+}
+
+func TestDDCRolloutBlockedBeforeSync(t *testing.T) {
+	ctx := context.Background()
+	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "warehouse", Generation: 3}}
+	ddc.Status.ClusterHealth.Health = dv1.Green
+	ddc.Status.Conditions = []metav1.Condition{{Type: condition.RolloutComplete, ObservedGeneration: 3, Status: metav1.ConditionTrue}}
+	ddc.Spec.AuthSecretProviderClass = "unbound"
+	api := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithStatusSubresource(ddc).WithObjects(ddc).Build()
+	r := &DisaggregatedClusterReconciler{Client: api}
+	key := client.ObjectKeyFromObject(ddc)
+	if _, err := r.Reconcile(ctx, ctrl.Request{NamespacedName: key}); err != nil {
+		t.Fatal(err)
+	}
+	if err := api.Get(ctx, key, ddc); err != nil {
+		t.Fatal(err)
+	}
+	got := meta.FindStatusCondition(ddc.Status.Conditions, condition.RolloutComplete)
+	if got == nil || got.Status != metav1.ConditionFalse || got.Reason != "Blocked" || ddc.Status.ClusterHealth.Health == dv1.Green {
+		t.Fatalf("old completion retained: %+v", ddc.Status)
 	}
 }
