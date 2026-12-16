@@ -61,7 +61,7 @@ func ApplyService(ctx context.Context, k8sclient client.Client, svc *corev1.Serv
 	} else if err != nil {
 		return err
 	}
-	if err := ValidateResourceOwnership(svc, &esvc); err != nil {
+	if err := ValidateServiceOwnership(svc, &esvc); err != nil {
 		return err
 	}
 	if equal(svc, &esvc) {

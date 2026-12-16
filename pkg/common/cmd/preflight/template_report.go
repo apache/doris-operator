@@ -23,6 +23,7 @@ import (
 	"slices"
 	"strings"
 
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
@@ -134,7 +135,10 @@ func (r *report) addTemplate(c component) {
 func (r *report) renderFailure(check string, err error) {
 	var cleanup cleanupError
 	var shutdown *resource.BEShutdownSettingError
+	var conflict *dv1.ServiceNameConflict
 	switch {
+	case errors.As(err, &conflict):
+		r.add(blocked, check, "%s", conflict)
 	case errors.As(err, &shutdown):
 		r.add(blocked, check, "%s", shutdown)
 	case errors.As(err, &cleanup):

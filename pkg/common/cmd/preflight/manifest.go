@@ -289,6 +289,9 @@ func prepareClusterPolicies(ctx context.Context, c client.Client, cluster client
 }
 
 func disaggregatedComponents(ctx context.Context, api *templateClient, cluster *dv1.DorisDisaggregatedCluster) ([]component, *dv1.FDB, error) {
+	if err := cluster.ServiceNameConflicts(nil).First(); err != nil {
+		return nil, nil, err
+	}
 	if err := prepareClusterPolicies(ctx, api, cluster); err != nil {
 		return nil, nil, err
 	}

@@ -363,3 +363,28 @@ doriscluster-detail-error    LoadBalancer  172.20.183.136   ac4828493dgrftb884g6
 ```shell
 $ kubectl delete service -n doris doriscluster-detail-error
 ```
+
+## 存算分离集群的计算组 Service
+
+以集群 `demo` 和计算组 `cg1` 为例，StatefulSet 使用 Headless Service
+`demo-cg1` 为每个 Pod 提供独立域名。需要负载均衡的客户端使用
+`demo-cg1-external`，该入口默认为 ClusterIP，可通过
+`spec.computeGroups[].service` 配置。
+
+升级前请检查命名空间中的实际 Service 名称。计算组名称中的下划线会转换成
+连字符，访问入口还会加上 `-external`。例如，`cg1` 和 `cg1_external`
+会同时使用 `demo-cg1-external`。单独使用 `cg1_external` 没有问题。
+还要避免与 `demo-fe`、`demo-fe-internal` 和 `demo-ms` 重名。
+
+- 启用校验 webhook 后，新增的名称冲突会被拒绝。已有冲突不妨碍修改无关配置、
+  调整计算组顺序或分步修复。
+- 无论是否启用 webhook，预检都会指出冲突的名称。Operator 会报告
+  `InvalidConfiguration`，暂停更新受影响的组件，保留现有 Service 和 Pod。
+  依赖服务就绪时，其他计算组仍可继续协调。资源清理会等到冲突解除。
+- 切换流量前检查 Service 的属主、计算组标签和选择器。先将工作负载迁到名称独立的
+  计算组，再下线旧组。直接修改组 ID 可能删除原组和存储。如果已下线的组仍占用
+  目标 Service 名，请核实旧入口已无人使用后再退役。Operator 不会自动接管它。
+
+从单 Service 版本升级时，请提前安排客户端切换。Operator 会在替换旧 ClusterIP
+Service 前检查访问入口。固定 NodePort 需要先释放才能重新分配，请为端口切换和
+云负载均衡器创建预留时间。如需持续访问，请使用名称独立的临时入口。

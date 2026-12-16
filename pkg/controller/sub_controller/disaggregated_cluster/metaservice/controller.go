@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	"github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
@@ -162,6 +163,10 @@ func New(mgr ctrl.Manager) *DisaggregatedMSController {
 
 func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Object) error {
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
+	conflicts := ddc.ServiceNameConflicts(nil)
+	if err := conflicts[ddc.GetMSServiceName()]; err != nil {
+		return condition.Block(condition.ReasonInvalidConfiguration, err)
+	}
 	msSpec := ddc.Spec.MetaService
 	confMap := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
 	svc := dms.newService(ddc, confMap)

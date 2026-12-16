@@ -355,3 +355,35 @@ Note: For the above method of setting up access outside the cluster, it is recom
 ```shell
 $ kubectl delete service -n doris doriscluster-detail-error
 ```
+
+## Compute group Services in a disaggregated cluster
+
+For a cluster named `demo` and a compute group named `cg1`, the StatefulSet
+uses the headless Service `demo-cg1` for per-Pod DNS. Clients that need a
+load-balanced endpoint use `demo-cg1-external`. The latter defaults to
+ClusterIP. Configure it with `spec.computeGroups[].service`.
+
+Before upgrading, check the generated names in the namespace. Each group
+replaces underscores with hyphens in its Service names and uses the suffix
+`-external` for client access. For example, `cg1` and `cg1_external` both
+claim `demo-cg1-external`. A group named `cg1_external` on its own is fine.
+Also avoid collisions with `demo-fe`, `demo-fe-internal` and `demo-ms`.
+
+- The validating webhook rejects new conflicts. An existing conflict does
+  not prevent unrelated edits, group reordering or a partial repair.
+- With or without the webhook, preflight reports ambiguous names. The
+  Operator reports `InvalidConfiguration` and pauses updates to the
+  affected components. It leaves their Services and Pods in place. Other
+  groups can still reconcile when their dependencies are ready. Cleanup
+  waits for the conflict to be resolved.
+- Inspect the Service owner, group label and selector before moving traffic.
+  Migrate workloads to a distinct group before retiring an old group.
+  Changing a group ID can remove the old group and its storage. If a retired
+  group's Service still occupies a required name, verify the old endpoint
+  is unused before retiring it. The Operator refuses to take it over.
+
+When upgrading from a single-Service release, plan a client cutover. The
+Operator checks the access Service before replacing the old ClusterIP
+Service. A fixed NodePort must be released before it can be reassigned.
+Allow for a gap during that transfer and for cloud load balancer provisioning.
+For continuous access use a separate temporary endpoint with a distinct name.

@@ -631,3 +631,25 @@ spec:
 		})
 	}
 }
+
+func TestPreflightServiceNameConflict(t *testing.T) {
+	m, err := decodeManifest(strings.NewReader(`apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata: {name: demo, namespace: doris}
+spec:
+  computeGroups:
+  - uniqueId: cg1
+  - uniqueId: cg1_external`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = buildComponents(context.Background(), testTemplateClient(t), m.object)
+	if err == nil {
+		t.Fatal("accepted ambiguous Service")
+	}
+	var results report
+	results.renderFailure("cluster configuration", err)
+	if len(results) != 1 || !strings.Contains(results[0].Message, "demo-cg1-external") {
+		t.Fatalf("missing Service name: %+v", results)
+	}
+}
