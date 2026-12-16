@@ -172,6 +172,10 @@ spec:
     {{- if and (hasKey .Values.beSpec "systemInitMode") (ne .Values.beSpec.systemInitMode nil) }}
     systemInitMode: {{ .Values.beSpec.systemInitMode | quote }}
     {{- end }}
+    {{- with .Values.beSpec.defaultSystemInitResources }}
+    defaultSystemInitResources:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- if hasKey .Values.beSpec "enableWorkloadGroup" }}
     enableWorkloadGroup: {{ .Values.beSpec.enableWorkloadGroup }}
     {{- end }}
@@ -278,6 +282,10 @@ spec:
     {{- end }}
     {{- if and (hasKey .Values.cnSpec "systemInitMode") (ne .Values.cnSpec.systemInitMode nil) }}
     systemInitMode: {{ .Values.cnSpec.systemInitMode | quote }}
+    {{- end }}
+    {{- with .Values.cnSpec.defaultSystemInitResources }}
+    defaultSystemInitResources:
+      {{- toYaml . | nindent 6 }}
     {{- end }}
     {{- if hasKey .Values.cnSpec "enableWorkloadGroup" }}
     enableWorkloadGroup: {{ .Values.cnSpec.enableWorkloadGroup }}

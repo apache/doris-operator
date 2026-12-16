@@ -644,6 +644,10 @@ Please confirm whether the host machine and k8s cluster allow it.
 Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/admin-manual/resource-admin/workload-group">https://doris.apache.org/docs/admin-manual/resource-admin/workload-group</a></p>
 </td>
 </tr>
+<tr>
+<td><code>defaultSystemInitResources</code><br/>Kubernetes core/v1.ResourceRequirements</td>
+<td>Optional resources for the built-in <code>default-init</code> container when enabled.</td>
+</tr>
 </tbody>
 </table>
 <h3 id="doris.selectdb.com/v1.BrokerSpec">BrokerSpec
@@ -738,6 +742,10 @@ AutoScalingPolicy
 <td>
 <p>AutoScalingPolicy auto scaling strategy</p>
 </td>
+</tr>
+<tr>
+<td><code>defaultSystemInitResources</code><br/>Kubernetes core/v1.ResourceRequirements</td>
+<td>Optional resources for the built-in <code>default-init</code> container when enabled.</td>
 </tr>
 </tbody>
 </table>

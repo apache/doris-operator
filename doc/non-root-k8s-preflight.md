@@ -47,6 +47,31 @@ The integrated chart exposes these settings under `feSpec`, `beSpec`, and
 replace those objects for that group. The optional top-level
 `runtimeConfigPersistence` value passes through to the cluster spec.
 
+### Budget for the built-in initializer
+
+A namespace quota can reject an entire Pod if even one initializer lacks a
+required request or limit. To set the budget for `default-init`, upgrade the
+Operator and both CRDs, then set this optional field on `spec.beSpec`,
+`spec.cnSpec`, or the relevant `spec.computeGroups[]` entry.
+
+```yaml
+defaultSystemInitResources:
+  requests: {cpu: 100m, memory: 64Mi}
+  limits: {cpu: 500m, memory: 128Mi}
+```
+
+Choose values that fit your cluster policies. In Helm use the same field on
+`beSpec`, `cnSpec`, or `computeSpec`. A compute group inherits the budget
+unless `computeGroupOverrides.<name>.defaultSystemInitResources` replaces it.
+An empty override clears the inherited budget.
+
+The field only affects an existing initialization step. It never enables the
+step on prepared nodes. Omitting it keeps the previous behavior. Removing a
+configured budget clears it and may cause a rollout. Check each other init
+container separately, including `systemInitialization.requests` and
+`systemInitialization.limits` for the privileged custom command. Run preflight
+to check admission of the rendered Pod against namespace policy.
+
 ## Interpret the output
 
 Preflight dry-runs the CR and renders the StatefulSet templates through the

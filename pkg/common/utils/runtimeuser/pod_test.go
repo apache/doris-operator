@@ -28,6 +28,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	kr "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
@@ -455,5 +456,42 @@ func TestMigrationUsesLiveSourceAndPinsTargetImage(t *testing.T) {
 	}
 	if desired.Spec.Template.Spec.Containers[0].Image != targetDigest || !hasInit(desired, "migrate-volume-permissions") {
 		t.Fatal("retry did not retain the pinned migration")
+	}
+}
+
+func TestLegacyDefaultInitResources(t *testing.T) {
+	ctx := context.Background()
+	owner, base, c := fixture(t, 0)
+	base.Spec.Template.Spec.Containers[0].SecurityContext = nil
+	old := base.DeepCopy()
+	oldInit := &old.Spec.Template.Spec.InitContainers[0]
+	oldInit.Image = "legacy-init:1"
+	oldInit.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: kr.MustParse("10m")}
+	if err := c.Create(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+
+	// The old image is unavailable. Neither adoption nor a budget change should
+	// pull it or change its initialization command.
+	for _, tc := range []struct{ set, want string }{{"", "10m"}, {"100m", "100m"}, {"200m", "200m"}, {"", ""}, {"", ""}} {
+		st := base.DeepCopy()
+		var policy BackendPolicy
+		if tc.set != "" {
+			policy.DefaultSystemInitResources = &corev1.ResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceCPU: kr.MustParse(tc.set)}}
+		}
+		if err := PrepareBackend(ctx, c, owner, st, policy, nil); err != nil {
+			t.Fatal(err)
+		}
+		if policy.DefaultSystemInitResources != nil {
+			delete(policy.DefaultSystemInitResources.Requests, corev1.ResourceCPU)
+		}
+		got := st.Spec.Template.Spec.InitContainers[0]
+		if got.Image != "legacy-init:1" || (tc.want == "" && len(got.Resources.Requests) != 0) || (tc.want != "" && got.Resources.Requests.Cpu().String() != tc.want) {
+			t.Fatalf("set %q, expected %q on legacy init, got %s %+v", tc.set, tc.want, got.Image, got.Resources)
+		}
+		old.Spec.Template = st.Spec.Template
+		if err := c.Update(ctx, old); err != nil {
+			t.Fatal(err)
+		}
 	}
 }

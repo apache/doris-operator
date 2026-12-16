@@ -22,6 +22,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -39,6 +40,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+const initResourcesAnnotation = "doris.apache.org/default-system-init-resources"
 const userAnnotation = "doris.apache.org/runtime-user"
 const identityRequestAnnotation = "doris.apache.org/runtime-user-request"
 const requestedImageAnnotation = "doris.apache.org/requested-image"
@@ -70,8 +72,9 @@ type IdentityObserver interface {
 }
 
 type BackendPolicy struct {
-	SystemInitMode        *string
-	SkipDefaultSystemInit bool
+	DefaultSystemInitResources *corev1.ResourceRequirements
+	SystemInitMode             *string
+	SkipDefaultSystemInit      bool
 	// WorkloadGroup requests Workload Group CPU control. The resolved identity
 	// selects the mechanism: a privileged main container for root, or the CPU
 	// helper sidecar for a non-root process.
@@ -84,6 +87,34 @@ type BackendPolicy struct {
 func MatchesRequestedImage(st *appsv1.StatefulSet, actual, requested string) bool {
 	return actual == requested ||
 		(requested != "" && pullableImage(actual) != "" && st.Spec.Template.Annotations[requestedImageAnnotation] == requested)
+}
+
+// Apply the budget after selecting or adopting the initializer, before migration
+// admission. Legacy adoption copies the live container, so remember which budgets
+// we set. Removing the field must not erase an unmanaged legacy budget.
+func setDefaultInitResources(st, old *appsv1.StatefulSet, resources *corev1.ResourceRequirements) {
+	managed := old.Spec.Template.Annotations[initResourcesAnnotation] == "true"
+	if resources == nil && !managed {
+		return
+	}
+	template := &st.Spec.Template
+	for i := range template.Spec.InitContainers {
+		init := &template.Spec.InitContainers[i]
+		if init.Name != resource.DefaultSystemInitContainerName {
+			continue
+		}
+		template.Annotations = maps.Clone(template.Annotations)
+		if template.Annotations == nil {
+			template.Annotations = make(map[string]string)
+		}
+		// Updates preserve omitted annotation keys, so clear the marker explicitly.
+		template.Annotations[initResourcesAnnotation] = strconv.FormatBool(resources != nil)
+		init.Resources = corev1.ResourceRequirements{}
+		if resources != nil {
+			resources.DeepCopyInto(&init.Resources)
+		}
+		return
+	}
 }
 
 // Prepare resolves the workload identity before constructing the migration inits.
@@ -150,6 +181,9 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 			recorded = &id
 		} else if request.mode == migrationAuto && oldToken(&old) == "" && sameImage &&
 			requestedIdentity == identityRequest(oldConfig) && ptr.Deref(st.Spec.Replicas, 1) <= ptr.Deref(old.Spec.Replicas, 1) && adoptLegacy(p, main, oldPod, previous, backend) {
+			if backend != nil {
+				setDefaultInitResources(st, &old, backend.DefaultSystemInitResources)
+			}
 			if len(st.Spec.VolumeClaimTemplates) != 0 {
 				sourceImage := previous.Image
 				if requested := old.Spec.Template.Annotations[requestedImageAnnotation]; requested != "" {
@@ -255,6 +289,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		if _, err := resource.ApplyBESystemInitForUser(p, i, target.UID, backend.SystemInitMode, backend.SkipDefaultSystemInit, backend.Config); err != nil {
 			return condition.Block(condition.ReasonInvalidConfiguration, err)
 		}
+		setDefaultInitResources(st, &old, backend.DefaultSystemInitResources)
 		// A non-root process gets Workload Group CPU control from the helper
 		// that AttachHelper adds after the configuration initializers.
 		if backend.WorkloadGroup && target.UID == 0 {

@@ -150,6 +150,11 @@ spec:
     {{- if and (hasKey $compute "systemInitMode") (ne $compute.systemInitMode nil) }}
     systemInitMode: {{ $compute.systemInitMode | quote }}
     {{- end }}
+    {{- /* A group can replace the whole budget or clear it with an empty map. */}}
+    {{- with first (pluck "defaultSystemInitResources" $groupOverride $originalContext.Values.computeSpec) }}
+    defaultSystemInitResources:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- if hasKey $compute "enableWorkloadGroup" }}
     enableWorkloadGroup: {{ $compute.enableWorkloadGroup }}
     {{- end }}

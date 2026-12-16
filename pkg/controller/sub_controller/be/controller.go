@@ -165,7 +165,8 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.beSpec: %w", err))
 	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
-		WorkloadGroup: beSpec.EnableWorkloadGroup, Config: config}
+		DefaultSystemInitResources: beSpec.DefaultSystemInitResources,
+		WorkloadGroup:              beSpec.EnableWorkloadGroup, Config: config}
 	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy, beSpec.VolumePermissionMigration); err != nil {
 		return nil, fmt.Errorf("spec.beSpec: %w", err)
 	}

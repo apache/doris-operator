@@ -424,6 +424,10 @@ CommonSpec
 </p>
 </td>
 </tr>
+<tr>
+<td><code>defaultSystemInitResources</code><br/>Kubernetes core/v1.ResourceRequirements</td>
+<td>Optional resources for the built-in <code>default-init</code> container when enabled.</td>
+</tr>
 </tbody>
 </table>
 <h3 id="disaggregated.cluster.doris.com/v1.ComputeGroupStatus">ComputeGroupStatus
