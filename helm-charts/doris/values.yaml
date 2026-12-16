@@ -253,6 +253,10 @@ beSpec:
   securityContext: {}
   containerSecurityContext: {}
   skipDefaultSystemInit: false
+  # Optional resources for the built-in default-init container when it runs.
+  defaultSystemInitResources: {}
+    # requests: {cpu: 100m, memory: 64Mi}
+    # limits: {cpu: 500m, memory: 128Mi}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
   # Workload Group CPU control. A root BE runs privileged. A non-root BE gets the
   # privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
@@ -438,6 +442,10 @@ cnSpec:
   extraVolumes: []
   extraVolumeMounts: []
   # volumePermissionMigration: {mode: VerifyOnly}
+  # Optional resources for the built-in default-init container when it runs.
+  defaultSystemInitResources: {}
+    # requests: {cpu: 100m, memory: 64Mi}
+    # limits: {cpu: 500m, memory: 128Mi}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
   # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
   # enableWorkloadGroup: true  # Workload Group CPU control, as described for beSpec.

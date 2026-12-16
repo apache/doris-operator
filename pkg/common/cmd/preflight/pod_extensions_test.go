@@ -113,3 +113,77 @@ spec:
 		})
 	}
 }
+
+func TestDefaultInitResourcesInAdmissionPod(t *testing.T) {
+	const backend = `
+    image: doris:be
+    securityContext: {runAsUser: 0, runAsGroup: 0}
+    systemInitialization: {command: ["true"], requests: {cpu: 25m}}
+    defaultSystemInitResources:
+      requests: {cpu: 100m}
+      limits: {memory: 128Mi}
+`
+	for _, manifest := range []string{
+		`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: demo, namespace: doris}
+spec:
+  feSpec:
+    image: doris:fe
+    securityContext: {runAsUser: 0, runAsGroup: 0}
+  beSpec:` + backend + "  cnSpec:" + backend,
+		`apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata: {name: demo, namespace: doris}
+spec:
+  metaService:
+    image: doris:ms
+    securityContext: {runAsUser: 0, runAsGroup: 0}
+    fdb: {address: "desc:id@127.0.0.1:4500"}
+  feSpec:
+    image: doris:fe
+    securityContext: {runAsUser: 0, runAsGroup: 0}
+  computeGroups:
+  - uniqueId: cg1` + backend + `  - uniqueId: prepared` + backend + "    systemInitMode: NodePrepared\n",
+	} {
+		m, err := decodeManifest(strings.NewReader(manifest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		components, _, err := buildComponents(context.Background(), testTemplateClient(t), m.object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checked := 0
+		for _, c := range components {
+			if c.renderErr != nil {
+				t.Fatalf("%s: %v", c.name, c.renderErr)
+			}
+			if !c.be {
+				continue
+			}
+			checked++
+			pod := c.admissionPod().Spec
+			init := nodeInit(pod)
+			if c.name == "spec.computeGroups[prepared]" {
+				if init != nil {
+					t.Fatal("budget enabled default-init on a prepared node")
+				}
+			} else if init == nil || init.Resources.Requests.Cpu().MilliValue() != 100 || init.Resources.Limits.Memory().String() != "128Mi" {
+				t.Fatalf("%s: missing budget on default-init: %+v", c.name, init)
+			}
+			found := false
+			for _, i := range pod.InitContainers {
+				if i.Name == "init" {
+					found = i.Resources.Requests.Cpu().MilliValue() == 25 && len(i.Resources.Limits) == 0
+				}
+			}
+			if !found {
+				t.Fatalf("%s: changed custom initializer", c.name)
+			}
+		}
+		if checked != 2 {
+			t.Fatalf("expected two backends, got %d", checked)
+		}
+	}
+}

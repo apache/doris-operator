@@ -184,6 +184,11 @@ type BeSpec struct {
 	// +optional
 	SystemInitMode *string `json:"systemInitMode,omitempty"`
 
+	// DefaultSystemInitResources sets resources for the Operator's default-init
+	// container only when it runs. Omit to keep the existing initialization policy.
+	// +optional
+	DefaultSystemInitResources *corev1.ResourceRequirements `json:"defaultSystemInitResources,omitempty"`
+
 	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
 	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
@@ -238,6 +243,11 @@ type CnSpec struct {
 	// +kubebuilder:validation:Enum=Operator;NodePrepared
 	// +optional
 	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// DefaultSystemInitResources sets resources for the Operator's default-init
+	// container only when it runs. Omit to keep the existing initialization policy.
+	// +optional
+	DefaultSystemInitResources *corev1.ResourceRequirements `json:"defaultSystemInitResources,omitempty"`
 
 	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
 	// It must be false or omitted when SystemInitMode is set.
