@@ -45,6 +45,9 @@ spec:
   authSecret: {{ .Values.dorisCluster.authSecretName }}
   {{- end }}
   feSpec:
+    {{- with .Values.feSpec.initialRootPasswordSecretProviderClass }}
+    initialRootPasswordSecretProviderClass: {{ . | quote }}
+    {{- end }}
     {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
     volumePermissionMigration:
       {{- toYaml .Values.feSpec.volumePermissionMigration | nindent 6 }}

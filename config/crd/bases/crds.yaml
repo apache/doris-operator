@@ -8611,6 +8611,17 @@ spec:
                       type: object
                       x-kubernetes-map-type: atomic
                     type: array
+                  initialRootPasswordSecretProviderClass:
+                    description: |-
+                      InitialRootPasswordSecretProviderClass names a Secrets Store CSI SecretProviderClass
+                      in this namespace for new databases only. Provide username (root) and exactly
+                      one of passwordHash (a '*' followed by 40 hex digits, double SHA-1) or password
+                      (plaintext). Do not also set initial_root_password in FE configuration.
+                      Management credentials are configured separately with spec.authSecret.
+                    maxLength: 253
+                    minLength: 1
+                    pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                    type: string
                   limits:
                     additionalProperties:
                       anyOf:

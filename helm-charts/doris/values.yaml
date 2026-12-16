@@ -53,6 +53,10 @@ dorisCluster:
 runtimeConfigPersistence: null
 
 feSpec:
+  # Optional same-namespace SecretProviderClass for first startup only.
+  # Expose username (root) and exactly one of passwordHash (Doris hash) or password (plaintext).
+  # Configure management access separately.
+  initialRootPasswordSecretProviderClass: ""
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}

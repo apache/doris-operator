@@ -75,6 +75,26 @@ dorisCluster:
   authSecretName: "doris-auth"
 ```
 
+### Initialize root with Secrets Store CSI
+
+For a new database, reference an existing SecretProviderClass in the release namespace.
+The class must expose `username` (root) and exactly one of these files.
+
+- `passwordHash` supplies the precomputed Doris hash (`*` followed by 40 hexadecimal digits). The initializer uses it directly.
+- `password` supplies plaintext for the initializer to hash with OpenSSL.
+
+Upgrade the CRD and Operator first. Omit `initial_root_password` from FE configuration.
+
+```yaml
+feSpec:
+  initialRootPasswordSecretProviderClass: doris-root
+dorisCluster:
+  authSecretName: doris-auth
+```
+
+The management Secret remains separate. Changing the mounted file does not rotate an existing root password.
+See [initial root password configuration](../../doc/operation/initial_password.md#use-an-existing-secretproviderclass) for prerequisites and troubleshooting.
+
 ## Uninstall doriscluster
 Please confirm the Doris is not used, when using next command to uninstall `doriscluster`.
 ```bash
