@@ -49,3 +49,73 @@ This ordering check establishes Kubernetes rollout readiness. It does not
 validate Doris version compatibility or provide uninterrupted service for
 single-replica components; application health checks remain the responsibility
 of the upgrade caller and the existing Doris probes/graceful rollout logic.
+
+## Master-aware FE updates in DorisDisaggregatedCluster
+
+For two or more FE Pods, the operator uses an `OnDelete` StatefulSet.
+Switching the strategy alone leaves running Pods in place. A change to the
+Pod template, including an image change or a configuration change that alters
+the rendered template, creates a new revision. The operator replaces one
+outdated Pod at a time in this order.
+
+1. Observers, highest ordinal first.
+2. Voting followers, highest ordinal first.
+3. The current master, if it still needs an update.
+
+For example, with four FEs, `electionNumber: 3` and `fe-1` as master, the
+order is `fe-3 → fe-2 → fe-0 → fe-1`. An election can change the order.
+The operator reads `SHOW FRONTENDS` on the master again before deleting
+each Pod. It checks Pod ownership, readiness, membership and voting roles.
+The delete is conditional on the original Pod UID and resource version.
+
+Plan for a metadata write interruption during master shutdown and election.
+A majority of healthy voters allows an election, but clients can still lose
+connections or fail to reach the master while the old process shuts down.
+Verify the outcome of an interrupted operation before retrying it.
+
+### Before updating
+
+- Persist the configured FE `meta_dir` with `persistentVolume` or
+  `persistentVolumes`. A log PVC alone is insufficient. For an existing
+  `emptyDir` deployment, plan a metadata migration before updating. The
+  operator pauses automatic replacement to avoid discarding metadata.
+- Use at least three voters for a highly available rollout. Two voters cannot
+  retain a majority when one stops, so the operator blocks automatic replacement.
+  With one voter and any number of observers, expect downtime when the sole
+  voter restarts. A single FE Pod retains the native rolling update strategy.
+- The operator needs SQL access to the FE Service and the elected master.
+  The management user must be able to run `SHOW FRONTENDS`.
+- The default Pod termination grace period is 330 seconds. A shorter positive
+  `grace_shutdown_wait_seconds` override is honored and produces a
+  `ShortFEGracePeriod` warning. Allow enough time for active queries and FE
+  shutdown. The existing Pod's grace period applies when it is deleted.
+
+### Tracking progress and recovery
+
+The operator records the selected Pod UID, revision, master, cluster ID,
+start time and a fixed master journal position in the StatefulSet annotation
+`doris.disaggregated.cluster/fe-graceful-action`. This survives an operator
+restart. Before stopping a voter, the operator waits for voters to reach
+the recorded position. It takes a fresh position for each selection,
+including the final handoff. Writes can continue during catch-up.
+
+The replacement must have a new UID, the target revision and a Ready Pod.
+The master must report a different FE start time, `Alive=true`, `Join=true`
+and replay through the saved position. This check includes the last Pod.
+Until then, `status.feStatus.phase` stays `GracefulRolling`. Check the
+`Reconciled` condition for `WaitFERollout` or `FERolloutBlocked` and the
+events for replacement order.
+
+```sh
+kubectl -n <namespace> describe dorisdisaggregatedcluster <name>
+kubectl -n <namespace> get pods -L controller-revision-hash
+kubectl -n <namespace> get events --field-selector reason=GracefulPodDeleted
+```
+
+Missing or ambiguous membership, SQL failures or a lagging voter pause
+progress. There is no timeout that skips an unhealthy member. Scale and
+template changes normally wait for the current revision to finish. If a
+replacement fails to start, for example due to an image pull error, correct
+or revert the FE image in the cluster spec. The operator can retry that
+failed ordinal while retaining its original rejoin checks. A running FE
+that fails to rejoin needs diagnosis before the rollout can proceed.
