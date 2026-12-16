@@ -79,6 +79,38 @@ func checkScheduling(t *testing.T, name string, got dv1.CommonSpec, expected str
 	}
 }
 
+func TestDisaggregatedFEService(t *testing.T) {
+	if got := renderDisaggregated(t, "").FeSpec.Service; got != nil {
+		t.Fatalf("default FE service must be omitted, got %#v", got)
+	}
+	for _, tc := range []struct {
+		service string
+		want    dv1.ExportService
+	}{
+		{
+			service: `{type: NodePort, portMaps: [{nodePort: 31030, targetPort: 9030}]}`,
+			want: dv1.ExportService{
+				Type:     "NodePort",
+				PortMaps: []dv1.PortMap{{NodePort: 31030, TargetPort: 9030}},
+			},
+		},
+		{
+			service: `{type: LoadBalancer, annotations: {example.com/internal: "true"}}`,
+			want: dv1.ExportService{
+				Type:        "LoadBalancer",
+				Annotations: map[string]string{"example.com/internal": "true"},
+			},
+		},
+	} {
+		t.Run(string(tc.want.Type), func(t *testing.T) {
+			spec := renderDisaggregated(t, "feSpec:\n  service: "+tc.service)
+			if !reflect.DeepEqual(spec.FeSpec.Service, &tc.want) {
+				t.Errorf("FE service = %#v, want %#v", spec.FeSpec.Service, tc.want)
+			}
+		})
+	}
+}
+
 func TestDefaultScheduling(t *testing.T) {
 	spec := renderDisaggregated(t, "")
 	checkScheduling(t, "MS", spec.MetaService.CommonSpec, "{}")
