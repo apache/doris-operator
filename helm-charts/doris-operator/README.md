@@ -44,6 +44,23 @@ This helm chart have resources about RBAC , deployment ...etc for doris-operator
     helm install -f values.yaml operator selectdb/doris-operator --create-namespace -n doris
     ```
   
+### Controller selection and upgrades
+
+The chart enables both cluster controllers by default. For an Operator that only manages
+`DorisCluster`, use `--set dorisOperator.startDisaggregatedOperator=false`. This setting
+leaves existing CRDs in place. Check that no disaggregated clusters depend on this
+Operator before disabling their controller.
+
+The equivalent environment variable is `START_DISAGGREGATED_OPERATOR`. The standalone
+manifests set it to `"true"`. A source deployment with `make deploy` leaves it unset,
+so only the integrated cluster controller runs unless you enable it.
+
+Before upgrading the chart, apply the matching release's `config/crd/bases/crds.yaml`
+with `kubectl apply --server-side -f`. Helm does not upgrade existing CRDs. At startup
+the Operator checks that it can list and watch each enabled cluster resource in its
+configured scope. If an API is missing, check the installed CRDs. If access is denied,
+check the Operator ServiceAccount's role and binding.
+
 ### Validate installation Status
 Check the deployment status of Pods through the kubectl get pods command. Observe that the Pod of doris-operator is in the Running state and all containers in the Pod are ready, that means, the deployment is successful.
 ```Bash

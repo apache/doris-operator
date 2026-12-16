@@ -44,6 +44,7 @@ import (
 	"github.com/apache/doris-operator/pkg/controller/unnamedwatches"
 	"io"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/metadata"
 	"k8s.io/utils/pointer"
 	"os"
 	"path/filepath"
@@ -86,7 +87,7 @@ func Print(out io.Writer) {
 	}
 }
 
-// initial all controllers for reconciling resource.
+// Register both schemas even when the disaggregated controller is disabled.
 func init() {
 	utilruntime.Must(clientgoscheme.AddToScheme(scheme))
 
@@ -97,12 +98,6 @@ func init() {
 	//add foundationdb scheme
 	//utilruntime.Must(v1beta2.AddToScheme(scheme))
 	//+kubebuilder:scaffold:scheme
-
-	controller.Controllers = append(controller.Controllers, &controller.DorisClusterReconciler{}, &controller.PVCFinalizerReconciler{}, &unnamedwatches.WResource{})
-	start := os.Getenv("START_DISAGGREGATED_OPERATOR")
-	if start == "true" {
-		controller.Controllers = append(controller.Controllers, &controller.DisaggregatedClusterReconciler{})
-	}
 }
 
 func main() {
@@ -156,11 +151,26 @@ func main() {
 		os.Exit(1)
 	}
 
+	ctx := ctrl.SetupSignalHandler()
+	api, err := metadata.NewForConfigAndClient(mgr.GetConfig(), mgr.GetHTTPClient())
+	if err != nil {
+		setupLog.Error(err, "unable to create Kubernetes metadata client")
+		os.Exit(1)
+	}
+	clusters := clusterControllers(envs.StartDisaggregatedOperator)
+	for _, c := range clusters {
+		if err := waitForClusterAPI(ctx, api, c.resource, f.Namespace, 15*time.Second); err != nil {
+			setupLog.Error(err, "cannot start Doris Operator")
+			os.Exit(1)
+		}
+	}
+
 	options := conf.NewControllerOptions(envs)
-	//initial all controllers
-	for _, c := range controller.Controllers {
+	for _, c := range clusters {
 		c.Init(mgr, options)
 	}
+	(&controller.PVCFinalizerReconciler{}).Init(mgr, options)
+	(&unnamedwatches.WResource{}).Init(mgr, options)
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
@@ -175,8 +185,7 @@ func main() {
 		//wait for the secret have
 		interval := time.Second * 1
 		timeout := time.Second * 30
-		fctx := context.Background()
-		err = wait.PollUntilContextTimeout(fctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
+		err = wait.PollUntilContextTimeout(ctx, interval, timeout, true, func(ctx context.Context) (bool, error) {
 			srv := webhookServer.(*webhook.DefaultServer)
 			//when default server start in mgr.start, the option will add default values. so, certDir if not set, default values will be "<temp-dir>/k8s-webhook-server/serving-certs."
 			certDir := srv.Options.CertDir
@@ -200,7 +209,7 @@ func main() {
 		}
 	}
 
-	if err := mgr.Start(ctrl.SetupSignalHandler()); err != nil {
+	if err := mgr.Start(ctx); err != nil {
 		setupLog.Error(err, "problem running manager")
 		os.Exit(1)
 	}
