@@ -31,13 +31,32 @@ metadata:
     {{- toYaml .Values.dorisCluster.annotations | nindent 4 }}
   {{- end }}
 spec:
+  {{- if ne .Values.runtimeConfigPersistence nil }}
+  runtimeConfigPersistence:
+    {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}
+  {{- end }}
   {{- if .Values.dorisCluster.adminUser }}
   adminUser:
     {{- toYaml .Values.dorisCluster.adminUser | nindent 4 }}
   {{- else if .Values.dorisCluster.authSecret }}
   authSecret: {{ template "doriscluster.secret.name" . }}
+  {{- else if .Values.dorisCluster.authSecretName }}
+  # Reference an existing secret
+  authSecret: {{ .Values.dorisCluster.authSecretName }}
   {{- end }}
   feSpec:
+    {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.feSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- with .Values.feSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.feSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- if .Values.feSpec.annotations }}
     annotations:
     {{- toYaml .Values.feSpec.annotations | nindent 6 }}
@@ -113,6 +132,10 @@ spec:
     hostAliases:
     {{- toYaml .Values.feSpec.hostAliases | nindent 4 }}
     {{- end }}
+    {{- if .Values.feSpec.secrets }}
+    secrets:
+    {{- toYaml .Values.feSpec.secrets | nindent 4 }}
+    {{- end }}
     {{- if .Values.feSpec.persistentVolumeClaim }}
     persistentVolumes:
     {{- template "doriscluster.fe.pvc" . }}
@@ -126,7 +149,31 @@ spec:
       command: {{ .Values.feSpec.systemInitialization.command }}
     {{- end }}
     {{- end }}
+    {{- if .Values.feSpec.serviceAccount }}
+    serviceAccount: {{ .Values.feSpec.serviceAccount }}
+    {{- end }}
   beSpec:
+    {{- if ne (.Values.beSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.beSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- with .Values.beSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.beSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if hasKey .Values.beSpec "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ .Values.beSpec.skipDefaultSystemInit }}
+    {{- end }}
+    {{- if and (hasKey .Values.beSpec "systemInitMode") (ne .Values.beSpec.systemInitMode nil) }}
+    systemInitMode: {{ .Values.beSpec.systemInitMode | quote }}
+    {{- end }}
+    {{- if hasKey .Values.beSpec "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ .Values.beSpec.enableWorkloadGroup }}
+    {{- end }}
     {{- if .Values.beSpec.annotations }}
     annotations:
     {{- toYaml .Values.beSpec.annotations | nindent 6 }}
@@ -198,6 +245,10 @@ spec:
     hostAliases:
     {{- toYaml .Values.beSpec.hostAliases | nindent 4 }}
     {{- end }}
+    {{- if .Values.beSpec.secrets }}
+    secrets:
+    {{- toYaml .Values.beSpec.secrets | nindent 4 }}
+    {{- end }}
     {{- if .Values.beSpec.persistentVolumeClaim }}
     persistentVolumes:
     {{- template "doriscluster.be.pvc" . }}
@@ -212,8 +263,32 @@ spec:
       command: {{ .Values.beSpec.systemInitialization.command }}
     {{- end }}
     {{- end }}
+    {{- if .Values.beSpec.serviceAccount }}
+    serviceAccount: {{ .Values.beSpec.serviceAccount }}
+    {{- end }}
   {{- if .Values.dorisCluster.enabledCn }}
   cnSpec:
+    {{- with .Values.cnSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.cnSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if ne (.Values.cnSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.cnSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- if hasKey .Values.cnSpec "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ .Values.cnSpec.skipDefaultSystemInit }}
+    {{- end }}
+    {{- if and (hasKey .Values.cnSpec "systemInitMode") (ne .Values.cnSpec.systemInitMode nil) }}
+    systemInitMode: {{ .Values.cnSpec.systemInitMode | quote }}
+    {{- end }}
+    {{- if hasKey .Values.cnSpec "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ .Values.cnSpec.enableWorkloadGroup }}
+    {{- end }}
     {{- if .Values.cnSpec.annotations }}
     annotations:
     {{- toYaml .Values.cnSpec.annotations | nindent 6 }}
@@ -286,7 +361,10 @@ spec:
     hostAliases:
     {{- toYaml .Values.cnSpec.hostAliases | nindent 4 }}
     {{- end }}
-
+    {{- if .Values.cnSpec.secrets }}
+    secrets:
+    {{- toYaml .Values.cnSpec.secrets | nindent 4 }}
+    {{- end }}
     {{- if .Values.cnSpec.persistentVolumeClaim }}
     persistentVolumes:
     {{- template "doriscluster.cn.pvc" . }}
@@ -299,6 +377,9 @@ spec:
     {{- if .Values.cnSpec.systemInitialization.command }}
       command: {{ .Values.cnSpec.systemInitialization.command }}
     {{- end }}
+    {{- end }}
+    {{- if .Values.cnSpec.serviceAccount }}
+    serviceAccount: {{ .Values.cnSpec.serviceAccount }}
     {{- end }}
     {{- if .Values.cnSpec.autoScalingPolicy.enable }}
     autoScalingPolicy:
@@ -368,6 +449,10 @@ spec:
     hostAliases:
     {{- toYaml .Values.brokerSpec.hostAliases | nindent 4 }}
     {{- end }}
+    {{- if .Values.brokerSpec.secrets }}
+    secrets:
+    {{- toYaml .Values.brokerSpec.secrets | nindent 4 }}
+    {{- end }}
     {{- if .Values.brokerSpec.persistentVolumeClaim }}
     persistentVolumes:
     {{- template "doriscluster.broker.pvc" . }}
@@ -380,5 +465,8 @@ spec:
     {{- if .Values.brokerSpec.systemInitialization.command }}
       command: {{ .Values.brokerSpec.systemInitialization.command }}
     {{- end }}
+    {{- end }}
+    {{- if .Values.brokerSpec.serviceAccount }}
+    serviceAccount: {{ .Values.brokerSpec.serviceAccount }}
     {{- end }}
   {{- end }}

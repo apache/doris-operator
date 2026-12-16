@@ -65,5 +65,7 @@ func Test_buildBEStatefulSet(t *testing.T) {
 		t.Errorf("Test_buildBEStatefulSet unmarshal failed, err=%s", err.Error())
 	}
 	bc := &Controller{}
-	bc.buildBEStatefulSet(dcr, map[string]interface{}{})
+	if _, err := bc.buildBEStatefulSet(dcr, map[string]interface{}{}); err != nil {
+		t.Fatal(err)
+	}
 }

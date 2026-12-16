@@ -18,11 +18,12 @@
 package resource
 
 import (
-	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	corev1 "k8s.io/api/core/v1"
 	"reflect"
 	"strconv"
 	"testing"
+
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	corev1 "k8s.io/api/core/v1"
 )
 
 func Test_GetStartMode(t *testing.T) {
@@ -109,8 +110,10 @@ func Test_ResolveConfigMpas(t *testing.T) {
 	}
 
 	m, err := ResolveConfigMaps(tests, dorisv1.Component_FE)
-	if err != nil || len(m) == 0 {
+	if err != nil {
 		t.Errorf("resolve configmaps faild, len=%d, err=%s", len(m), err.Error())
+	} else if len(m) == 0 {
+		t.Errorf("resolve configmaps faild, len=%d", len(m))
 	}
 }
 
@@ -185,5 +188,28 @@ func Test_getCoreCmName(t *testing.T) {
 				t.Errorf("getDorisCoreConfigMapName() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestIsComputationNode(t *testing.T) {
+	for conf, want := range map[string]bool{
+		"":                                       false,
+		"be_port = 9060\n":                       false,
+		"be_node_role = mix\n":                   false,
+		"be_node_role = computation\n":           true,
+		"be_node_role=Computation\n":             true,
+		"be_node_role = computation # compute\n": false,
+		"# be_node_role = computation\n":         false,
+	} {
+		config, err := ResolveConfigMaps([]*corev1.ConfigMap{{Data: map[string]string{CN_RESOLVEKEY: conf}}}, dorisv1.Component_CN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsComputationNode(config); got != want {
+			t.Errorf("%q: got %v, want %v", conf, got, want)
+		}
+	}
+	if IsComputationNode(nil) || IsComputationNode(map[string]interface{}{BE_NODE_ROLE: 1}) {
+		t.Fatal("a missing or non-string role is not computation")
 	}
 }

@@ -22,7 +22,9 @@ import (
 	"fmt"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	utils "github.com/apache/doris-operator/pkg/common/utils"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/set"
 	appv1 "k8s.io/api/apps/v1"
@@ -32,6 +34,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
+	"path"
+	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"strconv"
 	"strings"
@@ -70,6 +74,10 @@ func (d *SubDefaultController) CheckRestartTimeAndInject(dcr *dorisv1.DorisClust
 		baseSpec = &dcr.Spec.BeSpec.BaseSpec
 		restartedAt = dcr.Annotations[dorisv1.BERestartAt]
 		restartAnnotationsKey = dorisv1.BERestartAt
+	case dorisv1.Component_CN:
+		baseSpec = &dcr.Spec.CnSpec.BaseSpec
+		restartedAt = dcr.Annotations[dorisv1.CNRestartAt]
+		restartAnnotationsKey = dorisv1.CNRestartAt
 	default:
 		klog.Errorf("CheckRestartTimeAndInject dorisClusterName %s, namespace %s componentType %s not supported.", dcr.Name, dcr.Namespace, componentType)
 	}
@@ -163,7 +171,7 @@ func (d *SubDefaultController) GetConfig(ctx context.Context, configMapInfo *dor
 	if err != nil {
 		klog.Errorf("SubDefaultController GetConfig get configmap failed, namespace: %s,err: %s \n", namespace, err.Error())
 	}
-	return config, nil
+	return config, err
 }
 
 func (d *SubDefaultController) GetFinalPersistentVolumes(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) ([]dorisv1.PersistentVolume, error) {
@@ -280,6 +288,41 @@ func (d *SubDefaultController) CheckSecretExist(ctx context.Context, dcr *dorisv
 	}
 }
 
+// FindSecretTLSConfig reads TLS configuration from FE config map and returns
+// the TLS config and secret name for establishing TLS-enabled MySQL connections.
+func (d *SubDefaultController) FindSecretTLSConfig(feConfMap map[string]interface{}, dcr *dorisv1.DorisCluster) (*mysql.TLSConfig, string) {
+	enableTLS := resource.GetString(feConfMap, resource.ENABLE_TLS_KEY)
+	if enableTLS == "" {
+		return nil, ""
+	}
+
+	caCertFile := resource.GetString(feConfMap, resource.TLS_CA_CERTIFICATE_PATH_KEY)
+	clientCertFile := resource.GetString(feConfMap, resource.TLS_CERTIFICATE_PATH_KEY)
+	clientKeyFile := resource.GetString(feConfMap, resource.TLS_PRIVATE_KEY_PATH_KEY)
+	caFileName := path.Base(caCertFile)
+	clientCertFileName := path.Base(clientCertFile)
+	clientKeyFileName := path.Base(clientKeyFile)
+
+	caCertDir := filepath.Dir(caCertFile)
+	secretName := ""
+	if dcr.Spec.FeSpec != nil {
+		for _, sn := range dcr.Spec.FeSpec.Secrets {
+			if sn.MountPath == caCertDir {
+				secretName = sn.SecretName
+				break
+			}
+		}
+	}
+
+	tlsConfig := &mysql.TLSConfig{
+		CAFileName:         caFileName,
+		ClientCertFileName: clientCertFileName,
+		ClientKeyFileName:  clientKeyFileName,
+	}
+
+	return tlsConfig, secretName
+}
+
 // CheckSharedPVC verifies two points:
 //  1. Whether the SharePVC exists
 //  2. Whether the AccessMode of the SharePVC is ReadWriteMany
@@ -290,7 +333,7 @@ func (d *SubDefaultController) CheckSharedPVC(ctx context.Context, dcr *dorisv1.
 	for _, claim := range dcr.Spec.SharedPersistentVolumeClaims {
 		pvc, err := k8s.GetPVC(ctx, d.K8sclient, claim.PersistentVolumeClaimName, dcr.Namespace)
 		if err != nil || pvc == nil {
-			errMessage := fmt.Sprintf("(PersistentVolumeClaim get failed name: %s, namespace: %s, err: %s), ", claim.PersistentVolumeClaimName, dcr.Namespace, err.Error())
+			errMessage := fmt.Sprintf("(PersistentVolumeClaim get failed name: %s, namespace: %s, err: %#v), ", claim.PersistentVolumeClaimName, dcr.Namespace, err)
 			klog.Errorf(errMessage)
 			d.K8srecorder.Event(dcr, string(EventWarning), string(CheckSharePVC), errMessage)
 			return
@@ -304,50 +347,51 @@ func (d *SubDefaultController) CheckSharedPVC(ctx context.Context, dcr *dorisv1.
 	}
 }
 
-// ClearCommonResources clear common resources all component have, as statefulset, service.
-// response `bool` represents all resource have deleted, if not and delete resource failed return false for next reconcile retry.
+// ClearCommonResources removes only children of this DorisCluster. A previous
+// cleanup attempt may have deleted some of them before it failed.
 func (d *SubDefaultController) ClearCommonResources(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) (bool, error) {
-	//if the doris is not have cn.
-	stName := dorisv1.GenerateComponentStatefulSetName(dcr, componentType)
-	externalServiceName := dorisv1.GenerateExternalServiceName(dcr, componentType)
-	internalServiceName := dorisv1.GenerateInternalCommunicateServiceName(dcr, componentType)
-	if err := k8s.DeleteStatefulset(ctx, d.K8sclient, dcr.Namespace, stName); err != nil && !apierrors.IsNotFound(err) {
-		klog.Errorf("SubDefaultController ClearResources delete statefulset failed, namespace=%s,name=%s, error=%s.", dcr.Namespace, stName, err.Error())
-		return false, err
+	children := []client.Object{
+		&appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateComponentStatefulSetName(dcr, componentType)}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateInternalCommunicateServiceName(dcr, componentType)}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateExternalServiceName(dcr, componentType)}},
 	}
-
-	if err := k8s.DeleteService(ctx, d.K8sclient, dcr.Namespace, internalServiceName); err != nil && !apierrors.IsNotFound(err) {
-		klog.Errorf("SubDefaultController ClearResources delete search service, namespace=%s,name=%s,error=%s.", dcr.Namespace, internalServiceName, err.Error())
-		return false, err
+	for _, child := range children {
+		key := client.ObjectKey{Namespace: dcr.Namespace, Name: child.GetName()}
+		if err := d.K8sclient.Get(ctx, key, child); apierrors.IsNotFound(err) {
+			continue
+		} else if err != nil {
+			return false, err
+		}
+		if err := k8s.ValidateResourceOwner(dcr, child); err != nil {
+			return false, err
+		}
+		// A same-name replacement must survive a stale read.
+		uid := child.GetUID()
+		if err := d.K8sclient.Delete(ctx, child, client.Preconditions{UID: &uid}); err != nil && !apierrors.IsNotFound(err) {
+			return false, fmt.Errorf("delete %T %s: %w", child, key, err)
+		}
 	}
-	if err := k8s.DeleteService(ctx, d.K8sclient, dcr.Namespace, externalServiceName); err != nil && !apierrors.IsNotFound(err) {
-		klog.Errorf("SubDefaultController ClearResources delete external service, namespace=%s, name=%s,error=%s.", dcr.Namespace, externalServiceName, err.Error())
-		return false, err
-	}
-
 	return true, nil
 }
 
-func (d *SubDefaultController) FeAvailable(dcr *dorisv1.DorisCluster) bool {
-	addr, _ := dorisv1.GetConfigFEAddrForAccess(dcr, dorisv1.Component_BE)
-	if addr != "" {
-		return true
+// CheckFEAvailable reports a normal wait until the FE access Service has
+// a ready address. A component with an explicit FE address can start directly.
+func (d *SubDefaultController) CheckFEAvailable(ctx context.Context, dcr *dorisv1.DorisCluster, component dorisv1.ComponentType) error {
+	if addr, _ := dorisv1.GetConfigFEAddrForAccess(dcr, component); addr != "" {
+		return nil
 	}
 
-	//if fe deploy in k8s, should wait fe available
-	//1. wait for fe ok.
-	endpoints := corev1.Endpoints{}
-	if err := d.K8sclient.Get(context.Background(), types.NamespacedName{Namespace: dcr.Namespace, Name: dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE)}, &endpoints); err != nil {
-		klog.Infof("SubDefaultController Sync wait fe service name %s available occur failed %s\n", dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE), err.Error())
-		return false
+	key := client.ObjectKey{Namespace: dcr.Namespace, Name: dorisv1.GenerateExternalServiceName(dcr, dorisv1.Component_FE)}
+	var endpoints corev1.Endpoints
+	if err := d.K8sclient.Get(ctx, key, &endpoints); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("read FE endpoints %s: %w", key, err)
 	}
-
-	for _, sub := range endpoints.Subsets {
-		if len(sub.Addresses) > 0 {
-			return true
+	for _, subset := range endpoints.Subsets {
+		if len(subset.Addresses) > 0 {
+			return nil
 		}
 	}
-	return false
+	return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready address on FE Service %s", key))
 }
 
 // RestrictConditionsEqual adds two StatefulSet,
@@ -359,7 +403,7 @@ func (d *SubDefaultController) RestrictConditionsEqual(nst *appv1.StatefulSet, e
 	//in webhook should intercept the volume spec updated when use statefulset pvc.
 	// TODO: updates to statefulset spec for fields other than 'replicas', 'template', 'updateStrategy', 'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden
 	//if create est vct is empty, should not assign to new st.
-	if len(est.Spec.VolumeClaimTemplates) !=0 {
+	if len(est.Spec.VolumeClaimTemplates) != 0 {
 		nst.Spec.VolumeClaimTemplates = est.Spec.VolumeClaimTemplates
 	}
 }
@@ -508,6 +552,7 @@ func (d *SubDefaultController) patchPVCs(ctx context.Context, dcr *dorisv1.Doris
 	baseOrdinal := len(pvcs)
 	for ; baseOrdinal < int(replicas); baseOrdinal++ {
 		pvc := resource.BuildPVC(volume, selector, dcr.Namespace, stsName, strconv.Itoa(baseOrdinal))
+		pvc.Annotations[resource.PVCCreatedForCluster] = string(dcr.UID)
 		if err := d.K8sclient.Create(ctx, &pvc); err != nil && !apierrors.IsAlreadyExists(err) {
 			d.K8srecorder.Event(dcr, string(EventWarning), PVCCreateFailed, err.Error())
 			klog.Errorf("SubDefaultController namespace %s name %s create pvc %s failed, %s.", dcr.Namespace, dcr.Name, pvc.Name, err.Error())
@@ -555,7 +600,7 @@ func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Co
 
 	dorisPersistentVolumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
 	if err != nil {
-		d.K8srecorder.Event(dcr, string(EventWarning), PVCExplainFailed, fmt.Sprintf("listAndDeletePersistentVolumeClaim %s GetFinalPersistentVolumes failed：%s", componentType, err.Error()))
+		d.K8srecorder.Event(dcr, string(EventWarning), PVCExplainFailed, fmt.Sprintf("listAndDeletePersistentVolumeClaim %s GetFinalPersistentVolumes failed: %s", componentType, err.Error()))
 		return err
 	}
 
@@ -716,7 +761,10 @@ func (d *SubDefaultController) CompareConfigmapAndTriggerRestart(dcr *dorisv1.Do
 
 	// configmap changed , restart sts
 	if oldStatus.ComponentCondition.Phase == dorisv1.Available {
-		klog.Infof("CompareConfigmapAndTriggerRestart TriggerRestart %s for CRD %s , namespace: %s", componentType, dcr.Namespace, dcr.Namespace)
+		klog.Infof("CompareConfigmapAndTriggerRestart TriggerRestart %s for CRD %s , namespace: %s", componentType, dcr.Name, dcr.Namespace)
+		if dcr.Annotations == nil {
+			dcr.Annotations = make(map[string]string)
+		}
 		dcr.Annotations[dorisv1.GetRestartAnnotationKey(componentType)] = time.Now().Format(time.RFC3339)
 		status := dcr.GetComponentStatus(componentType)
 		status.ComponentCondition.Phase = dorisv1.Restarting

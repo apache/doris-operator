@@ -21,7 +21,6 @@ import (
 	"context"
 	"fmt"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/utils/pointer"
 	"strconv"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
@@ -29,7 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) corev1.PodTemplateSpec {
+func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_BE)
 	//if enable fe affinity, should not add fe antiAffinity and set the weight of affinity less than be antiAffinity.
 	if dcr.Spec.BeSpec.EnableFeAffinity == true {
@@ -38,23 +37,19 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 		be.addFeAntiAffinity(&podTemplateSpec)
 	}
 
-	be.addTerminationGracePeriodSeconds(dcr, &podTemplateSpec)
+	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
 	beContainer := be.beContainer(dcr)
 	containers = append(containers, beContainer)
 
-	if dcr.Spec.BeSpec.EnableWorkloadGroup {
-		if dcr.Spec.BeSpec.ContainerSecurityContext == nil {
-			dcr.Spec.BeSpec.ContainerSecurityContext = &corev1.SecurityContext{}
-		}
-		dcr.Spec.BeSpec.ContainerSecurityContext.Privileged = pointer.Bool(true)
-	}
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.BeSpec.ContainerSecurityContext)
 
 	podTemplateSpec.Spec.Containers = containers
-	return podTemplateSpec
+	return podTemplateSpec, nil
 }
 
 // @Notice, the logic is error, should use MatchExpressions not matchLabels, the label used for select nodes, and the key:value "kubernetes.io/hostname=fe" is not exist in default k8s without assign to node by manual.
@@ -151,15 +146,4 @@ func (be *Controller) beContainer(dcr *v1.DorisCluster) corev1.Container {
 	}
 
 	return c
-}
-
-// Only configure the TerminationGracePeriodSeconds when grace_shutdown_wait_seconds configured in be.conf
-func (be *Controller) addTerminationGracePeriodSeconds(dcr *v1.DorisCluster, tplSpec *corev1.PodTemplateSpec) {
-	config, _ := be.GetConfig(context.Background(), &dcr.Spec.BeSpec.ConfigMapInfo, dcr.Namespace, v1.Component_BE)
-	seconds := resource.GetTerminationGracePeriodSeconds(config)
-	if seconds > 0 {
-		tplSpec.Spec.TerminationGracePeriodSeconds = &seconds
-		return
-	}
-	return
 }

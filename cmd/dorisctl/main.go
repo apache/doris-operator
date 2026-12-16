@@ -17,20 +17,29 @@
 package main
 
 import (
+	"context"
 	"fmt"
-	"github.com/apache/doris-operator/cmd/dorisctl/root_command"
 	"os"
+	"os/signal"
+	"syscall"
+
+	"github.com/apache/doris-operator/cmd/dorisctl/root_command"
 )
 
-func main() {
+// Set by the release build.
+var VERSION = "dev"
+var COMMIT = "unknown"
 
+func main() {
 	cmd, err := root_command.NewDorisctlCommand(os.Stdout)
 	if err != nil {
-		fmt.Println("new dorisctl failed," + err.Error())
+		fmt.Fprintln(os.Stderr, "new dorisctl failed, "+err.Error())
 		os.Exit(1)
 	}
-	if err := cmd.Execute(); err != nil {
-		fmt.Println("command execute failed, " + err.Error())
+	cmd.Version = VERSION + " (" + COMMIT + ")"
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := cmd.ExecuteContext(ctx); err != nil {
 		os.Exit(1)
 	}
 }

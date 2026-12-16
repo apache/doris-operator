@@ -19,10 +19,15 @@ package cn
 
 import (
 	"context"
+	"fmt"
+	"time"
+
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -31,7 +36,6 @@ import (
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	"time"
 )
 
 type Controller struct {
@@ -63,8 +67,16 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 		return nil
 	}
 
-	if !cn.FeAvailable(dcr) {
-		return nil
+	var oldStatus dorisv1.ComponentStatus
+	if dcr.Status.CnStatus != nil {
+		oldStatus = *(dcr.Status.CnStatus.ComponentStatus.DeepCopy())
+	}
+	if err := cn.CheckFEAvailable(ctx, dcr, dorisv1.Component_CN); err != nil {
+		return err
+	}
+
+	if dcr.Spec.EnableRestartWhenConfigChange {
+		cn.CompareConfigmapAndTriggerRestart(dcr, oldStatus, dorisv1.Component_CN)
 	}
 
 	cnSpec := dcr.Spec.CnSpec
@@ -75,6 +87,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 		return err
 	}
 	cn.CheckConfigMountPath(dcr, dorisv1.Component_CN)
+	sub_controller.CheckCNNodeRole(cn.K8srecorder, dcr, config)
 	cn.CheckSecretMountPath(dcr, dorisv1.Component_CN)
 	cn.CheckSecretExist(ctx, dcr, dorisv1.Component_CN)
 	svc := resource.BuildExternalService(dcr, dorisv1.Component_CN, config)
@@ -91,13 +104,25 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 			svc.Name, svc.Namespace, dcr.Name, err.Error())
 		return err
 	}
-	cnStatefulSet := cn.buildCnStatefulSet(dcr, config)
+	// cn rolling restart, same checks as be: phase is Available and the restart time is useful.
+	if oldStatus.ComponentCondition.Phase == dorisv1.Available && cn.CheckRestartTimeAndInject(dcr, dorisv1.Component_CN) {
+		dcr.Status.CnStatus.ComponentCondition.Phase = dorisv1.Restarting
+	}
+
+	cnStatefulSet, err := cn.RenderStatefulSet(ctx, dcr, config)
+	if err != nil {
+		return err
+	}
+	sub_controller.CheckSystemInitialization(cn.K8srecorder, dcr, cnStatefulSet, true)
+	if err := runtimeuser.AdmitHelper(ctx, cn.K8sclient, cn.K8srecorder, dcr, cnStatefulSet); err != nil {
+		return err
+	}
 	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {
 		klog.Infof("cn controller sync preparing resource for reconciling namespace %s name %s!", dcr.Namespace, dcr.Name)
 		return nil
 	}
 
-	if err = cn.applyStatefulSet(ctx, &cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
+	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
 		klog.Errorf("cn controller sync statefulset name=%s, namespace=%s,failed. message=%s.",
 			cnStatefulSet.Name, cnStatefulSet.Namespace, err.Error())
 		return err
@@ -105,7 +130,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 
 	//create autoscaler.
 	if cnSpec.AutoScalingPolicy != nil {
-		err = cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, &cnStatefulSet, dcr)
+		err = cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, cnStatefulSet, dcr)
 	}
 
 	return nil
@@ -136,6 +161,7 @@ func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error
 		}
 	}
 
+	cs.CoreConfigMapHashValue = cn.BuildCoreConfigmapStatusHash(context.Background(), cluster, dorisv1.Component_CN)
 	cluster.Status.CnStatus = cs
 
 	// start autoscaler, the replicas should get from statefulset, statefulset's replicas will update by autoscaler when not set.
@@ -160,15 +186,24 @@ func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSe
 		klog.Errorf("CnController Sync create statefulset name=%s, namespace=%s error=%s", st.Name, st.Namespace, err.Error())
 		return err
 	}
+	if err := k8s.ValidateResourceOwnership(st, &est); err != nil {
+		return err
+	}
 	//if the spec is changed, update the status of cn on src.
-	var excludeReplica bool
-	//if replicas =0 and not the first time, exclude the hash for autoscaler
-	if st.Spec.Replicas == nil && !autoscaler {
-		excludeReplica = true
+	excludeReplica := autoscaler || st.Spec.Replicas == nil
+	if excludeReplica {
+		st.Spec.Replicas = est.Spec.Replicas
 	}
 
 	//the statefulset equal should exclude pvc. pvc not allowed update when use statefulset manage, when use `operator` mode for management that pvc not allow updated in statetfulset spec.
 	cn.RestrictConditionsEqual(st, &est)
+	// Update replaces the template, so keep the last restart or the next pass rolls the pods again.
+	if restartedAt, ok := est.Spec.Template.Annotations[dorisv1.CNRestartAt]; ok && st.Spec.Template.Annotations[dorisv1.CNRestartAt] == "" {
+		if st.Spec.Template.Annotations == nil {
+			st.Spec.Template.Annotations = map[string]string{}
+		}
+		st.Spec.Template.Annotations[dorisv1.CNRestartAt] = restartedAt
+	}
 	if !resource.StatefulSetDeepEqual(st, &est, excludeReplica) {
 		//if the replicas not zero, represent user have cancel autoscaler.
 		if st.Spec.Replicas != nil {
@@ -216,28 +251,27 @@ func (cn *Controller) deployAutoScaler(ctx context.Context, policy dorisv1.AutoS
 }
 
 func (cn *Controller) ClearResources(ctx context.Context, dcr *dorisv1.DorisCluster) (bool, error) {
-	cnStatus := dcr.Status.CnStatus
-	if cnStatus == nil {
-		klog.Info("Doris cluster is not have cn")
+	if dcr.Status.CnStatus == nil {
 		return true, nil
 	}
-
 	// clear autoscaler when autoscaler config deleted or the doriscluster deleted.
-	if dcr.Spec.CnSpec.AutoScalingPolicy == nil || !dcr.DeletionTimestamp.IsZero() {
+	// guard the dereference, only calls ClearResources when CnSpec is nil.
+	if dcr.Spec.CnSpec == nil || dcr.Spec.CnSpec.AutoScalingPolicy == nil || !dcr.DeletionTimestamp.IsZero() {
 		if err := cn.DeleteAutoscaler(ctx, dcr); err != nil {
 			cn.K8srecorder.Eventf(dcr, string(sub_controller.EventWarning), sub_controller.AutoScalerDeleteFailed, "cn autoscaler deleted failed."+err.Error())
+			return false, err
 		}
 	}
 
 	if dcr.Spec.CnSpec == nil {
-		cn.ClearCommonResources(ctx, dcr, dorisv1.Component_CN)
+		return cn.ClearCommonResources(ctx, dcr, dorisv1.Component_CN)
 	}
 
 	return true, nil
 }
 
 func (cn *Controller) DeleteAutoscaler(ctx context.Context, dcr *dorisv1.DorisCluster) error {
-	if dcr.Status.CnStatus == nil || dcr.Status.CnStatus.HorizontalScaler == nil {
+	if dcr.Status.CnStatus == nil || dcr.Status.CnStatus.HorizontalScaler == nil || dcr.Status.CnStatus.HorizontalScaler.Name == "" {
 		return nil
 	}
 
@@ -248,7 +282,7 @@ func (cn *Controller) DeleteAutoscaler(ctx context.Context, dcr *dorisv1.DorisCl
 		return err
 	}
 
-	dcr.Status.CnStatus.HorizontalScaler = &dorisv1.HorizontalScaler{}
+	dcr.Status.CnStatus.HorizontalScaler = nil
 	return nil
 }
 
@@ -276,4 +310,22 @@ func (cn *Controller) getFeConfig(ctx context.Context, configMapInfo *dorisv1.Co
 	}
 	res, resolveErr := resource.ResolveConfigMaps(configMaps, dorisv1.Component_FE)
 	return res, utils.MergeError(err, resolveErr)
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
+	cnSpec := dcr.Spec.CnSpec
+	cnStatefulSet, err := cn.buildCnStatefulSet(dcr, config)
+	if err != nil {
+		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.cnSpec: %w", err))
+	}
+	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
+		WorkloadGroup: cnSpec.EnableWorkloadGroup, Config: config}
+	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
+		return nil, fmt.Errorf("spec.cnSpec: %w", err)
+	}
+	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.WorkloadGroup); err != nil {
+		return nil, err
+	}
+	return &cnStatefulSet, nil
 }

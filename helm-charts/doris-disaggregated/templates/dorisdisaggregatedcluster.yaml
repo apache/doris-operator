@@ -24,12 +24,28 @@ metadata:
   {{- .Values.Labels | nindent 4 }}
   {{- end }}
 spec:
+  {{- if ne .Values.runtimeConfigPersistence nil }}
+  runtimeConfigPersistence:
+    {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}
+  {{- end }}
   {{- if .Values.adminUser }}
   adminUser:
     name: {{ .Values.adminUser.name }}
     password: {{ .Values.adminUser.password }}
   {{- end }}
   metaService:
+    {{- if ne (.Values.msSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.msSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- with .Values.msSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.msSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     image: {{ .Values.msSpec.image.repository }}:{{ .Values.msSpec.image.tag }}
     {{- if .Values.msSpec.imagePullSecrets }}
     imagePullSecrets:
@@ -50,11 +66,20 @@ spec:
     {{- if .Values.msSpec.resources }}
     {{- toYaml .Values.msSpec.resources | nindent 4 }}
     {{- end }}
-    {{- if .Values.msSpec.nodeSelector }}
-    nodeSelector:
-    {{- toYaml .Values.msSpec.nodeSelector | nindent 6 }}
-    {{- end }}
+    {{- include "doris-disaggregated.podFields" .Values.msSpec }}
   feSpec:
+    {{- if ne (.Values.feSpec.volumePermissionMigration) nil }}
+    volumePermissionMigration:
+      {{- toYaml .Values.feSpec.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- with .Values.feSpec.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with .Values.feSpec.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     replicas: {{ .Values.feSpec.replicas }}
     electionNumber: {{ include "fe.electionnumber" . }}
     image: {{ .Values.feSpec.image.repository }}:{{ .Values.feSpec.image.tag }}
@@ -77,25 +102,61 @@ spec:
     persistentVolumes:
     {{- toYaml .Values.feSpec.persistentVolumes | nindent 4 }}
     {{- end }}
+    {{- include "doris-disaggregated.podFields" .Values.feSpec }}
   computeGroups:
   {{- $originalContext := . -}}
   {{- range $index, $cgName := .Values.computeGroupNames }}
   - uniqueId: {{ $cgName }}
-    replicas: {{ $originalContext.Values.computeSpec.replicas }}
-    image: {{ $originalContext.Values.computeSpec.image.repository }}:{{ $originalContext.Values.computeSpec.image.tag }}
-    {{- if $originalContext.Values.computeSpec.imagePullSecrets }}
-    imagePullSecrets:
-    {{- toYaml $originalContext.Values.computeSpec.imagePullSecrets | nindent 6 }}
+    {{- $groupOverride := index ($originalContext.Values.computeGroupOverrides | default dict) $cgName | default dict }}
+    {{- $compute := deepCopy $originalContext.Values.computeSpec }}
+    {{- /* Remove inherited fields before merging so an override can replace or clear the whole value. */}}
+    {{- range $key := list "volumePermissionMigration" "securityContext" "containerSecurityContext" "labels" "nodeSelector" "tolerations" "affinity" }}
+      {{- if hasKey $groupOverride $key }}
+        {{- $_ := unset $compute $key }}
+      {{- end }}
     {{- end }}
-    {{- if $originalContext.Values.computeSpec.resources }}
-    {{- toYaml $originalContext.Values.computeSpec.resources | nindent 4 }}
+    {{- $_ := mergeOverwrite $compute $groupOverride }}
+    {{- if ne $compute.volumePermissionMigration nil }}
+    volumePermissionMigration:
+      {{- toYaml $compute.volumePermissionMigration | nindent 6 }}
+    {{- end }}
+    {{- with $compute.securityContext }}
+    securityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- with $compute.containerSecurityContext }}
+    containerSecurityContext:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    {{- if hasKey $compute "skipDefaultSystemInit" }}
+    skipDefaultSystemInit: {{ $compute.skipDefaultSystemInit }}
+    {{- end }}
+    {{- if and (hasKey $compute "systemInitMode") (ne $compute.systemInitMode nil) }}
+    systemInitMode: {{ $compute.systemInitMode | quote }}
+    {{- end }}
+    {{- if hasKey $compute "enableWorkloadGroup" }}
+    enableWorkloadGroup: {{ $compute.enableWorkloadGroup }}
+    {{- end }}
+    {{- with $compute.env }}
+    envVars:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
+    replicas: {{ $compute.replicas }}
+    image: {{ $compute.image.repository }}:{{ $compute.image.tag }}
+    {{- if $compute.imagePullSecrets }}
+    imagePullSecrets:
+    {{- toYaml $compute.imagePullSecrets | nindent 6 }}
+    {{- end }}
+    {{- if $compute.resources }}
+    {{- toYaml $compute.resources | nindent 4 }}
     {{- end }}
     configMaps:
     - name: {{ include "be.configmap.name" . }}
       mountPath: {{ include "be.configmap.mountpath" . }}
-    logNotStore: {{ $originalContext.Values.computeSpec.logNotStore }}
-    {{- if $originalContext.Values.computeSpec.persistentVolumes }}
+    logNotStore: {{ $compute.logNotStore }}
+    {{- if $compute.persistentVolumes }}
     persistentVolumes:
-    {{- toYaml $originalContext.Values.computeSpec.persistentVolumes | nindent 4 }}
+    {{- toYaml $compute.persistentVolumes | nindent 4 }}
     {{- end }}
+    {{- include "doris-disaggregated.podFields" $compute }}
   {{- end }}

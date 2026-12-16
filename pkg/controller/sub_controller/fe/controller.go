@@ -20,8 +20,11 @@ package fe
 import (
 	"context"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/tools/record"
@@ -34,10 +37,15 @@ type Controller struct {
 }
 
 func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisCluster) (bool, error) {
-	//if the doris is not have fe.
+	// A cluster using an external FE may never have had managed FE resources.
 	if cluster.Status.FEStatus == nil {
 		return true, nil
 	}
+
+	if cluster.Spec.FeSpec == nil {
+		return fc.ClearCommonResources(ctx, cluster, v1.Component_FE)
+	}
+
 	if err := fc.RecycleResources(ctx, cluster, v1.Component_FE); err != nil {
 		klog.Errorf("fe ClearResources recycle pvc resource for reconciling namespace %s name %s!", cluster.Namespace, cluster.Name)
 		return false, err
@@ -51,7 +59,7 @@ func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisClust
 }
 
 func (fc *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
-	//if spec is not exist, status is empty. but before clear status we must clear all resource about be used by ClearResources.
+	// ClearResources has already removed the managed FE workload and Services.
 	if cluster.Spec.FeSpec == nil {
 		cluster.Status.FEStatus = nil
 		return nil
@@ -120,6 +128,19 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 		return err
 	}
 
+	// Keep Service repair active while an FE image change waits for BE.
+	if err := sub_controller.CheckFrontendUpgrade(ctx, fc.K8sclient, cluster); err != nil {
+		if sub_controller.IsBackendUpgradePending(err) {
+			fc.K8srecorder.Event(cluster, string(sub_controller.EventNormal), sub_controller.WaitBackendUpgrade, err.Error())
+		}
+		return err
+	}
+
+	st, err := fc.RenderStatefulSet(ctx, cluster, config)
+	if err != nil {
+		return err
+	}
+	sub_controller.CheckSystemInitialization(fc.K8srecorder, cluster, st, false)
 	if !fc.PrepareReconcileResources(ctx, cluster, v1.Component_FE) {
 		klog.Infof("fe controller sync preparing resource for reconciling namespace %s name %s!", cluster.Namespace, cluster.Name)
 		return nil
@@ -129,8 +150,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 		return err
 	}
 
-	st := fc.buildFEStatefulSet(cluster, config)
-	if err = k8s.ApplyStatefulSet(ctx, fc.K8sclient, &st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {
+	if err = k8s.ApplyStatefulSet(ctx, fc.K8sclient, st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {
 		fc.RestrictConditionsEqual(new, old)
 		return resource.StatefulSetDeepEqual(new, old, false)
 	}); err != nil {
@@ -140,4 +160,19 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 	}
 
 	return nil
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
+	st := fc.buildFEStatefulSet(cluster, config)
+	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
+		return nil, err
+	}
+	if err := feheap.Prepare(cluster, &st); err != nil {
+		return nil, err
+	}
+	if err := runtimeconfig.Prepare(ctx, fc.K8sclient, fc.K8srecorder, cluster, &st, config); err != nil {
+		return nil, err
+	}
+	return &st, nil
 }

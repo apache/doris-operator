@@ -5,6 +5,7 @@ English | [中文](how_to_use_cn.md)
 [how to use](./operation/doris_usage.md)  
 [persistent volume](./operation/persistent_volume.md)  
 [Debug for Crash](./operation/doris_debug_crashloopbackoff.md)  
+[delete a cluster](./operation/delete_cluster.md)  
 
 ## multi Deployment
 [affinity](./operation/affinity.md)  

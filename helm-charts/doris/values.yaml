@@ -34,7 +34,13 @@ dorisCluster:
   adminUser: {}
   # name: root
   # password: "12345"
-  # use authSecret can encrypt and save passwords, recommend this method
+  # Option 1: Reference an existing secret
+  # Use this when you have created a secret outside of this Helm chart
+  # Example: kubectl create secret generic doris-auth --type=kubernetes.io/basic-auth --from-literal=username=root --from-literal=password='your-password'
+  authSecretName: ""
+  # Example: authSecretName: "doris-auth"
+  
+  # Option 2: use authSecret can encrypt and save passwords
   # 1. run shell:  echo -n '{your_password}' | base64    to get password base64 string
   # 2. run shell:  echo -n '{your_user}' | base64        to get user base64 string
   # 3. Fill the encrypted string into the corresponding position
@@ -43,7 +49,13 @@ dorisCluster:
   # username: cm9vdA==
   # password: dDBwLVNlY3JldA==
 
+# Optional cluster policy field. Leave null to use the Operator default.
+runtimeConfigPersistence: null
+
 feSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
   # annotations for fe pods and service
   annotations: {}
   replicas: 3
@@ -196,6 +208,13 @@ feSpec:
   # - ip: "127.0.0.2"
   #   hostnames:
   #   - "hostname2"
+  
+  # secrets allows mounting Kubernetes secrets into the pods
+  # Each secret must have a secretName (name of the secret in Kubernetes) and optionally a mountPath
+  secrets: []
+  # - secretName: my-secret
+  #   mountPath: /etc/doris
+  
   persistentVolumeClaim: {}
     # meta volume, mountPath is /opt/apache-doris/fe/doris-meta
     # metaPersistentVolume:
@@ -210,8 +229,17 @@ feSpec:
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
     # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+  serviceAccount: ""
 
 beSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
+  # Workload Group CPU control. A root BE runs privileged. A non-root BE gets the
+  # privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
+  enableWorkloadGroup: false
   # annotations for be pods and service
   annotations: {}
   replicas: 3
@@ -363,6 +391,13 @@ beSpec:
   # - ip: "127.0.0.2"
   #   hostnames:
   #   - "hostname2"
+  
+  # secrets allows mounting Kubernetes secrets into the pods
+  # Each secret must have a secretName (name of the secret in Kubernetes) and optionally a mountPath
+  secrets: []
+  # - secretName: my-secret
+  #   mountPath: /etc/doris
+  
   persistentVolumeClaim: {}
     # data volume, mountPath is /opt/apache-doris/be/storage
     # dataPersistentVolume:
@@ -377,8 +412,13 @@ beSpec:
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
     # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+  serviceAccount: ""
 
 cnSpec:
+  # volumePermissionMigration: {mode: VerifyOnly}
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
+  # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
+  # enableWorkloadGroup: true  # Workload Group CPU control, as described for beSpec.
   # annotations for cn pods and service
   annotations: {}
   replicas: 3
@@ -419,6 +459,7 @@ cnSpec:
     #   heartbeat_service_port = 9050
     #   brpc_port = 8060
     #   storage_root_path = /data/doris/be/storage
+    #   # without be_node_role=computation, cn registers as a mixed node that can store tablets
     #   be_node_role=computation
     # Other config files can also be specified here
     # hdfs-site.xml: |
@@ -531,6 +572,13 @@ cnSpec:
   # - ip: "127.0.0.2"
   #   hostnames:
   #   - "hostname2"
+  
+  # secrets allows mounting Kubernetes secrets into the pods
+  # Each secret must have a secretName (name of the secret in Kubernetes) and optionally a mountPath
+  secrets: []
+  # - secretName: my-secret
+  #   mountPath: /etc/doris
+  
   persistentVolumeClaim: {}
     # data volume, mountPath is /opt/apache-doris/be/storage
     # dataPersistentVolume:
@@ -545,6 +593,7 @@ cnSpec:
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
     # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
+  serviceAccount: ""
   # specific cn auto scale policy
   autoScalingPolicy:
     enable: true
@@ -692,6 +741,13 @@ brokerSpec:
   # - ip: "127.0.0.2"
   #   hostnames:
   #   - "hostname2"
+  
+  # secrets allows mounting Kubernetes secrets into the pods
+  # Each secret must have a secretName (name of the secret in Kubernetes) and optionally a mountPath
+  secrets: []
+  # - secretName: my-secret
+  #   mountPath: /etc/doris
+  
   persistentVolumeClaim: {}
     # logs volume, mountPath is /opt/apache-doris/apache_hdfs_broker/log
     # logsPersistentVolume:
@@ -701,5 +757,4 @@ brokerSpec:
   systemInitialization: {}
     # initImage: "selectdb/alpine:latest"
     # command: [ "/sbin/sysctl", "-w", "vm.max_map_count=2000000" ]
-
-
+  serviceAccount: ""
