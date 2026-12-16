@@ -25,7 +25,11 @@ import (
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	dcgs "github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/computegroups"
 	dfe "github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/disaggregated_fe"
@@ -33,6 +37,7 @@ import (
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -56,17 +61,19 @@ var (
 	disaggregatedClusterController = "disaggregatedClusterController"
 )
 
+// +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;delete
+// +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
+// +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=create;get;list;watch;patch;update;delete
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 type DisaggregatedClusterReconciler struct {
 	client.Client
 	Recorder record.EventRecorder
 	Scheme   *runtime.Scheme
 	Scs      map[string]sc.DisaggregatedSubController
-	//record configmap response instance. key: configMap namespacedName, value: DorisDisaggregatedCluster namespacedName
-	//wcms map[string]string
+	held     heldStates
 }
 
 func (dc *DisaggregatedClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
-	//wcms := make(map[string]string)
 	scs := make(map[string]sc.DisaggregatedSubController)
 	msc := metaservice.New(mgr)
 	scs[msc.GetControllerName()] = msc
@@ -78,9 +85,8 @@ func (dc *DisaggregatedClusterReconciler) Init(mgr ctrl.Manager, options *Option
 
 	if err := (&DisaggregatedClusterReconciler{
 		Client:   mgr.GetClient(),
-		Recorder: mgr.GetEventRecorderFor(disaggregatedClusterController),
+		Recorder: k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedClusterController)),
 		Scs:      scs,
-		//wcms:     wcms,
 	}).SetupWithManager(mgr); err != nil {
 		klog.Error(err, "unable to create controller ", "disaggregatedClusterReconciler")
 		os.Exit(1)
@@ -97,7 +103,7 @@ func (dc *DisaggregatedClusterReconciler) Init(mgr ctrl.Manager, options *Option
 func (dc *DisaggregatedClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	builder := dc.resourceBuilder(ctrl.NewControllerManagedBy(mgr))
 	builder = dc.watchPodBuilder(builder)
-	//builder = dc.watchConfigMapBuilder(builder)
+	builder = dc.watchFDBConfigMapBuilder(builder)
 	return builder.Complete(dc)
 }
 
@@ -146,46 +152,71 @@ func (dc *DisaggregatedClusterReconciler) watchPodBuilder(builder *ctrl.Builder)
 		mapFn, controller_builder.WithPredicates(p))
 }
 
-//func (dc *DisaggregatedClusterReconciler) watchConfigMapBuilder(builder *ctrl.Builder) *ctrl.Builder {
-//	mapFn := handler.EnqueueRequestsFromMapFunc(
-//		func(a client.Object) []reconcile.Request {
-//			namespace := a.GetNamespace()
-//			name := a.GetName()
-//			cmnn := types.NamespacedName{Namespace: namespace, Name: name}
-//			cmnnStr := cmnn.String()
-//			if ddc, ok := dc.wcms[cmnnStr]; ok {
-//				nna := strings.Split(ddc, "/")
-//				// not run only for code standard
-//				if len(nna) != 2 {
-//					return nil
-//				}
-//
-//				return []reconcile.Request{{NamespacedName: types.NamespacedName{
-//					Namespace: nna[0],
-//					Name:      nna[1],
-//				}}}
-//			}
-//			return nil
-//		})
-//
-//	p := predicate.Funcs{
-//		UpdateFunc: func(u event.UpdateEvent) bool {
-//			ns := u.ObjectNew.GetNamespace()
-//			name := u.ObjectNew.GetName()
-//			nsn := ns + "/" + name
-//			_, ok := dc.wcms[nsn]
-//			return ok
-//		},
-//	}
-//
-//	return builder.Watches(&source.Kind{Type: &corev1.ConfigMap{}},
-//		mapFn, controller_builder.WithPredicates(p))
-//}
+func (dc *DisaggregatedClusterReconciler) watchFDBConfigMapBuilder(builder *ctrl.Builder) *ctrl.Builder {
+	mapFn := handler.EnqueueRequestsFromMapFunc(dc.mapFDBConfigMapToDDCs)
+	return builder.Watches(&corev1.ConfigMap{}, mapFn, controller_builder.WithPredicates(fdbConfigMapPredicate()))
+}
+
+func fdbConfigMapPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(e event.CreateEvent) bool {
+			_, ok := fdbClusterFile(e.Object)
+			return ok
+		},
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			oldValue, oldOK := fdbClusterFile(e.ObjectOld)
+			newValue, newOK := fdbClusterFile(e.ObjectNew)
+			return oldOK != newOK || oldValue != newValue
+		},
+		DeleteFunc: func(e event.DeleteEvent) bool {
+			_, ok := fdbClusterFile(e.Object)
+			return ok
+		},
+		GenericFunc: func(event.GenericEvent) bool {
+			return false
+		},
+	}
+}
+
+func (dc *DisaggregatedClusterReconciler) mapFDBConfigMapToDDCs(ctx context.Context, obj client.Object) []reconcile.Request {
+	var ddcList dv1.DorisDisaggregatedClusterList
+	if err := dc.List(ctx, &ddcList); err != nil {
+		klog.Errorf("list DorisDisaggregatedClusters for FDB ConfigMap %s/%s failed: %s", obj.GetNamespace(), obj.GetName(), err.Error())
+		return nil
+	}
+
+	requests := make([]reconcile.Request, 0)
+	for i := range ddcList.Items {
+		ddc := &ddcList.Items[i]
+		if ddc.Spec.MetaService.FDB.Address != "" {
+			continue
+		}
+		ref := ddc.Spec.MetaService.FDB.ConfigMapNamespaceName
+		if ref.Namespace == obj.GetNamespace() && ref.Name == obj.GetName() {
+			requests = append(requests, reconcile.Request{NamespacedName: types.NamespacedName{
+				Namespace: ddc.Namespace,
+				Name:      ddc.Name,
+			}})
+		}
+	}
+
+	return requests
+}
+
+func fdbClusterFile(obj client.Object) (string, bool) {
+	cm, ok := obj.(*corev1.ConfigMap)
+	if !ok {
+		return "", false
+	}
+	value, ok := cm.Data[metaservice.FDBClusterFileKey]
+	return value, ok
+}
 
 func (dc *DisaggregatedClusterReconciler) resourceBuilder(builder *ctrl.Builder) *ctrl.Builder {
 	return builder.For(&dv1.DorisDisaggregatedCluster{}).
-		Owns(&appv1.StatefulSet{}).
-		Owns(&corev1.Service{})
+		Owns(&appv1.StatefulSet{}, controller_builder.MatchEveryOwner).
+		Owns(&corev1.Pod{}, controller_builder.MatchEveryOwner).
+		Owns(&corev1.Service{}, controller_builder.MatchEveryOwner)
 }
 
 // Reconcile steps:
@@ -200,23 +231,48 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		klog.Warningf("disaggreatedClusterReconciler not find resource DorisDisaggregatedCluster namespaceName %s", req.NamespacedName)
 		return ctrl.Result{}, nil
 	}
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if err := feheap.EnsurePolicy(ctx, dc.Client, &ddc); err != nil {
+		return dc.stop(ctx, &ddc, []componentResult{{err: err}})
+	}
+
+	if err := runtimeconfig.EnsurePolicy(ctx, dc.Client, &ddc); err != nil {
+		return dc.stop(ctx, &ddc, []componentResult{{err: runtimeConfigError(err)}})
+	}
+
 	hv := hash.HashObject(ddc.Spec)
 
 	var res ctrl.Result
 	var msg string
-	reconRes, reconErr := dc.reconcileSub(ctx, &ddc)
+	results, reconRes, reconErr := dc.reconcileSub(ctx, &ddc)
+	// A probe's name includes the cluster generation, so the Operator never
+	// reads the probes of earlier generations again.
+	if err := runtimeuser.DeleteSupersededProbes(ctx, dc.Client, &ddc); err != nil {
+		klog.Infof("disaggregatedClusterReconciler namespace=%s name=%s: %s", ddc.Namespace, ddc.Name, err.Error())
+	}
 	if reconErr != nil {
 		msg = msg + reconErr.Error()
 	}
 	if !reconRes.IsZero() {
 		res = reconRes
 	}
+	reconciled, heldRequeue := dc.held.report(&ddc, dc.Recorder, results)
+	migration := dc.held.migrationCondition(ctx, dc.Client, dc.Recorder, &ddc, ddc.Status.Conditions, disaggregatedMigrationTargets(&ddc))
 
 	// clear unused resources.
-	clearRes, clearErr := dc.clearUnusedResources(ctx, &ddc)
+	var clearRes ctrl.Result
+	var clearErr error
+	// While a component waits or is blocked, the cleanup waits, as after a failure.
+	if reconErr == nil && len(unfinishedComponents(results)) == 0 {
+		clearRes, clearErr = dc.clearUnusedResources(ctx, &ddc)
+	}
 	if clearErr != nil {
 		msg = msg + clearErr.Error()
+		reconciled = failedCondition(reconciled, clearErr, ddc.Generation)
 	}
+	setConditions(&ddc.Status.Conditions, reconciled, migration)
 
 	if !clearRes.IsZero() {
 		res = clearRes
@@ -244,19 +300,34 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 	if !disRes.IsZero() {
 		res = disRes
 	}
+	if reconRes.RequeueAfter > 0 {
+		res = reconRes
+	}
 
 	if msg != "" {
 		return res, errors.New(msg)
+	}
+	res = requeueSoonest(res, heldRequeue)
+	// A namespace-scoped cache cannot watch external ConfigMaps. Revisit
+	// cross-namespace FDB references even while healthy so connection changes
+	// propagate without requiring list/watch permissions outside our scope.
+	ref := ddc.Spec.MetaService.FDB.ConfigMapNamespaceName
+	if res.IsZero() && ddc.Spec.MetaService.FDB.Address == "" &&
+		ref.Name != "" && ref.Namespace != "" && ref.Namespace != ddc.Namespace {
+		res.RequeueAfter = time.Minute
 	}
 	return res, nil
 }
 
 func (dc *DisaggregatedClusterReconciler) clearUnusedResources(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) (ctrl.Result, error) {
+	var errs []error
 	for _, subC := range dc.Scs {
-		subC.ClearResources(ctx, ddc)
+		if _, err := subC.ClearResources(ctx, ddc); err != nil {
+			errs = append(errs, fmt.Errorf("%s cleanup: %w", subC.GetControllerName(), err))
+		}
 	}
 
-	return ctrl.Result{}, nil
+	return ctrl.Result{}, errors.Join(errs...)
 }
 
 func (dc *DisaggregatedClusterReconciler) reorganizeStatus(ddc *dv1.DorisDisaggregatedCluster) (ctrl.Result, error) {
@@ -271,9 +342,9 @@ func (dc *DisaggregatedClusterReconciler) reorganizeStatus(ddc *dv1.DorisDisaggr
 
 	ddc.Status.ObservedGeneration = ddc.Generation
 	ddc.Status.ClusterHealth.Health = dv1.Green
-	if ddc.Status.FEStatus.AvailableStatus != dv1.Available || ddc.Status.ClusterHealth.CGAvailableCount <= (ddc.Status.ClusterHealth.CGCount/2) {
+	if ddc.Status.MetaServiceStatus.AvailableStatus != dv1.Available || ddc.Status.FEStatus.AvailableStatus != dv1.Available || ddc.Status.ClusterHealth.CGAvailableCount <= (ddc.Status.ClusterHealth.CGCount/2) {
 		ddc.Status.ClusterHealth.Health = dv1.Red
-	} else if ddc.Status.FEStatus.Phase != dv1.Ready || ddc.Status.ClusterHealth.CGAvailableCount < ddc.Status.ClusterHealth.CGCount {
+	} else if ddc.Status.MetaServiceStatus.Phase != dv1.Ready || ddc.Status.FEStatus.Phase != dv1.Ready || ddc.Status.ClusterHealth.CGAvailableCount < ddc.Status.ClusterHealth.CGCount {
 		ddc.Status.ClusterHealth.Health = dv1.Yellow
 	}
 
@@ -285,13 +356,30 @@ func (dc *DisaggregatedClusterReconciler) reorganizeStatus(ddc *dv1.DorisDisaggr
 	return ctrl.Result{}, nil
 }
 
-func (dc *DisaggregatedClusterReconciler) reconcileSub(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) (ctrl.Result, error) {
+// reconcileSub syncs every sub-controller. A waiting or blocked component is
+// reported in the results without failing the reconcile.
+func (dc *DisaggregatedClusterReconciler) reconcileSub(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) ([]componentResult, ctrl.Result, error) {
 	// recall all sub for check error.
 	errs := []error{}
+	var result ctrl.Result
+	// The cluster steps before the sub-controllers passed.
+	results := []componentResult{{}}
 	for _, subC := range dc.Scs {
-		if err := subC.Sync(ctx, ddc); err != nil {
-			klog.Errorf("disaggreatedClusterReconciler sub reconciler %s sync err=%s.", subC.GetControllerName(), err.Error())
-			errs = append(errs, err)
+		subResults := componentResults(subC.GetControllerName(), subC.Sync(ctx, ddc))
+		results = append(results, subResults...)
+		for _, r := range subResults {
+			if r.err == nil {
+				continue
+			}
+			if sc.IsBackendUpgradePending(r.err) {
+				result.RequeueAfter = sc.UpgradeRequeueAfter
+				continue
+			}
+			if _, held := heldError(r.err); held {
+				continue
+			}
+			klog.Errorf("disaggreatedClusterReconciler sub reconciler %s sync err=%s.", subC.GetControllerName(), r.err.Error())
+			errs = append(errs, r.err)
 		}
 	}
 
@@ -300,9 +388,38 @@ func (dc *DisaggregatedClusterReconciler) reconcileSub(ctx context.Context, ddc 
 		for _, err := range errs {
 			msg += err.Error()
 		}
-		return ctrl.Result{}, errors.New(msg)
+		return results, ctrl.Result{}, errors.New(msg)
 	}
-	return ctrl.Result{}, nil
+	return results, result, nil
+}
+
+// stop ends a reconcile that a cluster step stopped. It writes the Reconciled
+// condition, and returns the error that failed the reconcile, or requeues a
+// cluster that waits or is blocked.
+func (dc *DisaggregatedClusterReconciler) stop(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, results []componentResult) (ctrl.Result, error) {
+	reconciled, requeue := dc.held.report(ddc, dc.Recorder, results)
+	migration := dc.held.migrationCondition(ctx, dc.Client, dc.Recorder, ddc, ddc.Status.Conditions, disaggregatedMigrationTargets(ddc))
+	setConditions(&ddc.Status.Conditions, reconciled, migration)
+	if err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		var latest dv1.DorisDisaggregatedCluster
+		if err := dc.Get(ctx, client.ObjectKeyFromObject(ddc), &latest); err != nil {
+			return err
+		}
+		changed := false
+		for _, c := range ddc.Status.Conditions {
+			changed = meta.SetStatusCondition(&latest.Status.Conditions, c) || changed
+		}
+		if !changed {
+			return nil
+		}
+		return dc.Status().Update(ctx, &latest)
+	}); err != nil {
+		klog.Errorf("disaggreatedClusterReconciler update the conditions of DorisDisaggregatedCluster namespace %s name %s failed, err=%s", ddc.Namespace, ddc.Name, err.Error())
+	}
+	if err := failedResult(results); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: requeue}, nil
 }
 
 // when spec revert by operator should update cr or directly update status.
@@ -320,7 +437,7 @@ func (dc *DisaggregatedClusterReconciler) updateObjectORStatus(ctx context.Conte
 		}
 		if err := dc.Update(ctx, ddc); err != nil {
 			klog.Errorf("disaggreatedClusterReconciler update DorisDisaggregatedCluster namespace %s name %s  failed, err=%s", ddc.Namespace, ddc.Name, err.Error())
-			//return ctrl.Result{}, err
+			return ctrl.Result{}, err
 		}
 	}
 	res, err := dc.updateDorisDisaggregatedClusterStatus(ctx, deepCopyDDC)
@@ -334,6 +451,9 @@ func (dc *DisaggregatedClusterReconciler) updateObjectORStatus(ctx context.Conte
 		if cgs.Phase == dv1.Decommissioning {
 			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
 		}
+		if shouldRequeueComputeGroupPhase(cgs.Phase) {
+			return ctrl.Result{RequeueAfter: 10 * time.Second}, nil
+		}
 	}
 
 	// If the cluster status is abnormal(Health is not Green), reconciling is required.
@@ -343,6 +463,22 @@ func (dc *DisaggregatedClusterReconciler) updateObjectORStatus(ctx context.Conte
 
 	return res, nil
 
+}
+
+func shouldRequeueComputeGroupPhase(phase dv1.Phase) bool {
+	switch phase {
+	case dv1.Reconciling,
+		dv1.Scaling,
+		dv1.ScaleDownFailed,
+		dv1.ResumeFailed,
+		dv1.SuspendFailed,
+		dv1.GracefulRolling,
+		dv1.GracefulScaling,
+		dv1.GracefulDeleting:
+		return true
+	default:
+		return false
+	}
 }
 
 func (dc *DisaggregatedClusterReconciler) clearReconcileAnnotations(ddc *dv1.DorisDisaggregatedCluster) {
@@ -372,6 +508,7 @@ func (dc *DisaggregatedClusterReconciler) updateDorisDisaggregatedClusterStatus(
 		return dc.Status().Update(ctx, &eddc)
 	}); err != nil {
 		klog.Errorf("updateDorisDisaggregatedClusterStatus update status failed err: %s", err.Error())
+		return ctrl.Result{}, err
 	}
 
 	// if the status is not equal before reconcile and now the status is not available we should requeue.

@@ -78,21 +78,15 @@ func (dfc *DisaggregatedFEController) NewStatefulset(ddc *v1.DorisDisaggregatedC
 		st.Spec.Template = pts
 	}()
 
+	resource.TrackPodLabels(st)
 	return st
-}
-
-func (dfc *DisaggregatedFEController) getFEPodLabels(ddc *v1.DorisDisaggregatedCluster) resource.Labels {
-	selector := dfc.newFEPodsSelector(ddc.Name)
-	labels := (resource.Labels)(selector)
-	labels.AddLabel(ddc.Spec.FeSpec.Labels)
-	return labels
 }
 
 func (dfc *DisaggregatedFEController) NewPodTemplateSpec(ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) corev1.PodTemplateSpec {
 	pts := resource.NewPodTemplateSpecWithCommonSpec(false, &ddc.Spec.FeSpec.CommonSpec, v1.DisaggregatedFE)
+	resource.AddTerminationGracePeriodSeconds(&pts, confMap, resource.DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS)
 	//pod template metadata.
-	labels := dfc.getFEPodLabels(ddc)
-	pts.Labels = labels
+	pts.Labels = resource.NewLabels(pts.Labels, dfc.newFEPodsSelector(ddc.Name))
 	c := dfc.NewFEContainer(ddc, confMap)
 	pts.Spec.Containers = append(pts.Spec.Containers, c)
 	vs, _, _ := dfc.BuildVolumesVolumeMountsAndPVCs(confMap, v1.DisaggregatedFE, &ddc.Spec.FeSpec.CommonSpec)
@@ -116,7 +110,7 @@ func (dfc *DisaggregatedFEController) NewPodTemplateSpec(ddc *v1.DorisDisaggrega
 		pts.Spec.Volumes = append(pts.Spec.Volumes, secretVolumes...)
 	}
 
-	pts.Spec.Affinity = dfc.ConstructDefaultAffinity(v1.DorisDisaggregatedClusterName, labels[v1.DorisDisaggregatedClusterName], ddc.Spec.FeSpec.Affinity)
+	pts.Spec.Affinity = dfc.ConstructDefaultAffinity(v1.DorisDisaggregatedClusterName, ddc.Name, ddc.Spec.FeSpec.Affinity)
 
 	return pts
 }
@@ -137,10 +131,10 @@ func (dfc *DisaggregatedFEController) NewFEContainer(ddc *v1.DorisDisaggregatedC
 	resource.BuildDisaggregatedProbe(&c, &ddc.Spec.FeSpec.CommonSpec, v1.DisaggregatedFE)
 	_, vms, _ := dfc.BuildVolumesVolumeMountsAndPVCs(cvs, v1.DisaggregatedFE, &ddc.Spec.FeSpec.CommonSpec)
 	_, cmvms := dfc.BuildDefaultConfigMapVolumesVolumeMounts(ddc.Spec.FeSpec.ConfigMaps)
-	c.VolumeMounts = vms
-	if c.VolumeMounts == nil {
-		c.VolumeMounts = cmvms
-	} else {
+	if len(vms) != 0 {
+		c.VolumeMounts = append(c.VolumeMounts, vms...)
+	}
+	if len(cmvms) != 0 {
 		c.VolumeMounts = append(c.VolumeMounts, cmvms...)
 	}
 
@@ -173,6 +167,8 @@ func (dfc *DisaggregatedFEController) newSpecificEnvs(ddc *v1.DorisDisaggregated
 		corev1.EnvVar{Name: MS_ENDPOINT, Value: msEndpoint},
 		corev1.EnvVar{Name: CLUSTER_ID, Value: fmt.Sprintf("%d", ddc.GetInstanceHashId())},
 		corev1.EnvVar{Name: STATEFULSET_NAME, Value: stsName},
+		corev1.EnvVar{Name: resource.DNS_READY_TIMEOUT, Value: resource.DEFAULT_DNS_READY_TIMEOUT},
+		corev1.EnvVar{Name: resource.DNS_READY_INTERVAL, Value: resource.DEFAULT_DNS_READY_INTERVAL},
 		corev1.EnvVar{Name: resource.ENV_FE_ADDR, Value: ddc.GetFEVIPAddresss()},
 		corev1.EnvVar{Name: resource.ENV_FE_ELECT_NUMBER, Value: strconv.FormatInt(int64(ddc.GetElectionNumber()), 10)},
 	)

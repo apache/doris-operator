@@ -18,29 +18,36 @@
 package computegroups
 
 import (
-    "context"
-    "encoding/json"
-    "errors"
-    "fmt"
-    "regexp"
-    "strconv"
-    "strings"
-    "sync"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
+	"regexp"
+	"strconv"
+	"strings"
+	"sync"
 
-    dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
-    "github.com/apache/doris-operator/pkg/common/utils"
-    "github.com/apache/doris-operator/pkg/common/utils/k8s"
-    "github.com/apache/doris-operator/pkg/common/utils/mysql"
-    "github.com/apache/doris-operator/pkg/common/utils/resource"
-    "github.com/apache/doris-operator/pkg/common/utils/set"
-    sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
-    appv1 "k8s.io/api/apps/v1"
-    corev1 "k8s.io/api/core/v1"
-    apierrors "k8s.io/apimachinery/pkg/api/errors"
-    "k8s.io/apimachinery/pkg/types"
-    "k8s.io/klog/v2"
-    ctrl "sigs.k8s.io/controller-runtime"
-    "sigs.k8s.io/controller-runtime/pkg/client"
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	"github.com/apache/doris-operator/pkg/common/utils/mysql"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/set"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
+	appv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
+	"k8s.io/klog/v2"
+	ctrl "sigs.k8s.io/controller-runtime"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 var _ sc.DisaggregatedSubController = &DisaggregatedComputeGroupsController{}
@@ -51,15 +58,18 @@ var (
 
 type DisaggregatedComputeGroupsController struct {
 	sc.DisaggregatedSubDefaultController
+	RestConfig *rest.Config
 }
 
 func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	return &DisaggregatedComputeGroupsController{
-		sc.DisaggregatedSubDefaultController{
+		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
-			K8srecorder:    mgr.GetEventRecorderFor(disaggregatedComputeGroupsController),
+			APIReader:      mgr.GetAPIReader(),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedComputeGroupsController)),
 			ControllerName: disaggregatedComputeGroupsController,
 		},
+		RestConfig: mgr.GetConfig(),
 	}
 }
 
@@ -91,20 +101,16 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 			if event != nil {
 				dcgs.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
 			}
-			errs = append(errs, err)
-			klog.Errorf("disaggregatedComputeGroupsController computeGroups sync failed, compute group Uniqueid %s  sync failed, err=%s", cgs[i].UniqueId, err.Error())
+			// The cluster reconciler reports each compute group, and logs a
+			// waiting or blocked group only when its state changes.
+			errs = append(errs, &sc.ComponentError{Label: fmt.Sprintf("spec.computeGroups[%s]", cgs[i].UniqueId), Err: err})
+			if _, held := condition.From(err); !held {
+				klog.Errorf("disaggregatedComputeGroupsController computeGroups sync failed, compute group Uniqueid %s  sync failed, err=%s", cgs[i].UniqueId, err.Error())
+			}
 		}
 	}
 
-	if len(errs) != 0 {
-		msg := fmt.Sprintf("disaggregatedComputeGroupsController sync namespace: %s ,ddc name: %s, compute group has the following error: ", ddc.Namespace, ddc.Name)
-		for _, err := range errs {
-			msg += err.Error()
-		}
-		return errors.New(msg)
-	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // validate compute group config information.
@@ -145,50 +151,105 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
 	cvs := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.BE_RESOLVEKEY, cg.CommonSpec.ConfigMaps)
-	st := dcgs.NewStatefulset(ddc, cg, cvs)
-	svc := dcgs.newService(ddc, cg, cvs)
+	st, err := dcgs.RenderStatefulSet(ctx, ddc, cg, cvs)
+	if err != nil {
+		return nil, err
+	}
+	sc.CheckSystemInitialization(dcgs.K8srecorder, ddc, st, true)
+	if err := runtimeuser.AdmitHelper(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st); err != nil {
+		return nil, err
+	}
+	internalSvc := dcgs.newInternalService(ddc, cg, cvs)
+	externalSvc := dcgs.newExternalService(ddc, cg, cvs)
 	dcgs.initialCGStatus(ddc, cg)
 
 	dcgs.CheckSecretMountPath(ddc, cg.Secrets)
 	dcgs.CheckSecretExist(ctx, ddc, cg.Secrets)
 
-	event, err := dcgs.DefaultReconcileService(ctx, svc)
+	// Reconcile internal headless service.
+	// During upgrade from older versions, the existing service may not be headless (has a ClusterIP assigned).
+	// Since K8s does not allow changing spec.clusterIP on an existing service, we must delete and recreate it.
+	if err := dcgs.reconcileInternalService(ctx, internalSvc); err != nil {
+		klog.Errorf("disaggregatedComputeGroupsController reconcile internal service namespace %s name %s failed, err=%s", internalSvc.Namespace, internalSvc.Name, err.Error())
+		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
+	}
+
+	// Reconcile external service for load-balanced access.
+	event, err := dcgs.DefaultReconcileService(ctx, externalSvc)
 	if err != nil {
-		klog.Errorf("disaggregatedComputeGroupsController reconcile service namespace %s name %s failed, err=%s", svc.Namespace, svc.Name, err.Error())
+		klog.Errorf("disaggregatedComputeGroupsController reconcile external service namespace %s name %s failed, err=%s", externalSvc.Namespace, externalSvc.Name, err.Error())
 		return event, err
 	}
+
 	event, err = dcgs.reconcileStatefulset(ctx, st, ddc, cg)
 	if err != nil {
 		klog.Errorf("disaggregatedComputeGroupsController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
+		return event, err
+	}
+
+	event, err = dcgs.ReconcilePVC(ctx, ddc, cvs, dv1.DisaggregatedBE, st, cg)
+	if err != nil {
+		klog.Errorf("computeGroupSync ReconcilePVC failed, namespace: %s, ddc name %s, cgName: %s, error=%s!", ddc.Namespace, ddc.Name, cg.UniqueId, err.Error())
 	}
 
 	return event, err
 }
 
+// reconcileInternalService reconciles the internal headless service for a compute group.
+// If the existing service is not headless (upgrade scenario), it deletes and recreates it,
+// because K8s does not allow mutating spec.clusterIP from a valid IP to "None".
+func (dcgs *DisaggregatedComputeGroupsController) reconcileInternalService(ctx context.Context, svc *corev1.Service) error {
+	var existingSvc corev1.Service
+	err := dcgs.K8sclient.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}, &existingSvc)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return k8s.CreateClientObject(ctx, dcgs.K8sclient, svc)
+		}
+		return err
+	}
+
+	if err := k8s.ValidateResourceOwnership(svc, &existingSvc); err != nil {
+		return err
+	}
+	// If the existing service is already headless, use normal reconcile path.
+	if existingSvc.Spec.ClusterIP == "None" {
+		_, err = dcgs.DefaultReconcileService(ctx, svc)
+		return err
+	}
+
+	// Existing service is not headless — delete and recreate.
+	klog.Infof("reconcileInternalService existing service %s/%s is not headless (clusterIP=%s), deleting and recreating as headless.",
+		existingSvc.Namespace, existingSvc.Name, existingSvc.Spec.ClusterIP)
+	if err = k8s.DeleteService(ctx, dcgs.K8sclient, svc.Namespace, svc.Name); err != nil {
+		return err
+	}
+	return k8s.CreateClientObject(ctx, dcgs.K8sclient, svc)
+}
+
 // reconcileStatefulset return bool means reconcile print error message.
 func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx context.Context, st *appv1.StatefulSet, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (*sc.Event, error) {
-    //use new default value before apply new statefulset, when creating and apply spec change.
-    ndf := func(st *appv1.StatefulSet, est *appv1.StatefulSet) {
-        dcgs.useNewDefaultValuesInStatefulset(st)
-    }
+	dcgs.useNewDefaultValuesInStatefulset(st)
+	//use new default value before apply new statefulset, when creating and apply spec change.
+	ndf := func(st *appv1.StatefulSet, est *appv1.StatefulSet) {
+		dcgs.useNewDefaultValuesInStatefulset(st)
+	}
 
-    var est appv1.StatefulSet
-    if err := dcgs.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
-		// add downlaodAPI volume Mounts
-		dcgs.DisaggregatedSubDefaultController.AddDownwardAPI(st)
+	var est appv1.StatefulSet
+	if err := dcgs.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
 		//if err = k8s.CreateClientObject(ctx, dcgs.K8sclient, st); err != nil {
 		//	klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 		//	return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
 		//}
 
-        //use apply replace create, if use create the default image not replace with be image and annotation for equal not assign.
-        if err = k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(st, est *appv1.StatefulSet) bool {
-            //creating use the function to assign equal annotation.
-            return resource.StatefulsetDeepEqualWithKey(st ,est, dv1.DisaggregatedSpecHashValueAnnotation, false)
-        }, ndf); err != nil {
-            klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
-            return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
-        }
+		//use apply replace create, if use create the default image not replace with be image and annotation for equal not assign.
+		if err = k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+			dcgs.RestrictConditionsEqual(new, est)
+			//creating use the function to assign equal annotation.
+			return resource.StatefulsetDeepEqualWithKey(new, est, dv1.DisaggregatedSpecHashValueAnnotation, false)
+		}, ndf); err != nil {
+			klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
+			return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
+		}
 
 		return nil, nil
 	} else if err != nil {
@@ -196,25 +257,69 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		return nil, err
 	}
 
-	err := dcgs.preApplyStatefulSet(ctx, st, &est, cluster, cg)
-	if err != nil {
-		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset preApplyStatefulSet namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
-		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
+	if err := k8s.ValidateResourceOwner(cluster, &est); err != nil {
+		return nil, err
 	}
-	if skipApplyStatefulset(cluster, cg) {
+	if err := sc.PreserveLegacyPodSelector(st, &est); err != nil {
+		return nil, err
+	}
+
+	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
+		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases for operator-managed PVCs are supported; other persistent volume changes require recreating the compute group", cg.UniqueId)
+		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset immutable storage template changed, namespace=%s name=%s, err=%s", st.Namespace, st.Name, msg)
+		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGStorageTemplateImmutable, Message: msg}, errors.New(msg)
+	}
+
+	// Finish an existing graceful action before starting SQL decommission. Keep
+	// replicas unchanged while that action owns the pod lifecycle.
+	if cluster.Spec.EnableDecommission && hasGracefulAction(&est) {
+		replicas := *est.Spec.Replicas
+		st.Spec.Replicas = &replicas
+	}
+	if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); pending || err != nil {
+		if err != nil {
+			return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
+		}
 		return nil, nil
 	}
 
+	// Direct-drop scale-down is owned by the graceful state machine when the image
+	// supports it. SQL decommission is handled above before applying resources.
+	gracefulInProgress := false
+	if !cluster.Spec.EnableDecommission {
+		gracefulInProgress = dcgs.reconcileGracefulStatefulSet(ctx, st, &est, cluster, cg)
+	}
 
-	if err := k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(st, est *appv1.StatefulSet) bool {
+	if !gracefulInProgress {
+		err := dcgs.preApplyStatefulSet(ctx, st, &est, cluster, cg)
+		if err != nil {
+			klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset preApplyStatefulSet namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
+			return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
+		}
+
+		// be decommission processing, skip apply statefulset.
+		if skipApplyStatefulset(cluster, cg) {
+			return nil, nil
+		}
+	}
+
+	if cluster.Spec.EnableDecommission {
+		dcgs.reconcileGracefulStatefulSet(ctx, st, &est, cluster, cg)
+	}
+
+	if st.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType {
+		dcgs.clearStatefulSetRollingUpdate(ctx, st.Namespace, st.Name)
+	}
+	if err := k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+		dcgs.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
 		//store annotations "doris.disaggregated.cluster/update-{uniqueid}=true/false" on DorisDisaggregatedCluster
-		equal := resource.StatefulsetDeepEqualWithKey(st, est, dv1.DisaggregatedSpecHashValueAnnotation, false)
-		if !equal {
-			if len(st.Annotations) == 0 {
-				st.Annotations = map[string]string{}
+		businessEqual := dcgs.businessStatefulSetEqual(new, est)
+		if !businessEqual {
+			if len(new.Annotations) == 0 {
+				new.Annotations = map[string]string{}
 			}
-			st_annos := (resource.Annotations)(st.Annotations)
+			st_annos := (resource.Annotations)(new.Annotations)
 			st_annos.Add(dv1.UpdateStatefulsetGeneration, strconv.FormatInt(cluster.Generation, 10))
 			if len(cluster.Annotations) == 0 {
 				cluster.Annotations = map[string]string{}
@@ -222,16 +327,102 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 			ddc_annos := (resource.Annotations)(cluster.Annotations)
 			msUniqueIdKey := strings.ToLower(fmt.Sprintf(dv1.UpdateStatefulsetName, cluster.GetCGStatefulsetName(cg)))
 			ddc_annos.Add(msUniqueIdKey, "true")
-			dcgs.DisaggregatedSubDefaultController.AddDownwardAPI(st)
 		}
-		return equal
+		return businessEqual && gracefulStatefulSetControlEqual(new, est)
 
 	}, ndf); err != nil {
 		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset apply statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGApplyResourceFailed, Message: err.Error()}, err
 	}
-
 	return nil, nil
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) reconcileGracefulStatefulSet(
+	ctx context.Context,
+	st, est *appv1.StatefulSet,
+	cluster *dv1.DorisDisaggregatedCluster,
+	cg *dv1.ComputeGroup,
+) bool {
+	if dcgs.RestConfig == nil {
+		return false
+	}
+	var cgStatus *dv1.ComputeGroupStatus
+	for i := range cluster.Status.ComputeGroupStatuses {
+		if cluster.Status.ComputeGroupStatuses[i].UniqueId == cg.UniqueId {
+			cgStatus = &cluster.Status.ComputeGroupStatuses[i]
+			break
+		}
+	}
+	if cgStatus == nil {
+		return false
+	}
+
+	skipApply, err := dcgs.gracefulRolloutReconcile(ctx, dcgs.RestConfig, st, est, cluster, cg, cgStatus)
+	if err != nil {
+		klog.Errorf("reconcileStatefulset gracefulRolloutReconcile failed: %v", err)
+	}
+	if skipApply {
+		// Do not fall through to the legacy DropBE workflow while the graceful
+		// state machine owns this StatefulSet.
+		ensureOnDeleteStrategy(st)
+	}
+	return skipApply
+}
+
+func volumeClaimTemplatesEqual(new, old []corev1.PersistentVolumeClaim) bool {
+	if len(new) != len(old) {
+		return false
+	}
+
+	normalizedNew := make([]corev1.PersistentVolumeClaim, len(new))
+	normalizedOld := make([]corev1.PersistentVolumeClaim, len(old))
+	for i := range new {
+		normalizedNew[i] = normalizeVolumeClaimTemplate(new[i])
+		normalizedOld[i] = normalizeVolumeClaimTemplate(old[i])
+		// The StatefulSet template remains immutable, but operator-managed
+		// claims are expanded separately by ReconcilePVC using the CR spec.
+		// Ignore only non-decreasing capacity and its generated spec hash.
+		n, o := &normalizedNew[i], &normalizedOld[i]
+		if n.Annotations[resource.PVCManagerAnnotationApache] == string(dv1.PVCProvisionerOperator) &&
+			o.Annotations[resource.PVCManagerAnnotationApache] == string(dv1.PVCProvisionerOperator) {
+			requested := n.Spec.Resources.Requests[corev1.ResourceStorage]
+			existing := o.Spec.Resources.Requests[corev1.ResourceStorage]
+			if existing.Sign() > 0 && requested.Cmp(existing) >= 0 {
+				n.Spec.Resources.Requests[corev1.ResourceStorage] = existing.DeepCopy()
+				delete(n.Annotations, dorisv1.ComponentResourceHash)
+				delete(o.Annotations, dorisv1.ComponentResourceHash)
+			}
+		}
+	}
+
+	return equality.Semantic.DeepEqual(normalizedNew, normalizedOld)
+}
+
+func normalizeVolumeClaimTemplate(pvc corev1.PersistentVolumeClaim) corev1.PersistentVolumeClaim {
+	pvc = *pvc.DeepCopy()
+	pvc.TypeMeta = metav1.TypeMeta{}
+	pvc.ObjectMeta = metav1.ObjectMeta{
+		Name:        pvc.Name,
+		Labels:      normalizeStringMap(pvc.Labels),
+		Annotations: normalizeStringMap(pvc.Annotations),
+	}
+	pvc.Status = corev1.PersistentVolumeClaimStatus{}
+	if pvc.Spec.VolumeMode == nil {
+		volumeMode := corev1.PersistentVolumeFilesystem
+		pvc.Spec.VolumeMode = &volumeMode
+	}
+	return pvc
+}
+
+func normalizeStringMap(m map[string]string) map[string]string {
+	if len(m) == 0 {
+		return nil
+	}
+	normalized := make(map[string]string, len(m))
+	for k, v := range m {
+		normalized[k] = v
+	}
+	return normalized
 }
 
 // initial compute group status before sync resources. status changing with sync steps, and generate the last status by classify pods.
@@ -250,14 +441,6 @@ func (dcgs *DisaggregatedComputeGroupsController) initialCGStatus(ddc *dv1.Doris
 
 	for i := range cgss {
 		if cgss[i].UniqueId == uniqueId {
-			/*if cgss[i].Phase != dv1.Ready {
-				defaultStatus.Phase = cgss[i].Phase
-			}
-			defaultStatus.SuspendReplicas = cgss[i].SuspendReplicas
-			cgss[i] = defaultStatus*/
-			if cgss[i].Phase == dv1.Ready {
-				cgss[i].Phase = defaultStatus.Phase
-			}
 			cgss[i].Replicas = *cg.Replicas
 
 			return
@@ -266,6 +449,31 @@ func (dcgs *DisaggregatedComputeGroupsController) initialCGStatus(ddc *dv1.Doris
 
 	// Need to adjust by pointer
 	(&ddc.Status).ComputeGroupStatuses = append((&ddc.Status).ComputeGroupStatuses, defaultStatus)
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) businessStatefulSetEqual(new, est *appv1.StatefulSet) bool {
+	nst := new.DeepCopy()
+	eSt := est.DeepCopy()
+	normalizeGracefulStatefulSetForCompare(nst)
+	normalizeGracefulStatefulSetForCompare(eSt)
+	equal := resource.StatefulsetDeepEqualWithKey(nst, eSt, dv1.DisaggregatedSpecHashValueAnnotation, false)
+	if hashValue := nst.Annotations[dv1.DisaggregatedSpecHashValueAnnotation]; hashValue != "" {
+		if new.Annotations == nil {
+			new.Annotations = map[string]string{}
+		}
+		new.Annotations[dv1.DisaggregatedSpecHashValueAnnotation] = hashValue
+	}
+	return equal
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) clearStatefulSetRollingUpdate(ctx context.Context, namespace, name string) {
+	patch := []byte(`{"spec":{"updateStrategy":{"rollingUpdate":null}}}`)
+	st := &appv1.StatefulSet{}
+	st.Namespace = namespace
+	st.Name = name
+	if err := dcgs.K8sclient.Patch(ctx, st, client.RawPatch(types.MergePatchType, patch)); err != nil {
+		klog.Errorf("clearStatefulSetRollingUpdate: failed to clear rollingUpdate for StatefulSet %s/%s: %v", namespace, name, err)
+	}
 }
 
 // check compute groups unique identifier duplicated or not. return duplicated key.
@@ -354,7 +562,7 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 	for i := range eCGs {
 		err = dcgs.ClearStatefulsetUnusedPVCs(ctx, ddc, eCGs[i])
 		if err != nil {
-			klog.Errorf("disaggregatedComputeGroupsController ClearStatefulsetUnusedPVCs clear ComputeGroup reduced replicas PVC failed, namespace=%s, ddc name=%s, uniqueId=%s err=%s", ddc.Namespace, ddc.Name, eCGs[i].UniqueId, err.Error())
+			return false, err
 		}
 	}
 
@@ -365,7 +573,7 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 		}
 		err = dcgs.ClearStatefulsetUnusedPVCs(ctx, ddc, fakeCgs)
 		if err != nil {
-			klog.Errorf("disaggregatedComputeGroupsController ClearStatefulsetUnusedPVCs clear deleted compute group failed, namespace=%s, ddc name=%s, uniqueId=%s err=%s", ddc.Namespace, ddc.Name, uniqueId, err.Error())
+			return false, err
 		}
 	}
 
@@ -477,66 +685,85 @@ func (dcgs *DisaggregatedComputeGroupsController) findUnusedStssAndUniqueIds(sts
 // 2.delete unused pvc for statefulset
 // 3.delete pvc if not used by any statefulset
 func (dcgs *DisaggregatedComputeGroupsController) ClearStatefulsetUnusedPVCs(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cgs dv1.ComputeGroupStatus) error {
+	// Destructive cleanup must not use informer snapshots after Sync has just
+	// created PVCs and patched the StatefulSet. Protect both desired replicas
+	// and replicas still owned by an in-progress graceful scale-down.
+	reader := dcgs.PVCReader()
+	var latest dv1.DorisDisaggregatedCluster
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(ddc), &latest); err != nil {
+		return client.IgnoreNotFound(err)
+	}
 	var cg *dv1.ComputeGroup
-	for i := range ddc.Spec.ComputeGroups {
-		/*	uniqueId := ddc.GetCGId(&ddc.Spec.ComputeGroups[i])
-			if clusterId == cgs.ClusterId {
-				cg = &ddc.Spec.ComputeGroups[i]
-			}*/
-		if ddc.Spec.ComputeGroups[i].UniqueId == cgs.UniqueId {
-			cg = &ddc.Spec.ComputeGroups[i]
+	for i := range latest.Spec.ComputeGroups {
+		if latest.Spec.ComputeGroups[i].UniqueId == cgs.UniqueId {
+			cg = &latest.Spec.ComputeGroups[i]
+			break
 		}
 	}
-
-	currentPVCs := corev1.PersistentVolumeClaimList{}
-	//pvcMap := make(map[string]*corev1.PersistentVolumeClaim)
-
-	pvcLabels := dcgs.newCGPodsSelector(ddc.Name, cgs.UniqueId)
-
-	if err := dcgs.K8sclient.List(ctx, &currentPVCs, client.InNamespace(ddc.Namespace), client.MatchingLabels(pvcLabels)); err != nil {
-		dcgs.K8srecorder.Event(ddc, string(sc.EventWarning), sc.PVCListFailed, fmt.Sprintf("DisaggregatedComputeGroupsController ClearStatefulsetUnusedPVCs list pvc failed:%s!", err.Error()))
-		return err
-	}
-
-	// now only clear scale down pod.
 	if cg == nil {
 		return nil
 	}
-
-	var clearPVC []string
-	//we should use statefulset replicas for avoiding the phase=scaleDown, when phase `scaleDown` cg' replicas is less than statefuslet.
-	stsName := ddc.GetCGStatefulsetName(cg)
-	sts, err := k8s.GetStatefulSet(ctx, dcgs.K8sclient, ddc.Namespace, stsName)
-	if err != nil {
-		klog.Errorf("DisaggregatedComputeGroupsController ClearStatefulsetUnusedPVCs get statefulset namespace=%s, name=%s, failed, err=%s", ddc.Namespace, stsName, err.Error())
-		//waiting next reconciling.
+	stsName := latest.GetCGStatefulsetName(cg)
+	var sts appv1.StatefulSet
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: latest.Namespace, Name: stsName}, &sts); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if !sts.DeletionTimestamp.IsZero() || sts.Spec.Replicas == nil || cg.Replicas == nil {
 		return nil
 	}
-	replicas := *sts.Spec.Replicas
-	for _, pvc := range currentPVCs.Items {
-		pvcName := pvc.Name
-		sl := strings.Split(pvcName, stsName+"-")
-		if len(sl) != 2 {
-			klog.Errorf("DisaggregatedComputeGroupsController ClearStatefulsetUnusedPVCs namespace %s name %s not format pvc name format.", ddc.Namespace, pvcName)
-			continue
-		}
-		var index int64
-		var perr error
-		index, perr = strconv.ParseInt(sl[1], 10, 32)
-		if perr != nil {
-			klog.Errorf("DisaggregatedComputeGroupsController ClearStatefulsetUnusedPVCs namespace %s name %s index parse failed, err=%s", ddc.Namespace, pvcName, perr.Error())
-			continue
-		}
-		if int32(index) >= replicas {
-			clearPVC = append(clearPVC, pvcName)
-		}
+	if latest.UID != "" && !ownerReference2ddc(&sts, &latest) {
+		return fmt.Errorf("refusing PVC cleanup for StatefulSet %s/%s with a different owner", sts.Namespace, sts.Name)
 	}
-
+	protectedReplicas := max(*cg.Replicas, *sts.Spec.Replicas)
+	pvcLabels := dcgs.newCGPodsSelector(latest.Name, cgs.UniqueId)
+	var currentPVCs corev1.PersistentVolumeClaimList
+	if err := reader.List(ctx, &currentPVCs, client.InNamespace(latest.Namespace), client.MatchingLabels(pvcLabels)); err != nil {
+		return err
+	}
 	var mergeError error
-	for _, pvcName := range clearPVC {
-		if err = k8s.DeletePVC(ctx, dcgs.K8sclient, ddc.Namespace, pvcName, pvcLabels); err != nil {
+	for i := range currentPVCs.Items {
+		pvc := &currentPVCs.Items[i]
+		// Only clean claims created by this Operator from known templates.
+		if pvc.Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator) {
+			continue
+		}
+		ordinal := int64(-1)
+		for _, template := range sts.Spec.VolumeClaimTemplates {
+			prefix := template.Name + "-" + sts.Name + "-"
+			if strings.HasPrefix(pvc.Name, prefix) {
+				value := strings.TrimPrefix(pvc.Name, prefix)
+				if parsed, err := strconv.ParseInt(value, 10, 32); err == nil && parsed >= 0 && strconv.FormatInt(parsed, 10) == value {
+					ordinal = parsed
+				}
+				break
+			}
+		}
+		if ordinal < int64(protectedReplicas) {
+			continue
+		}
+		retain, err := runtimeconfig.RetainPVCOnScaleDown(&sts, pvc.Name)
+		if err != nil {
+			return err
+		}
+		if retain {
+			continue
+		}
+		// A newer scale request or StatefulSet update invalidates this cleanup
+		// snapshot. Retry rather than deleting against an obsolete decision.
+		var checkedDDC dv1.DorisDisaggregatedCluster
+		var checkedSTS appv1.StatefulSet
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(&latest), &checkedDDC); err != nil {
+			return err
+		}
+		if err := reader.Get(ctx, client.ObjectKeyFromObject(&sts), &checkedSTS); err != nil {
+			return err
+		}
+		if checkedDDC.UID != latest.UID || checkedDDC.Generation != latest.Generation ||
+			checkedSTS.UID != sts.UID || checkedSTS.Generation != sts.Generation {
+			return fmt.Errorf("PVC cleanup snapshot changed for %s/%s; retrying", latest.Namespace, sts.Name)
+		}
+		if err := dcgs.DeleteUnusedPVC(ctx, pvc); err != nil {
 			dcgs.K8srecorder.Event(ddc, string(sc.EventWarning), sc.PVCDeleteFailed, err.Error())
-			klog.Errorf("ClearStatefulsetUnusedPVCs deletePVCs failed: namespace %s, name %s delete pvc %s, err: %s .", ddc.Namespace, pvcName, pvcName, err.Error())
 			mergeError = utils.MergeError(mergeError, err)
 		}
 	}
@@ -574,9 +801,8 @@ func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj clie
 		}
 	}
 
-
 	for _, cgs := range ddc.Status.ComputeGroupStatuses {
-		if cgs.ComputeGroupId  == "" {
+		if cgs.ComputeGroupId == "" {
 			dcgs.recordComputeGroupIds(ddc)
 			break
 		}
@@ -601,7 +827,7 @@ func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj clie
 	return errors.New(errMs)
 }
 
-func(dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.DorisDisaggregatedCluster) error {
+func (dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.DorisDisaggregatedCluster) error {
 	// get user and password
 	adminUserName, password := dcgs.GetManagementAdminUserAndPWD(context.Background(), ddc)
 
@@ -624,7 +850,7 @@ func(dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.
 		klog.Errorf("DisaggregatedComputeGroupsController recordComputeGroupIds new doris client failed,err=%s", err.Error())
 		return err
 	}
-    defer db.Close()
+	defer db.Close()
 
 	backends, err := db.ShowBackends()
 	if err != nil {
@@ -634,7 +860,7 @@ func(dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.
 
 	m := map[string]string{} //statefulsetname:computegroupid
 	for _, backend := range backends {
-		tags :=map[string]string{}
+		tags := map[string]string{}
 		err = json.Unmarshal([]byte(backend.Tag), &tags)
 		if err != nil {
 			klog.Errorf("DisaggregatedComputeGroupsController recordComputeGroupIds backend tag stirng to map failed, tag: %s, err: %s", backend.Tag, err.Error())
@@ -647,18 +873,17 @@ func(dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.
 		}
 
 		podName := strings.Split(backend.Host, ".")[0]
-		re,_ := regexp.Compile("(.*)-[0-9]+$")
+		re, _ := regexp.Compile("(.*)-[0-9]+$")
 		matchs := re.FindStringSubmatch(podName)
 		stsName := matchs[len(matchs)-1]
 		m[stsName] = tags[mysql.COMPUTE_GROUP_ID]
 	}
 
-	for i,cgs := range ddc.Status.ComputeGroupStatuses {
+	for i, cgs := range ddc.Status.ComputeGroupStatuses {
 		ddc.Status.ComputeGroupStatuses[i].ComputeGroupId = m[cgs.StatefulsetName]
 	}
 	return nil
 }
-
 
 func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisDisaggregatedCluster, cgs *dv1.ComputeGroupStatus) error {
 	stfName := cgs.StatefulsetName
@@ -684,7 +909,6 @@ func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisD
 		return err
 	}
 
-
 	updateRevision := sts.Status.UpdateRevision
 	//check all pods controlled by new statefulset.
 	allUpdated := dcgs.DisaggregatedSubDefaultController.StatefulsetControlledPodsAllUseNewUpdateRevision(updateRevision, podList.Items)
@@ -704,8 +928,49 @@ func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisD
 	}
 
 	cgs.AvailableReplicas = availableReplicas
+	if hasGracefulAction(sts) {
+		switch cgs.Phase {
+		case dv1.Ready:
+			cgs.Phase = dv1.GracefulRolling
+		case dv1.Reconciling, dv1.GracefulRolling, dv1.GracefulScaling, dv1.GracefulDeleting:
+			// Keep the phase in a reconciling/graceful state while the StatefulSet
+			// still carries graceful-action annotation.
+		}
+		return nil
+	}
 	if allUpdated && availableReplicas == cgs.Replicas {
 		cgs.Phase = dv1.Ready
 	}
 	return nil
+}
+
+func hasGracefulAction(sts *appv1.StatefulSet) bool {
+	if sts == nil || sts.Annotations == nil {
+		return false
+	}
+	return sts.Annotations[gracefulActionAnnotation] != ""
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, cvs map[string]interface{}) (*appv1.StatefulSet, error) {
+	if cg.Replicas == nil {
+		cg.Replicas = resource.GetInt32Pointer(1)
+	}
+	st, err := dcgs.newStatefulset(ddc, cg, cvs)
+	if err != nil {
+		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err))
+	}
+	policy := runtimeuser.BackendPolicy{SystemInitMode: cg.SystemInitMode, SkipDefaultSystemInit: cg.SkipDefaultSystemInit,
+		WorkloadGroup: cg.EnableWorkloadGroup, Config: cvs}
+	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy, cg.VolumePermissionMigration); err != nil {
+		return nil, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err)
+	}
+	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {
+		return nil, err
+	}
+	if err := runtimeuser.AttachHelper(st, policy.WorkloadGroup); err != nil {
+		return nil, err
+	}
+	dcgs.useNewDefaultValuesInStatefulset(st)
+	return st, nil
 }

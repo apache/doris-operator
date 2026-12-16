@@ -26,8 +26,11 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) corev1.PodTemplateSpec {
+func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_CN)
+	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
 	cnContainer := cn.cnContainer(dcr)
@@ -35,7 +38,7 @@ func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.CnSpec.ContainerSecurityContext)
 	podTemplateSpec.Spec.Containers = containers
-	return podTemplateSpec
+	return podTemplateSpec, nil
 }
 
 func (cn *Controller) cnContainer(dcr *v1.DorisCluster) corev1.Container {
@@ -70,5 +73,9 @@ func (cn *Controller) cnContainer(dcr *v1.DorisCluster) corev1.Container {
 		Name:  resource.COMPONENT_TYPE,
 		Value: "COMPUTE",
 	})
+	// CN uses the BE entrypoint. Non-root CN replaces this with the CPU helper.
+	if dcr.Spec.CnSpec.EnableWorkloadGroup {
+		container.Env = append(container.Env, corev1.EnvVar{Name: resource.ENABLE_WORKLOAD_GROUP, Value: "true"})
+	}
 	return container
 }

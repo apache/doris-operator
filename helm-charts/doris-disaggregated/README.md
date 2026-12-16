@@ -50,8 +50,76 @@
     ```Bash
     helm install doris-disaggregated -f values.yaml doris-disaggregated
     ```
+
+## Label Pods
+
+Set `labels` in `msSpec`, `feSpec` or `computeSpec` to label Pods. Quote numeric
+and boolean values so Kubernetes receives strings. Each compute group inherits
+the labels in `computeSpec`. A group override replaces the whole map. Use
+`labels: {}` to clear the inherited labels for that group.
+
+```yaml
+msSpec:
+  labels: {team: platform}
+feSpec:
+  labels: {team: frontend}
+computeSpec:
+  labels: {team: analytics, example.com/cost: "123"}
+computeGroupNames: [batch, interactive, shared]
+computeGroupOverrides:
+  batch:
+    labels: {team: offline}
+  interactive:
+    labels: {}
+```
+
+Here `batch` gets only the `offline` team label, `interactive` has no custom
+labels and `shared` inherits both labels. The Operator keeps the identity labels
+used by each component’s selector. Changes to Pod template labels can roll Pods.
+
+Upgrade the Operator before changing labels. Older Operators included custom
+MS and compute group labels in the immutable StatefulSet selector. The Operator
+retains those labels even when omitted and reports a conflict if a new value
+would violate the selector. Other labels managed by this chart can be added,
+changed or removed without disturbing labels supplied by other controllers.
+
+## Schedule Pods on specific nodes
+
+Set `nodeSelector`, `tolerations`, and `affinity` in `msSpec`, `feSpec`, or
+`computeSpec` using the corresponding Kubernetes Pod fields. A toleration
+allows a Pod onto a matching tainted node. Use a node selector or required
+node affinity to restrict the Pod to a particular set of nodes.
+
+Each compute group inherits these fields from `computeSpec`. An entry in
+`computeGroupOverrides` replaces each specified field in full. Omitted fields
+are inherited independently. To clear an inherited field, use
+`nodeSelector: {}`, `affinity: {}`, or `tolerations: []`. The chart omits
+cleared fields from the cluster manifest. Operator defaults still apply.
+
+```yaml
+computeGroupNames: [batch, interactive, shared]
+computeSpec:
+  nodeSelector: {pool: batch, disk: ssd}
+  tolerations:
+    - key: dedicated
+      operator: Equal
+      value: doris
+      effect: NoSchedule
+computeGroupOverrides:
+  interactive:
+    nodeSelector: {pool: fast}
+  shared:
+    nodeSelector: {}
+    tolerations: []
+```
+
+Here, `batch` inherits both node labels and the toleration. `interactive`
+requires only `pool: fast` and inherits the toleration. `shared` clears both
+fields.
+
 ## Uninstall cluster
 Please confirm the Doris storage-compute decoupled cluster is not used, when using next command to uninstall `doris-disaggregated`.
 ```Bash
 helm uninstall doris-disaggregated
 ```
+The Pods stop gracefully after the uninstall, which can take a few minutes. Wait until they are gone before you delete the namespace, otherwise the namespace deletion waits for their termination grace periods. See [Delete a Doris Cluster](https://github.com/apache/doris-operator/blob/master/doc/operation/delete_cluster.md).

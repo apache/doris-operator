@@ -21,6 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"strconv"
 	"strings"
 
@@ -52,7 +55,8 @@ func New(mgr ctrl.Manager) *DisaggregatedFEController {
 	return &DisaggregatedFEController{
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
-			K8srecorder:    mgr.GetEventRecorderFor(disaggregatedFEController),
+			APIReader:      mgr.GetAPIReader(),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedFEController)),
 			ControllerName: disaggregatedFEController},
 	}
 }
@@ -86,7 +90,11 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	svcInternal := dfc.newInternalService(ddc, confMap)
 	svc := dfc.newService(ddc, confMap)
 
-	st := dfc.NewStatefulset(ddc, confMap)
+	st, err := dfc.RenderStatefulSet(ctx, ddc, confMap)
+	if err != nil {
+		return err
+	}
+	sc.CheckSystemInitialization(dfc.K8srecorder, ddc, st, false)
 	//initial fe status on start. in resource process step, may be use the status record the process.
 	dfc.initialFEStatus(ddc)
 
@@ -108,6 +116,18 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 		return err
 	}
 
+	// Keep Service repair active while an FE image change waits for BE.
+	reader := dfc.APIReader
+	if reader == nil {
+		reader = dfc.K8sclient
+	}
+	if err := sc.CheckFrontendUpgrade(ctx, reader, ddc); err != nil {
+		if sc.IsBackendUpgradePending(err) {
+			dfc.K8srecorder.Event(ddc, string(sc.EventNormal), sc.WaitBackendUpgrade, err.Error())
+		}
+		return err
+	}
+
 	event, err = dfc.reconcileStatefulset(ctx, st, ddc)
 	if err != nil {
 		if event != nil {
@@ -115,6 +135,11 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 		}
 		klog.Errorf("disaggregatedFEController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return err
+	}
+
+	event, err = dfc.ReconcilePVC(ctx, ddc, confMap, v1.DisaggregatedFE, st, nil)
+	if err != nil {
+		klog.Errorf("FE Sync ReconcilePVC failed, namespace: %s, ddc name %s, error=%s!", ddc.Namespace, ddc.Name, err.Error())
 	}
 
 	return nil
@@ -281,6 +306,10 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 		return nil, err
 	}
 
+	if err := k8s.ValidateResourceOwner(cluster, &est); err != nil {
+		return nil, err
+	}
+
 	var replicas int32
 	if cluster.Spec.FeSpec.Replicas != nil {
 		replicas = *cluster.Spec.FeSpec.Replicas
@@ -308,15 +337,16 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 	}
 
 	// apply fe StatefulSet
-	if err := k8s.ApplyStatefulSet(ctx, dfc.K8sclient, st, func(st, est *appv1.StatefulSet) bool {
+	if err := k8s.ApplyStatefulSet(ctx, dfc.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+		dfc.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
 		//store annotations "doris.disaggregated.cluster/update-{uniqueid}=true/false" on DorisDisaggregatedCluster
-		equal := resource.StatefulsetDeepEqualWithKey(st, est, v1.DisaggregatedSpecHashValueAnnotation, false)
+		equal := resource.StatefulsetDeepEqualWithKey(new, est, v1.DisaggregatedSpecHashValueAnnotation, false)
 		if !equal {
-			if len(st.Annotations) == 0 {
-				st.Annotations = map[string]string{}
+			if len(new.Annotations) == 0 {
+				new.Annotations = map[string]string{}
 			}
-			st_annos := (resource.Annotations)(st.Annotations)
+			st_annos := (resource.Annotations)(new.Annotations)
 			st_annos.Add(v1.UpdateStatefulsetGeneration, strconv.FormatInt(cluster.Generation, 10))
 			if len(cluster.Annotations) == 0 {
 				cluster.Annotations = map[string]string{}
@@ -335,7 +365,7 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 
 // RecycleResources pvc resource for fe recycle
 func (dfc *DisaggregatedFEController) recycleResources(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) error {
-	if ddc.Spec.FeSpec.PersistentVolume != nil || len(ddc.Spec.FeSpec.PersistentVolumes) != 0{
+	if ddc.Spec.FeSpec.PersistentVolume != nil || len(ddc.Spec.FeSpec.PersistentVolumes) != 0 {
 		return dfc.listAndDeletePersistentVolumeClaim(ctx, ddc)
 	}
 	return nil
@@ -396,7 +426,7 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 		}
 	} else { // use ip
 		podMap := make(map[string]string) // key is pod ip, value is pod name
-		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.getFEPodLabels(cluster))
+		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.newFEPodsSelector(cluster.Name))
 		if err != nil {
 			klog.Errorf("dropFEFromSQLClient failed, GetPods err:%s", err)
 			return nil
@@ -415,4 +445,27 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 	observes := mysql.FindNeedDeletedObservers(frontendMap, needRemovedAmount)
 	// drop node and return
 	return masterDBClient.DropObserver(observes)
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*appv1.StatefulSet, error) {
+	if ddc.Spec.FeSpec.Replicas == nil || *ddc.Spec.FeSpec.Replicas < ddc.GetElectionNumber() {
+		replicas := v1.DefaultFeReplicaNumber
+		if ddc.Spec.FeSpec.Replicas != nil {
+			replicas = *ddc.Spec.FeSpec.Replicas
+		}
+		replicas = max(replicas, ddc.GetElectionNumber())
+		ddc.Spec.FeSpec.Replicas = &replicas
+	}
+	st := dfc.NewStatefulset(ddc, confMap)
+	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
+		return nil, err
+	}
+	if err := feheap.Prepare(ddc, st); err != nil {
+		return nil, err
+	}
+	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
+		return nil, err
+	}
+	return st, nil
 }

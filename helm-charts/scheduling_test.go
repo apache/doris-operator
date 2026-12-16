@@ -1,0 +1,182 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//	http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package charts_test
+
+import (
+	"bytes"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"k8s.io/apimachinery/pkg/util/yaml"
+)
+
+// Render a copy so the release version placeholder stays intact in the source chart.
+func renderDisaggregated(t *testing.T, values string) dv1.DorisDisaggregatedClusterSpec {
+	t.Helper()
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is required to render the chart")
+	}
+	chart := t.TempDir()
+	if err := os.CopyFS(chart, os.DirFS("doris-disaggregated")); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(chart, "Chart.yaml")
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, bytes.ReplaceAll(data, []byte("{operatorVersion}"), []byte("0.0.0-ci")), 0644); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("helm", "template", "test", chart, "--show-only", "templates/dorisdisaggregatedcluster.yaml", "-f", "-")
+	cmd.Stdin = strings.NewReader(values)
+	cmd.Stderr = os.Stderr
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cluster dv1.DorisDisaggregatedCluster
+	if err := yaml.UnmarshalStrict(out, &cluster); err != nil {
+		t.Fatalf("decode rendered DorisDisaggregatedCluster: %v", err)
+	}
+	return cluster.Spec
+}
+
+func checkScheduling(t *testing.T, name string, got dv1.CommonSpec, expected string) {
+	t.Helper()
+	var want dv1.CommonSpec
+	if err := yaml.UnmarshalStrict([]byte(expected), &want); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(got.NodeSelector, want.NodeSelector) {
+		t.Errorf("%s nodeSelector = %#v, want %#v", name, got.NodeSelector, want.NodeSelector)
+	}
+	if !reflect.DeepEqual(got.Tolerations, want.Tolerations) {
+		t.Errorf("%s tolerations = %#v, want %#v", name, got.Tolerations, want.Tolerations)
+	}
+	if !reflect.DeepEqual(got.Affinity, want.Affinity) {
+		t.Errorf("%s affinity = %v, want %v", name, got.Affinity, want.Affinity)
+	}
+}
+
+func TestDefaultScheduling(t *testing.T) {
+	spec := renderDisaggregated(t, "")
+	checkScheduling(t, "MS", spec.MetaService.CommonSpec, "{}")
+	checkScheduling(t, "FE", spec.FeSpec.CommonSpec, "{}")
+	for _, group := range spec.ComputeGroups {
+		checkScheduling(t, group.UniqueId, group.CommonSpec, "{}")
+	}
+}
+
+func TestDisaggregatedScheduling(t *testing.T) {
+	spec := renderDisaggregated(t, `
+msSpec:
+  nodeSelector: {pool: meta}
+  tolerations: [{key: ms, operator: Exists}]
+  affinity: {nodeAffinity: {}}
+feSpec:
+  nodeSelector: {pool: front}
+  tolerations: [{key: fe, operator: Exists}]
+  affinity: {podAntiAffinity: {}}
+computeSpec:
+  nodeSelector: {pool: shared, disk: ssd}
+  tolerations: [{key: compute, operator: Exists}]
+  affinity: {podAffinity: {}}
+computeGroupNames: [dedicated, cleared, partial, inherited]
+computeGroupOverrides:
+  dedicated:
+    nodeSelector: {pool: fast}
+    tolerations: [{key: fast, operator: Exists}]
+    affinity: {nodeAffinity: {}}
+  cleared:
+    nodeSelector: {}
+    tolerations: []
+    affinity: {}
+  partial:
+    nodeSelector: {}
+`)
+	checkScheduling(t, "MS", spec.MetaService.CommonSpec,
+		"{nodeSelector: {pool: meta}, tolerations: [{key: ms, operator: Exists}], affinity: {nodeAffinity: {}}}")
+	checkScheduling(t, "FE", spec.FeSpec.CommonSpec,
+		"{nodeSelector: {pool: front}, tolerations: [{key: fe, operator: Exists}], affinity: {podAntiAffinity: {}}}")
+	want := map[string]string{
+		"dedicated": "{nodeSelector: {pool: fast}, tolerations: [{key: fast, operator: Exists}], affinity: {nodeAffinity: {}}}",
+		"cleared":   "{}",
+		"partial":   "{tolerations: [{key: compute, operator: Exists}], affinity: {podAffinity: {}}}",
+		"inherited": "{nodeSelector: {pool: shared, disk: ssd}, tolerations: [{key: compute, operator: Exists}], affinity: {podAffinity: {}}}",
+	}
+	for _, group := range spec.ComputeGroups {
+		expected, ok := want[group.UniqueId]
+		if !ok {
+			t.Fatalf("unexpected compute group %q", group.UniqueId)
+		}
+		checkScheduling(t, group.UniqueId, group.CommonSpec, expected)
+		delete(want, group.UniqueId)
+	}
+	if len(want) != 0 {
+		t.Errorf("missing compute groups: %v", want)
+	}
+}
+
+func TestDisaggregatedPodLabels(t *testing.T) {
+	defaults := renderDisaggregated(t, "")
+	if defaults.MetaService.Labels != nil || defaults.FeSpec.Labels != nil {
+		t.Fatal("default MS and FE labels must be omitted")
+	}
+	for _, g := range defaults.ComputeGroups {
+		if g.Labels != nil {
+			t.Fatalf("default labels for %s must be omitted", g.UniqueId)
+		}
+	}
+	spec := renderDisaggregated(t, `
+msSpec:
+  labels: {team: ops}
+feSpec:
+  labels: {team: frontend}
+computeSpec:
+  labels: {team: analytics, example.com/cost: "123"}
+computeGroupNames: [batch, cleared, shared]
+computeGroupOverrides:
+  batch:
+    labels: {team: offline}
+  cleared:
+    labels: {}
+`)
+	if !reflect.DeepEqual(spec.MetaService.Labels, map[string]string{"team": "ops"}) || !reflect.DeepEqual(spec.FeSpec.Labels, map[string]string{"team": "frontend"}) {
+		t.Fatalf("MS labels %v, FE labels %v", spec.MetaService.Labels, spec.FeSpec.Labels)
+	}
+	want := map[string]map[string]string{
+		"batch":   {"team": "offline"},
+		"cleared": nil,
+		"shared":  {"team": "analytics", "example.com/cost": "123"},
+	}
+	for _, g := range spec.ComputeGroups {
+		if expected, ok := want[g.UniqueId]; !ok || !reflect.DeepEqual(g.Labels, expected) {
+			t.Errorf("group %s labels %v, want %v", g.UniqueId, g.Labels, expected)
+		}
+		delete(want, g.UniqueId)
+	}
+	if len(want) > 0 {
+		t.Errorf("missing groups %v", want)
+	}
+}

@@ -37,10 +37,13 @@ spec:
       memory: 16Gi
   cnSpec:
     replicas: 3
-    # cn used be image, doris use config file to start compute. set the field `be_node_role = computation` in be.conf to start be as compute.
-    # and config cn use configmap to effect config
+    # cn uses the be image. It starts as a computation node, which stores no data, only when the be.conf in its
+    # configmap sets `be_node_role = computation`. Without that line, for example with the be.conf of be, cn registers
+    # as a mixed node that can store tablets, by default on an emptyDir, so replacing or scaling in cn pods can remove
+    # data replicas, and the operator records a CNNodeRoleNotComputation warning event. Before adding the line for a
+    # running mixed cn, check that `SHOW BACKENDS` shows TabletNum 0 for it: fe stops using the replicas on a computation node.
     configMapInfo:
-      # use kubectl create configmap cn-configmap --from-file=be.conf
+      # create it from a be.conf that sets `be_node_role = computation`: kubectl create configmap cn-configmap --from-file=be.conf
       configMapName: cn-configmap
       resolveKey: be.conf
     image: apache/doris:be-2.1.8

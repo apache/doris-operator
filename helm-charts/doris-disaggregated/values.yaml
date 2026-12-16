@@ -28,7 +28,15 @@ adminUser: {}
 
 
 # describe the ms specification for deploying.
+# Optional cluster policy field. Leave null to use the Operator default.
+runtimeConfigPersistence: null
+
 msSpec:
+  # Custom labels for MS Pods.
+  labels: {}
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
   # fdb is required config, the last is example to config, not available to use.
   fdb:
     # specify the fdb cluster deployed namespace.
@@ -52,14 +60,24 @@ msSpec:
     limits:
       cpu: 1
       memory: 1Gi
-  # the node have the labels will have the ms pods.
+  # Scheduling rules for MS Pods. Leave empty to omit them.
   nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # describe the fe specification for deploying.
 feSpec:
-  # the electionNumber denotes the FE followers number.
+  # Custom labels for FE Pods.
+  labels: {}
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  # the electionNumber denotes the FE followers number, the other FEs (replicas - electionNumber) are observers.
+  # It must not exceed replicas: when replicas is smaller, the operator raises the FE replicas to electionNumber.
+  # For a single FE, such as a test cluster, set both electionNumber and replicas to 1.
+  # Choose it when the cluster is created; changing it later does not change the role of FEs that already joined.
   electionNumber: 3
-  # the number of fe, the number contains the number of follower and observer.
+  # the number of fe, the number contains the number of follower and observer. Not less than electionNumber.
   replicas: 3
   image:
     repository: apache/doris
@@ -101,14 +119,34 @@ feSpec:
       resources:
         requests:
           storage: 200Gi
+  # Scheduling rules for FE Pods. Leave empty to omit them.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
 
 # specify the names of compute groups. this is required. if config
 computeGroupNames:
 - test-cg
 - test-cg1
 
-# describe the compute group spec to deploy.
+# Optional overrides keyed by compute group name. Omitted fields inherit from
+# computeSpec. Labels, migration, security contexts and each scheduling field are
+# replaced in full when specified. Use labels: {}, nodeSelector: {}, affinity: {} or
+# tolerations: [] to clear the corresponding inherited field.
+computeGroupOverrides: {}
+
 computeSpec:
+  # Custom labels for compute group Pods.
+  labels: {}
+  # volumePermissionMigration: {mode: VerifyOnly}
+  securityContext: {}
+  containerSecurityContext: {}
+  skipDefaultSystemInit: false
+  # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
+  # Workload Group CPU control. A root compute group runs privileged. A non-root group
+  # gets the privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
+  enableWorkloadGroup: false
+  env: []
   replicas: 2
   image:
     repository: apache/doris
@@ -138,3 +176,7 @@ computeSpec:
       resources:
         requests:
           storage: 500Gi
+  # Scheduling rules for compute group Pods. Leave empty to omit them.
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}

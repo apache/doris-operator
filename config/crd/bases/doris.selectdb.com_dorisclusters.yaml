@@ -1008,6 +1008,13 @@ spec:
                     description: annotation for fe pods. user can config monitor annotation
                       for collect to monitor system.
                     type: object
+                  autoResolveLimitCPU:
+                    description: |-
+                      AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.
+                      Default value is 'false'. This means that the Doris BE is unaware of the CPU configuration of resources.
+                      Enabling this configuration means injecting an ENV named BE_CPU_LIMIT with the value requests.cpu into the pod. This configuration will also appear in the 'be.conf' file inside the BE container.
+                      Changing this configuration will cause a BE rolling restart.
+                    type: boolean
                   claims:
                     description: |-
                       Claims lists the names of resources, defined in spec.resourceClaims,
@@ -1272,10 +1279,12 @@ spec:
                     type: boolean
                   enableWorkloadGroup:
                     description: |-
-                      EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-                      Default value is 'false'.
-                      Enabling it means that the container must be started in privileged mode.
-                      Please confirm whether the host machine and k8s cluster allow it.
+                      EnableWorkloadGroup enables Workload Group CPU control. Default value is 'false'.
+                      A root BE runs its container in privileged mode. A non-root BE keeps its unprivileged
+                      container, and the Operator adds the privileged doris-cgroup-helper sidecar. The helper
+                      requires restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd
+                      systemd scope on the node.
+                      Please confirm whether the host machine and k8s cluster allow the privileged container.
                       Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
                     type: boolean
                   envVars:
@@ -1410,7 +1419,7 @@ spec:
                         description: the fe addresses if not deploy by crd, user can
                           use k8s deploy fe observer.
                         properties:
-                          :address:
+                          address:
                             description: the ip or domain array.
                             items:
                               type: string
@@ -1445,6 +1454,17 @@ spec:
                     type: array
                   image:
                     description: Image for a doris cn deployment.
+                    type: string
+                  imagePullPolicy:
+                    description: |-
+                      ImagePullPolicy is the pull policy for the component's container. Defaults to IfNotPresent.
+                      Set it to Always when the image is referenced by a mutable tag, since a node that has already
+                      cached that tag will otherwise keep running the image it pulled first.
+                      More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+                    enum:
+                    - Always
+                    - Never
+                    - IfNotPresent
                     type: string
                   imagePullSecrets:
                     description: |-
@@ -1719,6 +1739,29 @@ spec:
                     additionalProperties:
                       type: string
                     description: podLabels for user selector or classify pods
+                    type: object
+                  readinessProbePolicy:
+                    description: ReadinessProbePolicy defines the timing policy for
+                      readiness probe.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          Minimum consecutive failures for the readiness probe to be considered failed.
+                          Defaults to 3.
+                        format: int32
+                        type: integer
+                      periodSeconds:
+                        description: |-
+                          How often (in seconds) to perform the readiness probe.
+                          Defaults to 5.
+                        format: int32
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          Number of seconds after which the readiness probe times out.
+                          Defaults to 1 (Kubernetes default).
+                        format: int32
+                        type: integer
                     type: object
                   replicas:
                     description: Replicas is the number of desired cn Pod.
@@ -2051,15 +2094,21 @@ spec:
                     type: string
                   skipDefaultSystemInit:
                     description: |-
-                      SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-                      Default value is 'false'.
-                      Default System Init means that the container must be started in privileged mode.
-                      Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+                      SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+                      It must be false or omitted when SystemInitMode is set.
                     type: boolean
                   startTimeout:
                     description: pod start timeout, unit is second
                     format: int32
                     type: integer
+                  systemInitMode:
+                    description: |-
+                      SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+                      Both explicit modes keep the BE startup checks enabled.
+                    enum:
+                    - Operator
+                    - NodePrepared
+                    type: string
                   systemInitialization:
                     description: SystemInitialization for fe, be and cn setting system
                       parameters.
@@ -2069,6 +2118,37 @@ spec:
                         items:
                           type: string
                         type: array
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This is an alpha field and requires enabling the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       command:
                         description: Entrypoint array. Not executed within a shell.
                         items:
@@ -2077,6 +2157,30 @@ spec:
                       initImage:
                         description: Image for doris initialization, default is selectdb/alpine:latest.
                         type: string
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
                     type: object
                   tolerations:
                     description: (Optional) Tolerations for scheduling pods onto some
@@ -2118,6 +2222,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 required:
                 - image
                 type: object
@@ -3446,7 +3594,7 @@ spec:
                         description: the fe addresses if not deploy by crd, user can
                           use k8s deploy fe observer.
                         properties:
-                          :address:
+                          address:
                             description: the ip or domain array.
                             items:
                               type: string
@@ -3481,6 +3629,17 @@ spec:
                     type: array
                   image:
                     description: Image for a doris cn deployment.
+                    type: string
+                  imagePullPolicy:
+                    description: |-
+                      ImagePullPolicy is the pull policy for the component's container. Defaults to IfNotPresent.
+                      Set it to Always when the image is referenced by a mutable tag, since a node that has already
+                      cached that tag will otherwise keep running the image it pulled first.
+                      More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+                    enum:
+                    - Always
+                    - Never
+                    - IfNotPresent
                     type: string
                   imagePullSecrets:
                     description: |-
@@ -3761,6 +3920,29 @@ spec:
                     additionalProperties:
                       type: string
                     description: podLabels for user selector or classify pods
+                    type: object
+                  readinessProbePolicy:
+                    description: ReadinessProbePolicy defines the timing policy for
+                      readiness probe.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          Minimum consecutive failures for the readiness probe to be considered failed.
+                          Defaults to 3.
+                        format: int32
+                        type: integer
+                      periodSeconds:
+                        description: |-
+                          How often (in seconds) to perform the readiness probe.
+                          Defaults to 5.
+                        format: int32
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          Number of seconds after which the readiness probe times out.
+                          Defaults to 1 (Kubernetes default).
+                        format: int32
+                        type: integer
                     type: object
                   replicas:
                     description: Replicas is the number of desired cn Pod.
@@ -4104,6 +4286,37 @@ spec:
                         items:
                           type: string
                         type: array
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This is an alpha field and requires enabling the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       command:
                         description: Entrypoint array. Not executed within a shell.
                         items:
@@ -4112,6 +4325,30 @@ spec:
                       initImage:
                         description: Image for doris initialization, default is selectdb/alpine:latest.
                         type: string
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
                     type: object
                   tolerations:
                     description: (Optional) Tolerations for scheduling pods onto some
@@ -5093,6 +5330,13 @@ spec:
                     description: annotation for fe pods. user can config monitor annotation
                       for collect to monitor system.
                     type: object
+                  autoResolveLimitCPU:
+                    description: |-
+                      AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.
+                      Default value is 'false'. This means that the Doris BE is unaware of the CPU configuration of resources.
+                      Enabling this configuration means injecting an ENV named BE_CPU_LIMIT with the value requests.cpu into the pod. This configuration will also appear in the 'be.conf' file inside the BE container.
+                      Changing this configuration will cause a BE rolling restart.
+                    type: boolean
                   autoScalingPolicy:
                     description: AutoScalingPolicy auto scaling strategy
                     properties:
@@ -5972,6 +6216,14 @@ spec:
                             type: string
                         type: object
                     type: object
+                  enableWorkloadGroup:
+                    description: |-
+                      EnableWorkloadGroup enables Workload Group CPU control on CN, as it does on BE.
+                      Default value is 'false'. A root CN runs its container in privileged mode. A non-root
+                      CN keeps its unprivileged container, and the Operator adds the privileged
+                      doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+                      cgroup v2, the CPU controller and a containerd systemd scope on the node.
+                    type: boolean
                   envVars:
                     description: cnEnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -6104,7 +6356,7 @@ spec:
                         description: the fe addresses if not deploy by crd, user can
                           use k8s deploy fe observer.
                         properties:
-                          :address:
+                          address:
                             description: the ip or domain array.
                             items:
                               type: string
@@ -6139,6 +6391,17 @@ spec:
                     type: array
                   image:
                     description: Image for a doris cn deployment.
+                    type: string
+                  imagePullPolicy:
+                    description: |-
+                      ImagePullPolicy is the pull policy for the component's container. Defaults to IfNotPresent.
+                      Set it to Always when the image is referenced by a mutable tag, since a node that has already
+                      cached that tag will otherwise keep running the image it pulled first.
+                      More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+                    enum:
+                    - Always
+                    - Never
+                    - IfNotPresent
                     type: string
                   imagePullSecrets:
                     description: |-
@@ -6413,6 +6676,29 @@ spec:
                     additionalProperties:
                       type: string
                     description: podLabels for user selector or classify pods
+                    type: object
+                  readinessProbePolicy:
+                    description: ReadinessProbePolicy defines the timing policy for
+                      readiness probe.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          Minimum consecutive failures for the readiness probe to be considered failed.
+                          Defaults to 3.
+                        format: int32
+                        type: integer
+                      periodSeconds:
+                        description: |-
+                          How often (in seconds) to perform the readiness probe.
+                          Defaults to 5.
+                        format: int32
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          Number of seconds after which the readiness probe times out.
+                          Defaults to 1 (Kubernetes default).
+                        format: int32
+                        type: integer
                     type: object
                   replicas:
                     description: Replicas is the number of desired cn Pod.
@@ -6744,11 +7030,22 @@ spec:
                     description: serviceAccount for cn access cloud service.
                     type: string
                   skipDefaultSystemInit:
+                    description: |-
+                      SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+                      It must be false or omitted when SystemInitMode is set.
                     type: boolean
                   startTimeout:
                     description: pod start timeout, unit is second
                     format: int32
                     type: integer
+                  systemInitMode:
+                    description: |-
+                      SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+                      Both explicit modes keep the BE startup checks enabled.
+                    enum:
+                    - Operator
+                    - NodePrepared
+                    type: string
                   systemInitialization:
                     description: SystemInitialization for fe, be and cn setting system
                       parameters.
@@ -6758,6 +7055,37 @@ spec:
                         items:
                           type: string
                         type: array
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This is an alpha field and requires enabling the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       command:
                         description: Entrypoint array. Not executed within a shell.
                         items:
@@ -6766,6 +7094,30 @@ spec:
                       initImage:
                         description: Image for doris initialization, default is selectdb/alpine:latest.
                         type: string
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
                     type: object
                   tolerations:
                     description: (Optional) Tolerations for scheduling pods onto some
@@ -6807,6 +7159,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 required:
                 - image
                 type: object
@@ -8146,7 +8542,7 @@ spec:
                         description: the fe addresses if not deploy by crd, user can
                           use k8s deploy fe observer.
                         properties:
-                          :address:
+                          address:
                             description: the ip or domain array.
                             items:
                               type: string
@@ -8181,6 +8577,17 @@ spec:
                     type: array
                   image:
                     description: Image for a doris cn deployment.
+                    type: string
+                  imagePullPolicy:
+                    description: |-
+                      ImagePullPolicy is the pull policy for the component's container. Defaults to IfNotPresent.
+                      Set it to Always when the image is referenced by a mutable tag, since a node that has already
+                      cached that tag will otherwise keep running the image it pulled first.
+                      More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+                    enum:
+                    - Always
+                    - Never
+                    - IfNotPresent
                     type: string
                   imagePullSecrets:
                     description: |-
@@ -8455,6 +8862,29 @@ spec:
                     additionalProperties:
                       type: string
                     description: podLabels for user selector or classify pods
+                    type: object
+                  readinessProbePolicy:
+                    description: ReadinessProbePolicy defines the timing policy for
+                      readiness probe.
+                    properties:
+                      failureThreshold:
+                        description: |-
+                          Minimum consecutive failures for the readiness probe to be considered failed.
+                          Defaults to 3.
+                        format: int32
+                        type: integer
+                      periodSeconds:
+                        description: |-
+                          How often (in seconds) to perform the readiness probe.
+                          Defaults to 5.
+                        format: int32
+                        type: integer
+                      timeoutSeconds:
+                        description: |-
+                          Number of seconds after which the readiness probe times out.
+                          Defaults to 1 (Kubernetes default).
+                        format: int32
+                        type: integer
                     type: object
                   replicas:
                     description: Replicas is the number of desired cn Pod.
@@ -8798,6 +9228,37 @@ spec:
                         items:
                           type: string
                         type: array
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This is an alpha field and requires enabling the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
                       command:
                         description: Entrypoint array. Not executed within a shell.
                         items:
@@ -8806,6 +9267,30 @@ spec:
                       initImage:
                         description: Image for doris initialization, default is selectdb/alpine:latest.
                         type: string
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
                     type: object
                   tolerations:
                     description: (Optional) Tolerations for scheduling pods onto some
@@ -8847,6 +9332,50 @@ spec:
                           type: string
                       type: object
                     type: array
+                  volumePermissionMigration:
+                    description: VolumePermissionMigration controls the handling of
+                      previous PVC permissions.
+                    properties:
+                      mode:
+                        description: Mode defaults to Auto. VerifyOnly checks prepared
+                          volumes as the target identity.
+                        enum:
+                        - Auto
+                        - VerifyOnly
+                        type: string
+                      source:
+                        description: Source and Target specify the direction of an
+                          externally prepared migration.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                      target:
+                        description: VolumePermissionIdentity is the numeric owner
+                          of a workload's data.
+                        properties:
+                          gid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                          uid:
+                            format: int64
+                            minimum: 0
+                            type: integer
+                        required:
+                        - gid
+                        - uid
+                        type: object
+                    type: object
                 required:
                 - image
                 type: object
@@ -8868,6 +9397,21 @@ spec:
                   krb5ConfigMap:
                     description: Krb5ConfigMap is the name of configmap within 'krb5.conf'
                     type: string
+                type: object
+              runtimeConfigPersistence:
+                description: |-
+                  RuntimeConfigPersistence preserves mutable configuration on an existing PVC.
+                  When omitted, new clusters enable it where safe storage exists; existing
+                  clusters keep their previous behavior until explicitly migrated.
+                properties:
+                  enabled:
+                    description: |-
+                      Enabled overrides the operator's recorded default. Enabling an existing
+                      cluster requires the runtime configuration migration tool. Disabling an
+                      already enabled cluster is not supported because it would lose overrides.
+                    type: boolean
+                required:
+                - enabled
                 type: object
               sharedPersistentVolumeClaims:
                 description: SharedPersistentVolumeClaims used to configure the shared
@@ -9066,6 +9610,72 @@ spec:
                 required:
                 - componentCondition
                 type: object
+              conditions:
+                description: |-
+                  Conditions report the state of reconciliation that the component
+                  statuses do not show. Reconciled is False, with a reason and a message
+                  naming the component, when a configuration, an admission policy or a
+                  pending step stops the Operator from applying the desired state.
+                  VolumePermissionMigration is True while a PVC permission migration is in
+                  progress, and names a Pod of the migration that cannot start.
+                items:
+                  description: Condition contains details for one aspect of the current
+                    state of this API Resource.
+                  properties:
+                    lastTransitionTime:
+                      description: |-
+                        lastTransitionTime is the last time the condition transitioned from one status to another.
+                        This should be when the underlying condition changed.  If that is not known, then using the time when the API field changed is acceptable.
+                      format: date-time
+                      type: string
+                    message:
+                      description: |-
+                        message is a human readable message indicating details about the transition.
+                        This may be an empty string.
+                      maxLength: 32768
+                      type: string
+                    observedGeneration:
+                      description: |-
+                        observedGeneration represents the .metadata.generation that the condition was set based upon.
+                        For instance, if .metadata.generation is currently 12, but the .status.conditions[x].observedGeneration is 9, the condition is out of date
+                        with respect to the current state of the instance.
+                      format: int64
+                      minimum: 0
+                      type: integer
+                    reason:
+                      description: |-
+                        reason contains a programmatic identifier indicating the reason for the condition's last transition.
+                        Producers of specific condition types may define expected values and meanings for this field,
+                        and whether the values are considered a guaranteed API.
+                        The value should be a CamelCase string.
+                        This field may not be empty.
+                      maxLength: 1024
+                      minLength: 1
+                      pattern: ^[A-Za-z]([A-Za-z0-9_,:]*[A-Za-z0-9_])?$
+                      type: string
+                    status:
+                      description: status of the condition, one of True, False, Unknown.
+                      enum:
+                      - "True"
+                      - "False"
+                      - Unknown
+                      type: string
+                    type:
+                      description: type of condition in CamelCase or in foo.example.com/CamelCase.
+                      maxLength: 316
+                      pattern: ^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?(([A-Za-z0-9][-A-Za-z0-9_.]*)?[A-Za-z0-9])$
+                      type: string
+                  required:
+                  - lastTransitionTime
+                  - message
+                  - reason
+                  - status
+                  - type
+                  type: object
+                type: array
+                x-kubernetes-list-map-keys:
+                - type
+                x-kubernetes-list-type: map
               feStatus:
                 description: describe fe cluster status, record running, creating
                   and failed pods.
