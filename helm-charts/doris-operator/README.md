@@ -61,6 +61,27 @@ the Operator checks that it can list and watch each enabled cluster resource in 
 configured scope. If an API is missing, check the installed CRDs. If access is denied,
 check the Operator ServiceAccount's role and binding.
 
+### Bind management credentials from Secrets Store CSI
+
+Each entry in `dorisOperator.managementBindings` adds a read-only CSI mount to the Operator.
+The first four fields match a cluster and its node-side class. The last field names a
+SecretProviderClass in the Operator namespace. Both classes must expose the same
+`username` and plaintext `password`. The default list is empty.
+
+```yaml
+dorisOperator:
+  managementBindings:
+    - kind: DorisCluster
+      namespace: analytics
+      name: warehouse
+      authSecretProviderClass: node-login
+      operatorSecretProviderClass: warehouse-login
+```
+
+Use `kind: DorisDisaggregatedCluster` for disaggregated clusters. Wait for the Operator
+rollout before enabling CSI on the cluster. Remove unused bindings before reusing a name.
+See [account setup, namespace isolation and rotation](../../doc/operation/initial_password.md#management-credentials-with-secrets-store-csi).
+
 ### Validate installation Status
 Check the deployment status of Pods through the kubectl get pods command. Observe that the Pod of doris-operator is in the Running state and all containers in the Pod are ready, that means, the deployment is successful.
 ```Bash

@@ -119,3 +119,13 @@ func TestObserverScaleDownRequiresConfiguredSecret(t *testing.T) {
 		}
 	}
 }
+
+func TestObserverScaleDownRequiresManagementBinding(t *testing.T) {
+	cluster := rootTestCluster()
+	cluster.Spec.AuthSecretProviderClass = "unbound"
+	fc, _ := newFeController(t)
+	err := fc.dropObserverBySqlClient(context.Background(), fc.K8sclient, cluster)
+	if err == nil || !strings.Contains(err.Error(), "management CSI binding") {
+		t.Fatalf("expected missing CSI binding to stop observer removal, got %v", err)
+	}
+}

@@ -51,6 +51,17 @@
     helm install doris-disaggregated -f values.yaml doris-disaggregated
     ```
 
+## Manage nodes with Secrets Store CSI
+
+[Bind the Operator](../../doc/operation/initial_password.md#bind-the-operator-first) with
+`kind: DorisDisaggregatedCluster` and the cluster namespace and name. Leave `adminUser` empty.
+The FE and compute groups mount the class from their own namespace.
+
+```yaml
+clusterName: warehouse
+authSecretProviderClass: node-login
+```
+
 ## Configure BE startup settings
 
 Set `computeSpec.beConf` to add or replace individual settings in `be.conf`.

@@ -531,3 +531,103 @@ spec:
 		}
 	}
 }
+
+func TestManagementCSIConsumers(t *testing.T) {
+	for _, tc := range []struct {
+		name, manifest string
+		count          int
+	}{
+		{"integrated", `apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: warehouse, namespace: analytics}
+spec:
+  authSecretProviderClass: node-login
+  feSpec:
+    image: doris:fe
+    securityContext: &user {runAsUser: 10001, runAsGroup: 10001}
+    initialRootPasswordSecretProviderClass: root-init
+    initContainers: [{name: custom, image: custom:test}]
+  beSpec:
+    image: doris:be
+    enableWorkloadGroup: true
+    securityContext: *user
+  cnSpec: {image: doris:cn, securityContext: *user}
+  brokerSpec: {image: doris:broker, securityContext: *user}
+`, 4},
+		{"disaggregated", `apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata: {name: warehouse, namespace: analytics}
+spec:
+  authSecretProviderClass: node-login
+  metaService:
+    image: doris:ms
+    securityContext: &user {runAsUser: 10001, runAsGroup: 10001}
+    fdb: {address: "desc:id@127.0.0.1:4500"}
+  feSpec: {image: doris:fe, securityContext: *user}
+  computeGroups:
+  - {uniqueId: group-a, image: doris:be, securityContext: *user}
+  - {uniqueId: group-b, image: doris:be, securityContext: *user}
+`, 4},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m, err := decodeManifest(strings.NewReader(tc.manifest))
+			if err != nil {
+				t.Fatal(err)
+			}
+			components, _, err := buildComponents(context.Background(), testTemplateClient(t), m.object)
+			if err != nil || len(components) != tc.count {
+				t.Fatalf("rendered %d components: %v", len(components), err)
+			}
+			for _, c := range components {
+				if c.renderErr != nil {
+					t.Fatalf("%s: %v", c.name, c.renderErr)
+				}
+				pod := c.admissionPod().Spec
+				main := pod.Containers[0]
+				vol := slices.IndexFunc(pod.Volumes, func(v corev1.Volume) bool { return v.Name == "basic-auth" })
+				if c.name == "spec.metaService" {
+					if vol != -1 {
+						t.Fatal("MetaService must not receive node credentials")
+					}
+					continue
+				}
+				if vol < 0 {
+					t.Fatalf("%s: missing management credentials", c.name)
+				}
+				csi := pod.Volumes[vol].CSI
+				if csi == nil || csi.Driver != "secrets-store.csi.k8s.io" || !ptr.Deref(csi.ReadOnly, false) ||
+					csi.VolumeAttributes["secretProviderClass"] != "node-login" ||
+					!slices.Contains(main.VolumeMounts, corev1.VolumeMount{Name: "basic-auth", MountPath: "/etc/basic_auth", ReadOnly: true}) {
+					t.Fatalf("%s: missing read-only node mount", c.name)
+				}
+				if !slices.Contains(main.Command, "check-management-credentials") ||
+					!strings.Contains(strings.Join(slices.Concat(main.Command, main.Args), " "), "_entrypoint.sh $(ENV_FE_ADDR)") {
+					t.Fatalf("%s: missing check or lost entrypoint", c.name)
+				}
+				for _, env := range main.Env {
+					if env.Name == "USER" || env.Name == "PASSWD" {
+						t.Fatalf("%s: competing login environment", c.name)
+					}
+				}
+				for _, container := range slices.Concat(pod.InitContainers, pod.Containers[1:]) {
+					for _, mount := range container.VolumeMounts {
+						if mount.Name == "basic-auth" {
+							t.Fatalf("%s: leaked login to %s", c.name, container.Name)
+						}
+					}
+				}
+				if len(c.probePod("true").Spec.Volumes) != 0 {
+					t.Fatalf("%s: probe inherited credentials", c.name)
+				}
+			}
+			conflict, err := decodeManifest(strings.NewReader(strings.Replace(tc.manifest, "spec:", "spec:\n  authSecret: existing", 1)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, _, err = buildComponents(context.Background(), testTemplateClient(t), conflict.object)
+			if err == nil || !strings.Contains(err.Error(), "authSecretProviderClass") {
+				t.Fatalf("expected conflicting management sources to stop preflight, got %v", err)
+			}
+		})
+	}
+}

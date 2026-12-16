@@ -17,6 +17,14 @@
 
 
 dorisOperator:
+  # One read-only CSI mount per cluster and node-side SecretProviderClass.
+  # operatorSecretProviderClass must exist in the Operator's namespace.
+  managementBindings: []
+  # - kind: DorisCluster  # or DorisDisaggregatedCluster
+  #   namespace: analytics
+  #   name: warehouse
+  #   authSecretProviderClass: node-login
+  #   operatorSecretProviderClass: warehouse-login
   # Set to false only when this Operator does not manage DorisDisaggregatedCluster resources.
   startDisaggregatedOperator: true
   # the namespace of doris operator deployed, is not provided be set in values.yaml, please use the helm command specify, example "helm install -n doris"

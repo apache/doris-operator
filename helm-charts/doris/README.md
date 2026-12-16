@@ -64,10 +64,22 @@ Observe that the Pod of `doriscluster` is in the `Running` state and all contain
 
 ## Authentication Options
 
-The chart supports three authentication methods (in order of precedence):
+Choose a single management credential source under `dorisCluster`.
 1. `adminUser` - Plain text credentials (not recommended)
 2. `authSecret` - Helm creates a secret from base64 values
 3. `authSecretName` - Reference an existing secret (recommended)
+4. `authSecretProviderClass` - Mount an existing Secrets Store CSI class in the cluster namespace
+
+### Manage nodes with Secrets Store CSI
+
+First [bind the Operator](../../doc/operation/initial_password.md#bind-the-operator-first) to the same login.
+Then deploy these values in the matching namespace. The management class works with or without root initialization.
+
+```yaml
+dorisCluster:
+  name: warehouse
+  authSecretProviderClass: node-login
+```
 
 ### Using External Secret (Recommended)
 ```bash
@@ -99,7 +111,7 @@ dorisCluster:
   authSecretName: doris-auth
 ```
 
-The management Secret remains separate. Changing the mounted file does not rotate an existing root password.
+You can replace `authSecretName` with `authSecretProviderClass` for management. Changing the mounted file does not rotate an existing root password.
 See [initial root password configuration](../../doc/operation/initial_password.md#use-an-existing-secretproviderclass) for prerequisites and troubleshooting.
 
 ## Uninstall doriscluster

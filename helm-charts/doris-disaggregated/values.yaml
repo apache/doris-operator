@@ -25,7 +25,9 @@ Labels: {}
 adminUser: {}
 # name: doris
 # password: 123456
-
+# For CSI management credentials leave adminUser empty and configure the
+# matching dorisOperator.managementBindings entry in the Operator chart.
+authSecretProviderClass: ""
 
 # describe the ms specification for deploying.
 # Optional cluster policy field. Leave null to use the Operator default.

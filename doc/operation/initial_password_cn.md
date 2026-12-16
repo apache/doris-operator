@@ -1,9 +1,73 @@
 # 配置管理集群的用户名密码
 Doris 节点的管理需要通过用户名、密码以 mysql 协议连接活着的 fe 节点进行操作。Doris 实现[类似 RBAC 的权限管理机制](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization?_highlight=rbac#doris-%E5%86%85%E7%BD%AE%E7%9A%84%E9%89%B4%E6%9D%83%E6%96%B9%E6%A1%88)，节点的管理需要用户拥有 [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) 权限。Doris Operator 默认使用拥有所有权限的 root 用户无密码模式对 DorisCluster 资源配置的集群进行部署和管理。 root 用户添加密码后，需要在 DorisCluster 资源中显示配置拥有 Node_Priv 权限的用户名和密码，以便 Doris Operator 对集群进行自动化管理操作。   
-DorisCluster 资源提供两种方式来配置管理集群节点所需的用户名、密码，包括：环境变量配置的方式，以及使用 [Secret](https://kubernetes.io/docs/concepts/configuration/secret/) 配置的方式。配置集群管理的用户名和密码分为 3 种情况：  
-- 集群部署需初始化 root 用户密码；  
-- root 无密码部署下，自动化设置拥有管理权限的非 root 用户；  
-- 集群 root 无密码模式部署后，设置 root 用户密码。  
+管理凭据可以使用 Secrets Store CSI、Kubernetes Secret（`spec.authSecret`）或已弃用的 `spec.adminUser`。请只选择一种方式。root 初始密码单独配置。
+
+## 通过 Secrets Store CSI 提供管理凭据
+
+`DorisCluster` 和 `DorisDisaggregatedCluster` 均可让节点与 Operator 分别只读挂载外部凭据，无需同步到 Kubernetes Secret。请先升级 CRD 和 Operator，安装 [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) 和对应的 Provider。
+
+### 准备账号和文件
+
+使用已有的 root 或具备 `NODE_PRIV` 权限的专用账号。专用账号的创建和授权步骤见下文。若新集群初始化时设置了 root 密码，可先用匹配的 root 登录凭据启动，创建并授权专用账号后，再切换两端的凭据。Operator 不执行创建账号、授权或修改密码的 SQL。部分 Doris 镜像会先尝试无密码 root 登录，并可能在 root 无密码时创建账号。请设置数据库 root 密码以关闭无密码访问。
+
+分别在[节点 Pod 和 Operator Pod 所在的命名空间](https://secrets-store-csi-driver.sigs.k8s.io/concepts#secretproviderclass)创建 SecretProviderClass，授权各自的服务账号读取同一份外部登录凭据。如需避免同步 Kubernetes Secret，两端都不要配置 `secretObjects`。卷根目录需提供两个可读文件。
+
+| 文件 | 内容 |
+| --- | --- |
+| `username` | 登录用户名。禁止使用 `admin` 或包含冒号的名称。 |
+| `password` | 登录明文密码。请勿同时提供仅用于 root 初始化的 `passwordHash`。 |
+
+两个值均不能为空，允许末尾有一个 LF。由于镜像脚本会把凭据作为 Shell 参数传递，值中不能包含 ASCII 空白字符或 NUL。请使用包含 Bash 且启动脚本支持读取 `/etc/basic_auth` 的镜像。主容器每次启动前都会校验文件。Operator 不将凭据内容写入 Pod 配置、ConfigMap 或事件。镜像脚本可能通过命令行参数向客户端传递凭据，请使用可信镜像并限制 Pod 访问权限。
+
+### 先配置 Operator 绑定
+
+假设集群位于 `analytics` 命名空间，名称为 `warehouse`。管理员在 **Operator Helm Chart** 中配置以下内容。`warehouse-login` 必须位于 Operator 所在的命名空间。集群资源无法指定 Operator 的挂载路径或选择 Operator 端的类。
+
+```yaml
+dorisOperator:
+  managementBindings:
+    - kind: DorisCluster
+      namespace: analytics
+      name: warehouse
+      authSecretProviderClass: node-login
+      operatorSecretProviderClass: warehouse-login
+```
+
+使用 YAML 部署时，在 Operator Deployment 的 Pod 配置中追加以下卷和挂载，保留已有配置。`management` 后的四段路径依次为集群类型、命名空间、集群资源名称和节点端类名。存算分离集群请将类型改为 `DorisDisaggregatedCluster`。
+
+```yaml
+volumes:
+  - name: management-0
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: warehouse-login
+containers:
+  - name: dorisoperator  # 与现有容器名一致
+    volumeMounts:
+      - name: management-0
+        mountPath: /var/run/doris-operator/management/DorisCluster/analytics/warehouse/node-login
+        readOnly: true
+```
+
+先等 Operator 完成滚动更新。任一 CSI 卷挂载失败都可能影响整个 Operator Pod 启动。绑定按名称匹配，同名资源重建后仍会生效。复用集群名或命名空间前请移除旧绑定。
+
+### 配置集群
+
+在 `analytics` 下的集群中设置以下字段，同时移除 `authSecret` 和 `adminUser`。无需设置 root 初始化引用。
+
+```yaml
+spec:
+  authSecretProviderClass: node-login
+```
+
+Operator 将 `node-login` 只读挂载到 FE、BE、CN 和 Broker 主容器的 `/etc/basic_auth`，存算分离集群则挂载到 FE 和计算组主容器。请勿让其他挂载覆盖该路径，也不要设置 `USER` 或 `PASSWD` 环境变量。Operator 端绑定缺失或文件无效时，调谐会暂停，集群条件会显示 `InvalidConfiguration`。排查时请检查集群条件、Operator Pod 事件和节点容器启动日志。Operator 无法验证两个类是否映射到同一份凭据，也无法预先验证账号权限。
+
+### 轮换凭据
+
+Operator 每次执行管理 SQL 前都会重新读取挂载文件，节点在启动时读取。文件内容更新不会修改数据库密码或自动触发 Pod 滚动更新。建议先创建第二个具备管理权限的账号，更新两端外部凭据，等待 [CSI 轮换](https://secrets-store-csi-driver.sigs.k8s.io/topics/secret-auto-rotation) 或滚动更新 Operator Pod，然后逐步重启节点。验证节点注册和 Operator 管理 SQL 均成功后，再停用旧账号。如需修改类名，先添加新绑定，再更新集群引用。修改集群引用会改变 Pod 模板，可能触发节点滚动重启。
+
 ## 集群部署配置 root 用户密码
 
 部署时只能选择一种 root 初始密码来源。无论选择哪种方式，节点加入集群和 Operator 执行 SQL 时使用的管理凭据都需要单独配置。
@@ -40,7 +104,7 @@ spec:
 
 升级已有集群时，省略该字段即可保持原有 Pod 模板，无需安装 CSI 驱动。新增、修改或删除该引用会改变 FE Pod 模板，可能触发滚动重启。
 
-**管理凭据独立配置。** `passwordHash` 仅用于初始化，不能用作 `spec.authSecret` 中的登录密码。如果使用 root 管理集群，该 Secret 仍需保存 root 的明文密码。若使用专用账号，请先确保账号已存在并拥有 `NODE_PRIV` 权限，此功能不会自动创建该账号。
+**管理凭据独立配置。** `passwordHash` 仅用于初始化，通过 `spec.authSecret` 或 `spec.authSecretProviderClass` 管理集群时仍需提供登录明文密码。若使用专用账号，请先确保账号已存在并拥有 `NODE_PRIV` 权限，此功能不会自动创建该账号。
 
 ### 在 fe.conf 中设置哈希
 

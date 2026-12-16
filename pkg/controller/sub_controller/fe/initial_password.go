@@ -29,7 +29,6 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
-	"k8s.io/utils/ptr"
 )
 
 const (
@@ -130,10 +129,7 @@ func prepareInitialRootPassword(class string, pod *corev1.PodSpec) {
 		main.VolumeMounts = append(main.VolumeMounts, prepared)
 	}
 	pod.Volumes = append(pod.Volumes,
-		corev1.Volume{Name: rootSecretVolume, VolumeSource: corev1.VolumeSource{CSI: &corev1.CSIVolumeSource{
-			Driver: "secrets-store.csi.k8s.io", ReadOnly: ptr.To(true),
-			VolumeAttributes: map[string]string{"secretProviderClass": class},
-		}}},
+		resource.SecretProviderClassVolume(rootSecretVolume, class),
 		corev1.Volume{Name: rootConfigVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 			Medium: corev1.StorageMediumMemory,
 		}}},

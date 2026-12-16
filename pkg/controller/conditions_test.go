@@ -650,3 +650,61 @@ func TestDorisClusterReportsCleanupFailure(t *testing.T) {
 		t.Fatalf("condition=%+v", got)
 	}
 }
+
+func TestManagementCSIBindingRequiredBeforeReconcile(t *testing.T) {
+	ctx := context.Background()
+	meta := metav1.ObjectMeta{Namespace: "analytics", Name: "warehouse"}
+	dcr := &dorisv1.DorisCluster{ObjectMeta: meta}
+	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: meta}
+	dcr.Spec.AuthSecretProviderClass = "unbound"
+	ddc.Spec.AuthSecretProviderClass = "unbound"
+	for _, obj := range []client.Object{dcr, ddc} {
+		api := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithStatusSubresource(obj).WithObjects(obj).Build()
+		key := client.ObjectKeyFromObject(obj)
+		recorder := record.NewFakeRecorder(2)
+		reconcile := (&DorisClusterReconciler{Client: api, Recorder: recorder}).Reconcile
+		if obj == ddc {
+			reconcile = (&DisaggregatedClusterReconciler{Client: api, Recorder: recorder}).Reconcile
+		}
+		res, err := reconcile(ctx, ctrl.Request{NamespacedName: key})
+		if err != nil || res.RequeueAfter == 0 {
+			t.Fatalf("%T: missing binding should block and requeue: %+v, %v", obj, res, err)
+		}
+		got := reconciledCondition(t, api, obj)
+		if got == nil || got.Status != metav1.ConditionFalse || got.Reason != condition.ReasonInvalidConfiguration ||
+			!strings.Contains(got.Message, "management CSI binding") {
+			t.Fatalf("%T: expected management binding condition, got %+v", obj, got)
+		}
+	}
+}
+
+func TestManagementCSIAdmission(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		class, secret string
+		inline, valid bool
+	}{
+		{"node-login", "", false, true},
+		{"../other", "", false, false},
+		{"node-login", "secret", false, false},
+		{"node-login", "", true, false},
+	} {
+		dcr := &dorisv1.DorisCluster{}
+		ddc := &dv1.DorisDisaggregatedCluster{}
+		dcr.Spec.AuthSecretProviderClass, ddc.Spec.AuthSecretProviderClass = tc.class, tc.class
+		dcr.Spec.AuthSecret, ddc.Spec.AuthSecret = tc.secret, tc.secret
+		if tc.inline {
+			dcr.Spec.AdminUser = &dorisv1.AdminUser{Name: "legacy"}
+			ddc.Spec.AdminUser = &dv1.AdminUser{Name: "legacy"}
+		}
+		_, a := dcr.ValidateCreate(ctx, dcr)
+		_, b := dcr.ValidateUpdate(ctx, dcr, dcr)
+		_, c := ddc.ValidateCreate(ctx, ddc)
+		_, d := ddc.ValidateUpdate(ctx, ddc, ddc)
+		for _, err := range []error{a, b, c, d} {
+			if (err == nil) != tc.valid {
+				t.Errorf("unexpected admission result for %+v: %v", tc, err)
+			}
+		}
+	}
+}

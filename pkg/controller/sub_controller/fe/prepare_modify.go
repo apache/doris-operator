@@ -101,14 +101,25 @@ func (fc *Controller) safeScaleDown(cluster *v1.DorisCluster, ost *appv1.Statefu
 	return
 }
 
+func managementCredentials(ctx context.Context, c client.Client, cluster *v1.DorisCluster) (string, string, error) {
+	if cluster.Spec.AuthSecretProviderClass != "" {
+		return resource.ReadManagementCSI(cluster)
+	}
+	secret, err := k8s.GetManagementSecret(ctx, c, cluster.Namespace, cluster.Spec.AuthSecret)
+	if err != nil {
+		return "", "", err
+	}
+	user, password := v1.GetClusterSecret(cluster, secret)
+	return user, password, nil
+}
+
 // dropObserverBySqlClient handles doris'SQL(drop frontend) through the MySQL client when dealing with scale in observer
 // targetDCR is new dcr
 func (fc *Controller) dropObserverBySqlClient(ctx context.Context, k8sclient client.Client, targetDCR *v1.DorisCluster) error {
-	secret, err := k8s.GetManagementSecret(ctx, k8sclient, targetDCR.Namespace, targetDCR.Spec.AuthSecret)
+	adminUserName, password, err := managementCredentials(ctx, k8sclient, targetDCR)
 	if err != nil {
 		return err
 	}
-	adminUserName, password := v1.GetClusterSecret(targetDCR, secret)
 	// get host and port
 	serviceName := v1.GenerateExternalServiceName(targetDCR, v1.Component_FE)
 	// When the operator and dcr are deployed in different namespace, it will be inaccessible, so need to add the dcr svc namespace

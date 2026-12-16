@@ -1,9 +1,73 @@
 # Configuring the Username and Password for the Management Cluster
 The management of Doris nodes requires connecting to the live FE nodes via the MySQL protocol using a username and password for operations. Doris implements [a permission management mechanism similar to RBAC](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization?_highlight=rbac#doris-%E5%86%85%E7%BD%AE%E7%9A%84%E9%89%B4%E6%9D%83%E6%96%B9%E6%A1%88), and the management of nodes requires the user to have the [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) permission. By default, Doris Operator deploys and manages the cluster configured with DorisCluster resources using the root user with all permissions in passwordless mode. After adding a password to the root user, it is necessary to explicitly configure the username and password with Node_Priv permission in the DorisCluster resource, so that Doris Operator can perform automated management operations on the cluster.  
-DorisCluster resources provide two ways to configure the username and password required for managing cluster nodes, including:   
-- the way of environment variable configuration and the way of using Secret.   
-- Configuring the username and password for cluster management can be divided into three cases: initializing the root user password during cluster deployment;   
-- automatically setting a non-root user with management permissions in the root passwordless deployment; setting the root user password after deploying the cluster in root passwordless mode.    
+Choose one management source for a cluster. Use Secrets Store CSI, a Kubernetes Secret (`spec.authSecret`) or the deprecated `spec.adminUser` fields. Root initialization is a separate choice.
+
+## Management credentials with Secrets Store CSI
+
+Use this option for a `DorisCluster` or `DorisDisaggregatedCluster` when both the nodes and the Operator need to log in without syncing credentials to a Kubernetes Secret. Upgrade the CRDs and Operator first. Install the [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) and your provider.
+
+### Prepare the account and files
+
+Use an existing user with `NODE_PRIV` or root. For a dedicated account, follow the CREATE USER and GRANT steps below before switching. For a new database initialized with a root password, bootstrap with the matching root login, provision the dedicated account and then switch both consumers. The Operator does not issue CREATE USER, GRANT or password changes. Some Doris images try passwordless root first and can provision an account if root has no password. Set the database root password to prevent passwordless access.
+
+Create a [SecretProviderClass in each consuming namespace](https://secrets-store-csi-driver.sigs.k8s.io/concepts#secretproviderclass). Grant the respective Pod service accounts access to the same external login. Omit `secretObjects` on both classes to avoid Secret sync. Each volume must expose two readable files at its root.
+
+| File | Required content |
+| --- | --- |
+| `username` | The login name. Do not use `admin` or a name containing a colon. |
+| `password` | The plaintext login password. Omit `passwordHash`, which is only for root initialization. |
+
+Each value must be nonempty with no ASCII whitespace or NUL bytes. One final LF is allowed. The image scripts use shell arguments, so whitespace can change the login. Use images with Bash and entrypoints that read `/etc/basic_auth`. The check runs before each container start. The Operator does not put credential values into Pod specs, ConfigMaps or events. Restrict access to the Pods and use trusted images because the entrypoints can pass credentials to client processes.
+
+### Bind the Operator first
+
+For a cluster named `warehouse` in namespace `analytics`, an administrator installs these **Operator chart** values. The class `warehouse-login` belongs to the Operator namespace. Only the administrator controls the Operator mount.
+
+```yaml
+dorisOperator:
+  managementBindings:
+    - kind: DorisCluster
+      namespace: analytics
+      name: warehouse
+      authSecretProviderClass: node-login
+      operatorSecretProviderClass: warehouse-login
+```
+
+For a manifest installation, add the following to the Operator Deployment Pod spec, keeping its existing mounts and volumes. The path segments after `management` are the exact cluster kind, namespace, resource name and node class name. Use `DorisDisaggregatedCluster` for a disaggregated cluster.
+
+```yaml
+volumes:
+  - name: management-0
+    csi:
+      driver: secrets-store.csi.k8s.io
+      readOnly: true
+      volumeAttributes:
+        secretProviderClass: warehouse-login
+containers:
+  - name: dorisoperator  # match the existing container
+    volumeMounts:
+      - name: management-0
+        mountPath: /var/run/doris-operator/management/DorisCluster/analytics/warehouse/node-login
+        readOnly: true
+```
+
+Wait for the Operator rollout. A CSI mount failure can prevent the entire Operator Pod from starting. Remove stale bindings before reusing a cluster name or namespace. Bindings follow names across deletion and recreation.
+
+### Configure the cluster
+
+Set the following field on the cluster in `analytics`. Remove `authSecret` and `adminUser` in the same update. No root initialization reference is required.
+
+```yaml
+spec:
+  authSecretProviderClass: node-login
+```
+
+The Operator mounts `node-login` read-only at `/etc/basic_auth` in the main FE, BE, CN and Broker containers, or in the disaggregated FE and compute containers. Avoid overlapping mounts and `USER` or `PASSWD` environment overrides. A missing or invalid Operator binding blocks reconciliation with `InvalidConfiguration`. Check the cluster conditions, Operator Pod events and node container startup logs. The Operator cannot verify that the two classes map to the same login or that the database grants the required privileges.
+
+### Rotate credentials
+
+The Operator rereads its files for each management SQL operation. Node entrypoints read the files at startup. Changing a mounted file neither changes the database password nor triggers a Pod rollout. For a staged switch, create a second account with `NODE_PRIV`, publish its login on both sides, wait for [CSI rotation](https://secrets-store-csi-driver.sigs.k8s.io/topics/secret-auto-rotation) or roll the Operator Pod, then roll the nodes and verify registration and Operator SQL before retiring the old account. When changing class names, add the new binding before updating the cluster. Changing the cluster reference updates the Pod template and may restart nodes.
+
 ## Configuring the Root User Password during Cluster Deployment
 
 Choose one source for the initial root password. Both options require separate management credentials for node registration and Operator SQL operations.
@@ -40,7 +104,7 @@ The first FE initializes root only when it creates a database. Every new FE Pod 
 
 When upgrading an existing cluster, omit the field to keep the current Pod template and avoid a CSI dependency. Adding, changing or removing the class reference changes the FE Pod template and can trigger a rolling restart.
 
-**Configure management credentials separately.** The `passwordHash` file is for initialization only. It cannot serve as the login password in `spec.authSecret`. If you manage the cluster as root, that Secret still needs the plaintext root password. If using a dedicated account, ensure it already exists with `NODE_PRIV`. This option does not provision that account.
+**Configure management credentials separately.** The `passwordHash` file is for initialization only. Management via `spec.authSecret` or `spec.authSecretProviderClass` requires the plaintext login password. If using a dedicated account, ensure it already exists with `NODE_PRIV`. This option does not provision that account.
 
 ### Set the hash in fe.conf
 

@@ -327,5 +327,8 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	if err := runtimeuser.AttachHelper(&cnStatefulSet, policy.WorkloadGroup); err != nil {
 		return nil, err
 	}
+	if err := resource.MountManagementCSI(&cnStatefulSet, dcr); err != nil {
+		return nil, err
+	}
 	return resource.WithPodExtensions(&cnStatefulSet, &cnSpec.PodExtensions, "spec.cnSpec")
 }

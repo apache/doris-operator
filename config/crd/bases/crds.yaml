@@ -71,6 +71,16 @@ spec:
                   the name of secret that type is `kubernetes.io/basic-auth` and contains keys username, password for management doris node in cluster as fe, be register.
                   the password key is `password`. the username defaults to `root` and is omitempty.
                 type: string
+              authSecretProviderClass:
+                description: |-
+                  AuthSecretProviderClass names a Secrets Store CSI SecretProviderClass in
+                  the cluster namespace for node registration. Provide username and plaintext
+                  password files for root or a user with NODE_PRIV. Requires a separate
+                  Operator mount binding. Mutually exclusive with authSecret and adminUser.
+                maxLength: 253
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
+                type: string
               beSpec:
                 description: defines the be cluster state pod that will be created
                   by operator.
@@ -15345,7 +15355,7 @@ spec:
                       in this namespace for new databases only. Provide username (root) and exactly
                       one of passwordHash (a '*' followed by 40 hex digits, double SHA-1) or password
                       (plaintext). Do not also set initial_root_password in FE configuration.
-                      Management credentials are configured separately with spec.authSecret.
+                      Management credentials are configured separately with authSecret or authSecretProviderClass.
                     maxLength: 253
                     minLength: 1
                     pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
@@ -16552,6 +16562,16 @@ spec:
                 description: |-
                   the name of secret that type is `kubernetes.io/basic-auth` and contains keys username, password for management doris node in cluster as fe, be register.
                   the password key is `password`. the username defaults to `root` and is omitempty.
+                type: string
+              authSecretProviderClass:
+                description: |-
+                  AuthSecretProviderClass names a Secrets Store CSI SecretProviderClass in
+                  the cluster namespace for node registration. Provide username and plaintext
+                  password files for root or a user with NODE_PRIV. Requires a separate
+                  Operator mount binding. Mutually exclusive with authSecret and adminUser.
+                maxLength: 253
+                minLength: 1
+                pattern: ^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$
                 type: string
               computeGroups:
                 description: ComputeGroups describe a list of ComputeGroup, ComputeGroup

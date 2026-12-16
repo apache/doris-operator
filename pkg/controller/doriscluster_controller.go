@@ -45,6 +45,7 @@ import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
@@ -142,6 +143,13 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if !dcr.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.resourceClean(ctx, dcr)
+	}
+
+	// Require the administrator's binding before rolling out node credentials.
+	if dcr.Spec.AuthSecretProviderClass != "" {
+		if _, _, err := resource.ReadManagementCSI(dcr); err != nil {
+			return r.stop(ctx, dcr, []componentResult{{err: err}})
+		}
 	}
 
 	if err := feheap.EnsurePolicy(ctx, r.Client, dcr); err != nil {

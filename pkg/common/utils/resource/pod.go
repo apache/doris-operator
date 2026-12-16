@@ -670,13 +670,10 @@ func buildBaseEnvs(dcr *v1.DorisCluster) []corev1.EnvVar {
 			})
 		}
 	} else {
-		defaultEnvs = append(defaultEnvs, []corev1.EnvVar{{
-			Name:  ADMIN_USER,
-			Value: DEFAULT_ADMIN_USER,
-		}, {
-			Name:  DORIS_ROOT_KEY,
-			Value: DEFAULT_ROOT_PATH,
-		}}...)
+		if dcr.Spec.AuthSecretProviderClass == "" {
+			defaultEnvs = append(defaultEnvs, corev1.EnvVar{Name: ADMIN_USER, Value: DEFAULT_ADMIN_USER})
+		}
+		defaultEnvs = append(defaultEnvs, corev1.EnvVar{Name: DORIS_ROOT_KEY, Value: DEFAULT_ROOT_PATH})
 	}
 
 	return defaultEnvs

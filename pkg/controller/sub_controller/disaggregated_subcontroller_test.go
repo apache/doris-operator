@@ -154,3 +154,13 @@ func TestDisaggregatedManagementCredentials(t *testing.T) {
 	}
 	check("operator", "configured")
 }
+
+func TestDisaggregatedManagementCSIRequiresBinding(t *testing.T) {
+	d := DisaggregatedSubDefaultController{}
+	ddc := &v1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "warehouse"}}
+	ddc.Spec.AuthSecretProviderClass = "unbound"
+	user, password, err := d.GetManagementAdminUserAndPWD(context.Background(), ddc)
+	if err == nil || user != "" || password != "" {
+		t.Fatalf("expected missing CSI binding to stop SQL without fallback, got %v", err)
+	}
+}
