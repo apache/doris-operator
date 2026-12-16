@@ -453,3 +453,18 @@ func TestComputeGroupExpandsPVCsThenScalesUp(t *testing.T) {
 		})
 	}
 }
+
+func TestComputeGroupSQLRequiresManagementSecret(t *testing.T) {
+	ddc := newTestDDC()
+	ddc.Spec.AuthSecret = "management"
+	dcgs := &DisaggregatedComputeGroupsController{}
+	st := newTestStatefulSet(ddc.Namespace, "group", "100Gi")
+	dcgs.K8sclient = fake.NewClientBuilder().WithObjects(st).Build()
+	if db, err := dcgs.getMasterSqlClient(context.Background(), ddc); db != nil || !apierrors.IsNotFound(err) {
+		t.Fatalf("expected missing Secret before connecting to the master FE, got %v", err)
+	}
+	ddc.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{{UniqueId: "group", StatefulsetName: st.Name}}
+	if err := dcgs.UpdateComponentStatus(ddc); !apierrors.IsNotFound(err) {
+		t.Fatalf("expected missing Secret while recording compute group IDs, got %v", err)
+	}
+}

@@ -320,7 +320,10 @@ func (dcgs *DisaggregatedComputeGroupsController) decommissionSnapshot(ctx conte
 	}
 	// Allow two configured synchronization periods, and still verify FE state.
 	snapshot.SyncWait = 2 * interval
-	user, password := dcgs.GetManagementAdminUserAndPWD(ctx, cluster)
+	user, password, err := dcgs.GetManagementAdminUserAndPWD(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
 	tlsConfig, secretName := dcgs.DisaggregatedSubDefaultController.FindSecretTLSConfig(feConf, cluster)
 	secret, err := k8s.GetSecret(ctx, dcgs.K8sclient, cluster.Namespace, secretName)
 	if tlsConfig != nil && err != nil {

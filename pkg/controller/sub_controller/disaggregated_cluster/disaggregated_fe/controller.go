@@ -397,14 +397,16 @@ func (dfc *DisaggregatedFEController) recycleResources(ctx context.Context, ddc 
 }
 
 func (dfc *DisaggregatedFEController) masterDB(ctx context.Context, cluster *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*mysql.DB, error) {
-	adminUserName, password := dfc.GetManagementAdminUserAndPWD(ctx, cluster)
+	adminUserName, password, err := dfc.GetManagementAdminUserAndPWD(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
 
 	host := cluster.GetFEVIPAddresss()
 	queryPort := resource.GetPort(confMap, resource.QUERY_PORT)
 	tlsConfig, secretName := dfc.DisaggregatedSubDefaultController.FindSecretTLSConfig(confMap, cluster)
 	var secret *corev1.Secret
 	if secretName != "" {
-		var err error
 		secret, err = k8s.GetSecret(ctx, dfc.K8sclient, cluster.Namespace, secretName)
 		if err != nil {
 			return nil, err

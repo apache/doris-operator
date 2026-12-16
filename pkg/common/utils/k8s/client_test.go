@@ -18,6 +18,7 @@ package k8s
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/FoundationDB/fdb-kubernetes-operator/api/v1beta2"
@@ -254,5 +255,46 @@ func TestApplyStatefulSetReturnsConflict(t *testing.T) {
 	err := ApplyStatefulSet(context.Background(), c, st.DeepCopy(), func(_, _ *appv1.StatefulSet) bool { return false })
 	if !apierrors.IsConflict(err) {
 		t.Fatalf("expected conflict to stop reconciliation, got %v", err)
+	}
+}
+
+func TestGetManagementSecret(t *testing.T) {
+	ctx := context.Background()
+	if secret, err := GetManagementSecret(ctx, nil, "test", ""); err != nil || secret != nil {
+		t.Fatal("an unset authSecret should skip the Secret lookup")
+	}
+
+	denied := apierrors.NewForbidden(corev1.Resource("secrets"), "login", nil)
+	c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+			return denied
+		},
+	}).Build()
+	if secret, err := GetManagementSecret(ctx, c, "test", "login"); secret != nil || !apierrors.IsForbidden(err) {
+		t.Fatalf("expected the API error, got %v", err)
+	}
+
+	for _, tc := range []struct {
+		name  string
+		data  map[string][]byte
+		valid bool
+	}{
+		{"no data", nil, false},
+		{"missing password", map[string][]byte{"username": []byte("sensitive-user")}, false},
+		{"explicit empty password", map[string][]byte{"password": {}}, true},
+		{"password only", map[string][]byte{"password": []byte("configured")}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			obj := &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "login"}, Data: tc.data}
+			c := fake.NewClientBuilder().WithObjects(obj).Build()
+			secret, err := GetManagementSecret(ctx, c, "test", "login")
+			if tc.valid {
+				if err != nil || secret == nil || string(secret.Data["password"]) != string(tc.data["password"]) {
+					t.Fatalf("valid Secret rejected or changed: %v", err)
+				}
+			} else if err == nil || secret != nil || !strings.Contains(err.Error(), "test/login") || !strings.Contains(err.Error(), "password") || strings.Contains(err.Error(), "sensitive-user") {
+				t.Fatalf("expected an error identifying only the Secret and missing key, got %v", err)
+			}
+		})
 	}
 }

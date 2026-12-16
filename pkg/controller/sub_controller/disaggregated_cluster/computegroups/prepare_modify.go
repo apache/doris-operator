@@ -141,7 +141,10 @@ func dropBackendEnsuringAbsent(sqlClient *mysql.DB, target *mysql.Backend) error
 
 func (dcgs *DisaggregatedComputeGroupsController) getMasterSqlClient(ctx context.Context, cluster *dv1.DorisDisaggregatedCluster) (*mysql.DB, error) {
 	// get user and password
-	adminUserName, password := dcgs.GetManagementAdminUserAndPWD(ctx, cluster)
+	adminUserName, password, err := dcgs.GetManagementAdminUserAndPWD(ctx, cluster)
+	if err != nil {
+		return nil, err
+	}
 
 	// get host and port
 	// When the operator and dcr are deployed in different namespace, it will be inaccessible, so need to add the dcr svc namespace

@@ -17,11 +17,15 @@
 package fe
 
 import (
+	"context"
+	"strings"
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
 func Test_safeScaleDown(t *testing.T) {
@@ -94,6 +98,24 @@ func Test_safeScaleDown(t *testing.T) {
 		fc.safeScaleDown(dcrs[i], osts[i])
 		if *dcrs[i].Spec.FeSpec.Replicas != res[i] {
 			t.Errorf("Test_safeScaleDown failed, cluster fe replicas %d, expect result %d", *dcrs[i].Spec.FeSpec.Replicas, res[i])
+		}
+	}
+}
+
+func TestObserverScaleDownRequiresConfiguredSecret(t *testing.T) {
+	cluster := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test"}}
+	cluster.Spec.FeSpec = &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: resource.GetInt32Pointer(3)}}
+	cluster.Spec.AuthSecret = "management"
+	st := &appv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: dorisv1.GenerateComponentStatefulSetName(cluster, dorisv1.Component_FE)},
+		Spec:       appv1.StatefulSetSpec{Replicas: resource.GetInt32Pointer(4)},
+	}
+	fc, _ := newFeController(t, st)
+	for _, legacy := range []*dorisv1.AdminUser{nil, {Name: "legacy", Password: "legacy-password"}} {
+		cluster.Spec.AdminUser = legacy
+		err := fc.prepareStatefulsetApply(context.Background(), cluster, dorisv1.ComponentStatus{})
+		if !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "test/management") || strings.Contains(err.Error(), "legacy-password") {
+			t.Fatalf("expected the missing management Secret to stop scale-down, got %v", err)
 		}
 	}
 }

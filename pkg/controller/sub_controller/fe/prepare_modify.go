@@ -104,8 +104,10 @@ func (fc *Controller) safeScaleDown(cluster *v1.DorisCluster, ost *appv1.Statefu
 // dropObserverBySqlClient handles doris'SQL(drop frontend) through the MySQL client when dealing with scale in observer
 // targetDCR is new dcr
 func (fc *Controller) dropObserverBySqlClient(ctx context.Context, k8sclient client.Client, targetDCR *v1.DorisCluster) error {
-	// get adminuserName and pwd
-	secret, _ := k8s.GetSecret(ctx, k8sclient, targetDCR.Namespace, targetDCR.Spec.AuthSecret)
+	secret, err := k8s.GetManagementSecret(ctx, k8sclient, targetDCR.Namespace, targetDCR.Spec.AuthSecret)
+	if err != nil {
+		return err
+	}
 	adminUserName, password := v1.GetClusterSecret(targetDCR, secret)
 	// get host and port
 	serviceName := v1.GenerateExternalServiceName(targetDCR, v1.Component_FE)

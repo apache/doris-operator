@@ -310,19 +310,16 @@ func (d *DisaggregatedSubDefaultController) RestrictConditionsEqual(new *appv1.S
 	}
 }
 
-func (d *DisaggregatedSubDefaultController) GetManagementAdminUserAndPWD(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) (string, string) {
-	adminUserName := "root"
-	password := ""
-	if ddc.Spec.AuthSecret != "" {
-		secret, _ := k8s.GetSecret(ctx, d.K8sclient, ddc.Namespace, ddc.Spec.AuthSecret)
-		adminUserName, password = resource.GetDorisLoginInformation(secret)
-	} else if ddc.Spec.AdminUser != nil {
-		adminUserName = ddc.Spec.AdminUser.Name
-		password = ddc.Spec.AdminUser.Password
+func (d *DisaggregatedSubDefaultController) GetManagementAdminUserAndPWD(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) (string, string, error) {
+	secret, err := k8s.GetManagementSecret(ctx, d.K8sclient, ddc.Namespace, ddc.Spec.AuthSecret)
+	if err != nil {
+		return "", "", err
 	}
-
-	return adminUserName, password
-
+	if secret == nil && ddc.Spec.AdminUser != nil {
+		return ddc.Spec.AdminUser.Name, ddc.Spec.AdminUser.Password, nil
+	}
+	user, password := resource.GetDorisLoginInformation(secret)
+	return user, password, nil
 }
 
 // add cluster specification on container spec. this is useful to add common spec on different type pods, example: kerberos volume for fe and be.
