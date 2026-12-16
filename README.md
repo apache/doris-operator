@@ -39,6 +39,17 @@ kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl 
 >[!WARNING]
 >When custom the FE startup configuration, please set  `enable_fqdn_mode=true`. Please refer to [the official doc](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster) for how to use.
 
+### Installing from source
+
+`make install` uses server-side apply to install or update both the `DorisCluster`
+and `DorisDisaggregatedCluster` definitions. `make deploy` runs this step before
+deploying the controller. Both commands use the current kubectl context.
+
+`make undeploy` removes the controller and its namespace, including resources in
+that namespace. It leaves the cluster-wide definitions in place. To remove both
+definitions, use `make uninstall`. It checks all namespaces first and stops if
+either kind of Doris cluster still exists or the check fails.
+
 ## Documentation
 - integration of storage and computation
   - [deploy doris operator on kubernetes](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-operator/)

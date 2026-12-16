@@ -38,6 +38,14 @@ kubectl apply -f https://raw.githubusercontent.com/apache/doris-operator/$(curl 
 >[!WARNING]
 >1. 当定制化 FE 启动配置时，请设置 `enable_fqdn_mode=true`。请参考[官方文档](https://doris.apache.org/zh-CN/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)了解更详细的使用介绍。
 
+### 从源码安装
+
+`make install` 通过服务端应用安装或更新 `DorisCluster` 和 `DorisDisaggregatedCluster` 两种资源定义。
+`make deploy` 会先完成这一步，再部署控制器。两个命令都使用 kubectl 当前选中的集群。
+
+`make undeploy` 删除控制器及其命名空间，包括该命名空间内的资源，保留两种集群级资源定义。
+如需删除这两种定义，请使用 `make uninstall`。它会先检查所有命名空间。只要仍有任意一种 Doris 集群，或检查失败，命令就会停止。
+
 ## 文档
 - 存算一体
     - [deploy doris operator on kubernetes](https://doris.apache.org/zh-CN/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-operator/)

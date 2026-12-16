@@ -162,22 +162,31 @@ ifndef ignore-not-found
   ignore-not-found = false
 endif
 
+# The generated CRDs exceed the client-side apply annotation size limit.
 .PHONY: install
-install: manifests kustomize ## Install CRDs into the K8s cluster specified in ~/.kube/config.
-	$(KUSTOMIZE) build config/crd | kubectl apply -f -
+install: manifests ## Install or upgrade the DorisCluster and DorisDisaggregatedCluster CRDs.
+	kubectl apply --server-side -k config/crd
 
 .PHONY: uninstall
-uninstall: manifests kustomize ## Uninstall CRDs from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	$(KUSTOMIZE) build config/crd | kubectl delete --ignore-not-found=$(ignore-not-found) -f -
+uninstall: manifests ## Delete both Doris CRDs only when no Doris clusters remain in any namespace.
+	@crds=$$(kubectl get -k config/crd --ignore-not-found -o name) || exit 1; \
+	for crd in $$crds; do \
+		instances=$$(kubectl get "$${crd#*/}" --all-namespaces -o name) || exit 1; \
+		if [[ -n "$$instances" ]]; then \
+			echo "Refusing to uninstall Doris CRDs while instances of $$crd exist" >&2; \
+			exit 1; \
+		fi; \
+	done
+	kubectl delete --ignore-not-found=$(ignore-not-found) -k config/crd
 
 .PHONY: deploy
-deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in ~/.kube/config.
+deploy: install kustomize ## Install the CRDs and deploy the controller.
 	cd config/manager && $(KUSTOMIZE) edit set image controller=${IMG}
-	$(KUSTOMIZE) build config/default | kubectl apply -f -
+	$(KUSTOMIZE) build config/controller | kubectl apply -f -
 
 .PHONY: undeploy
-undeploy: ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
-	$(KUSTOMIZE) build config/default | kubectl delete --ignore-not-found=$(ignore-not-found) -f -
+undeploy: kustomize ## Remove the controller and its namespace, keeping both CRDs.
+	$(KUSTOMIZE) build config/controller | kubectl delete --ignore-not-found=$(ignore-not-found) -f -
 
 ##@ Build Dependencies
 
