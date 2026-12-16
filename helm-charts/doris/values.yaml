@@ -53,6 +53,11 @@ dorisCluster:
 runtimeConfigPersistence: null
 
 feSpec:
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
   # Optional same-namespace SecretProviderClass for first startup only.
   # Expose username (root) and exactly one of passwordHash (Doris hash) or password (plaintext).
   # Configure management access separately.
@@ -236,6 +241,11 @@ feSpec:
   serviceAccount: ""
 
 beSpec:
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
@@ -419,6 +429,11 @@ beSpec:
   serviceAccount: ""
 
 cnSpec:
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
   # volumePermissionMigration: {mode: VerifyOnly}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the CN identity.
   # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
@@ -615,6 +630,11 @@ cnSpec:
       #       averageUtilization: 30
 
 brokerSpec:
+  # User init containers run after the Operator's initialization steps.
+  # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
+  initContainers: []
+  extraVolumes: []
+  extraVolumeMounts: []
   # annotations for broker pods and service
   annotations: {}
   replicas: 3

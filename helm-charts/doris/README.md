@@ -3,6 +3,13 @@
 
 This chart for deploying doris on kubernetes use Doris-Operator. Before using this chart, please install doris-operator as [install doc](https://artifacthub.io/packages/helm/doris/doris-operator).  
 
+## Custom init containers
+
+Set `initContainers`, `extraVolumes` and `extraVolumeMounts` under a component
+(feSpec, beSpec, cnSpec and brokerSpec). Use `env` for main-container environment variables.
+See [custom init containers and the MinIO CA example](../../doc/operation/custom_init_containers.md)
+for upgrade requirements, volume isolation and configuration examples.
+
 ## Install doris 
 
 ### Add helm-chart repo and install doris-operator 

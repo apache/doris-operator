@@ -185,5 +185,5 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	if class != "" {
 		prepareInitialRootPassword(class, &st.Spec.Template.Spec)
 	}
-	return &st, nil
+	return resource.WithPodExtensions(&st, &cluster.Spec.FeSpec.PodExtensions, "spec.feSpec")
 }

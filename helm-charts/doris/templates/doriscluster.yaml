@@ -45,6 +45,7 @@ spec:
   authSecret: {{ .Values.dorisCluster.authSecretName }}
   {{- end }}
   feSpec:
+    {{- include "doriscluster.podExtensions" .Values.feSpec }}
     {{- with .Values.feSpec.initialRootPasswordSecretProviderClass }}
     initialRootPasswordSecretProviderClass: {{ . | quote }}
     {{- end }}
@@ -156,6 +157,7 @@ spec:
     serviceAccount: {{ .Values.feSpec.serviceAccount }}
     {{- end }}
   beSpec:
+    {{- include "doriscluster.podExtensions" .Values.beSpec }}
     {{- if ne (.Values.beSpec.volumePermissionMigration) nil }}
     volumePermissionMigration:
       {{- toYaml .Values.beSpec.volumePermissionMigration | nindent 6 }}
@@ -271,6 +273,7 @@ spec:
     {{- end }}
   {{- if .Values.dorisCluster.enabledCn }}
   cnSpec:
+    {{- include "doriscluster.podExtensions" .Values.cnSpec }}
     {{- with .Values.cnSpec.securityContext }}
     securityContext:
       {{- toYaml . | nindent 6 }}
@@ -396,6 +399,7 @@ spec:
 
   {{- if .Values.dorisCluster.enabledBroker }}
   brokerSpec:
+    {{- include "doriscluster.podExtensions" .Values.brokerSpec }}
     {{- if .Values.brokerSpec.annotations }}
     annotations:
     {{- toYaml .Values.brokerSpec.annotations | nindent 6 }}

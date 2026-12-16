@@ -1471,8 +1471,8 @@ func UseNewDefaultInitContainerImage(pts *corev1.PodTemplateSpec) {
 	}
 
 	//use be image as default init image
-	for i, _ := range pts.Spec.InitContainers {
-		if pts.Spec.InitContainers[i].Image == DEFAULT_INIT_IMAGE {
+	for i, init := range pts.Spec.InitContainers {
+		if (init.Name == DefaultSystemInitContainerName || init.Name == SystemInitContainerName) && init.Image == DEFAULT_INIT_IMAGE {
 			pts.Spec.InitContainers[i].Image = beImage
 		}
 	}

@@ -176,5 +176,5 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 		return nil, err
 	}
 	be.useNewDefaultValuesInStatefulset(&st)
-	return &st, nil
+	return resource.WithPodExtensions(&st, &beSpec.PodExtensions, "spec.beSpec")
 }

@@ -276,5 +276,5 @@ func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc
 	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {
 		return nil, err
 	}
-	return st, nil
+	return resource.WithPodExtensions(st, &ddc.Spec.MetaService.PodExtensions, "spec.metaService")
 }

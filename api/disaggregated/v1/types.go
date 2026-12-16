@@ -174,6 +174,8 @@ type ReadinessProbePolicy struct {
 }
 
 type CommonSpec struct {
+	dorisv1.PodExtensions `json:",inline"`
+
 	//Replicas represent the number of desired Pod.
 	// fe default is 2. fe is master-slave architecture only one is master.
 	Replicas *int32 `json:"replicas,omitempty"`

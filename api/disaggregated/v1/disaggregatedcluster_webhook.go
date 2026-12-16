@@ -97,6 +97,17 @@ func (ddc *DorisDisaggregatedCluster) validate() []error {
 	if err := ddc.validateFEReplicas(); err != nil {
 		errs = append(errs, err)
 	}
+	if err := ddc.Spec.FeSpec.ValidatePodExtensions("spec.feSpec"); err != nil {
+		errs = append(errs, err)
+	}
+	if err := ddc.Spec.MetaService.ValidatePodExtensions("spec.metaService"); err != nil {
+		errs = append(errs, err)
+	}
+	for i := range ddc.Spec.ComputeGroups {
+		if err := ddc.Spec.ComputeGroups[i].ValidatePodExtensions(fmt.Sprintf("spec.computeGroups[%d]", i)); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	return errs
 }
 

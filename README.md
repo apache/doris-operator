@@ -89,6 +89,7 @@ either kind of Doris cluster still exists or the check fails.
 ## Documentation
 
 - [Runtime configuration persistence and migration](doc/operation/runtime_config_persistence.md)
+- [Custom init containers and shared volumes](doc/operation/custom_init_containers.md)
 
 ## Open source support
 - [CN Forum](https://ask.selectdb.com/)

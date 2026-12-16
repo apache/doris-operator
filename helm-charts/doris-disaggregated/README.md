@@ -87,6 +87,13 @@ the file or switching ConfigMaps can roll the affected group. Remove a group
 override to inherit the shared configuration again. Restoring the chart
 defaults removes the digest label.
 
+## Custom init containers
+
+Set `initContainers`, `extraVolumes` and `extraVolumeMounts` under a component
+(feSpec, msSpec and computeSpec). Use `env` for main-container environment variables.
+See [custom init containers and the MinIO CA example](../../doc/operation/custom_init_containers.md)
+for upgrade requirements, volume isolation and configuration examples.
+
 ## Label Pods
 
 Set `labels` in `msSpec`, `feSpec` or `computeSpec` to label Pods. Quote numeric
