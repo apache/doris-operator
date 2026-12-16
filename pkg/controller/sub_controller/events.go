@@ -17,6 +17,8 @@
 
 package sub_controller
 
+import "github.com/apache/doris-operator/pkg/common/utils/condition"
+
 // define event type for sub controller, Type  can be one of Normal, Warning.
 type EventType string
 
@@ -62,6 +64,7 @@ var (
 	CGUniqueIdentifierNotMatchRegex EventReason = "CGUniqueIdentifierNotMatchRegex"
 	CGCreateResourceFailed          EventReason = "CGCreateResourceFailed"
 	CGApplyResourceFailed           EventReason = "CGApplyResourceFailed"
+	CGStorageTemplateImmutable      EventReason = "CGStorageTemplateImmutable"
 	CGStatefulsetDeleteFailed       EventReason = "CGStatefulsetDeleteFailed"
 	CGServiceDeleteFailed           EventReason = "CGServiceDeleteFailed"
 	ConfigMapPathRepeated           EventReason = "ConfigMapPathRepeated"
@@ -69,13 +72,28 @@ var (
 	SecretNotExist                  EventReason = "SecretNotExist"
 	CheckSharePVC                   EventReason = "CheckSharePVC"
 	WaitMetaServiceAvailable        EventReason = "WaitMetaServiceAvailable"
-	WaitFEAvailable                 EventReason = "WaitFEAvailable"
+	WaitFEAvailable                 EventReason = condition.ReasonWaitFEAvailable
 	ServiceApplyedFailed            EventReason = "ServiceApplyedFailed"
 	MSServiceDeletedFailed          EventReason = "MSServiceDeletedFailed"
 	MSStatefulsetDeleteFailed       EventReason = "MSStatefulsetDeleteFailed"
 	FDBAddressNotConfiged           EventReason = "FDBAddressNotConfiged"
 	RestartTimeInvalid              EventReason = "RestartTimeInvalid"
 	ConfigMapGetFailed              EventReason = "ConfigMapGetFailed"
+	GracefulDrainStarted            EventReason = "GracefulDrainStarted"
+	GracefulDrainCompleted          EventReason = "GracefulDrainCompleted"
+	GracefulDrainTimeout            EventReason = "GracefulDrainTimeout"
+	GracefulDrainExecFailed         EventReason = "GracefulDrainExecFailed"
+	GracefulPodDeleted              EventReason = "GracefulPodDeleted"
+	GracefulReplacementReady        EventReason = "GracefulReplacementReady"
+	GracefulActionCompleted         EventReason = "GracefulActionCompleted"
+	GracefulActionFailed            EventReason = "GracefulActionFailed"
+	GracefulActionDisabled          EventReason = "GracefulActionDisabled"
+	// SystemInitializationNonRoot warns that a custom systemInitialization
+	// init container runs as a non-root user.
+	SystemInitializationNonRoot EventReason = "SystemInitializationNonRoot"
+	// CNNodeRoleNotComputation warns that the CN of a DorisCluster registers
+	// as a mixed node, which can store tablets.
+	CNNodeRoleNotComputation EventReason = "CNNodeRoleNotComputation"
 )
 
 type Event struct {

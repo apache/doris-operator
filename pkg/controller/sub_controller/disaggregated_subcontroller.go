@@ -18,11 +18,10 @@
 package sub_controller
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
-	"os"
+	"maps"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -34,7 +33,6 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/set"
-	"github.com/spf13/viper"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -79,6 +77,7 @@ type DisaggregatedSubController interface {
 
 type DisaggregatedSubDefaultController struct {
 	K8sclient      client.Client
+	APIReader      client.Reader
 	K8srecorder    record.EventRecorder
 	ControllerName string
 }
@@ -107,19 +106,22 @@ func (d *DisaggregatedSubDefaultController) GetConfigValuesFromConfigMaps(namesp
 }
 
 func (d *DisaggregatedSubDefaultController) resolveStartConfig(vb []byte, resolveKey string) map[string]interface{} {
+	var home string
 	switch resolveKey {
 	case resource.MS_RESOLVEKEY:
-		os.Setenv("DORIS_HOME", resource.DEFAULT_ROOT_PATH+"/ms")
+		home = resource.DEFAULT_ROOT_PATH + "/ms"
 	case resource.FE_RESOLVEKEY:
-		os.Setenv("DORIS_HOME", resource.DEFAULT_ROOT_PATH+"/fe")
+		home = resource.DEFAULT_ROOT_PATH + "/fe"
 	case resource.BE_RESOLVEKEY:
-		os.Setenv("DORIS_HOME", resource.DEFAULT_ROOT_PATH+"/be")
-	default:
+		home = resource.DEFAULT_ROOT_PATH + "/be"
 	}
 
-	viper.SetConfigType("properties")
-	viper.ReadConfig(bytes.NewBuffer(vb))
-	return viper.AllSettings()
+	settings, err := resource.ParseDorisConfig(vb, home, false)
+	if err != nil {
+		klog.Errorf("resolveStartConfig %s failed: %v", resolveKey, err)
+		return nil
+	}
+	return settings
 }
 
 // for config default values.
@@ -269,6 +271,32 @@ func (d *DisaggregatedSubDefaultController) CheckSecretExist(ctx context.Context
 		klog.Errorf("CheckSecretExist error: %s.", errMessage)
 		d.K8srecorder.Event(ddc, string(EventWarning), string(SecretNotExist), fmt.Sprintf("CheckSecretExist error: %s.", errMessage))
 	}
+}
+
+// PreserveLegacyPodSelector handles MS and compute group StatefulSets created
+// when the selector and Pod template shared a label map. Kubernetes requires
+// these extra selector labels on every revision of the Pod template.
+func PreserveLegacyPodSelector(desired, live *appv1.StatefulSet) error {
+	selector, previous := desired.Spec.Selector, live.Spec.Selector
+	if selector == nil || previous == nil || len(previous.MatchLabels) <= len(selector.MatchLabels) {
+		return nil
+	}
+	// Only accept a strict superset of the stable identity labels.
+	for key, value := range selector.MatchLabels {
+		if old, ok := previous.MatchLabels[key]; !ok || old != value {
+			return fmt.Errorf("StatefulSet %s/%s has an incompatible selector for %q", live.Namespace, live.Name, key)
+		}
+	}
+	for key, value := range previous.MatchLabels {
+		if want, ok := desired.Spec.Template.Labels[key]; ok && want != value {
+			return fmt.Errorf("StatefulSet %s/%s requires Pod label %s=%q in its immutable selector, cannot change it to %q", live.Namespace, live.Name, key, value, want)
+		}
+	}
+	desired.Spec.Selector = previous.DeepCopy()
+	desired.Spec.Template.Labels = resource.NewLabels(desired.Spec.Template.Labels, previous.MatchLabels)
+	// Labels pinned by the selector are never eligible for removal.
+	resource.TrackPodLabels(desired)
+	return nil
 }
 
 // RestrictConditionsEqual adds two StatefulSet,
@@ -421,6 +449,8 @@ func (d *DisaggregatedSubDefaultController) ReconcilePVC(
 			// The impact of this behavior on the stability of the Doris cluster is still under investigation;
 			// therefore, the recreating statefulset needs to be performed manually.
 			if oldPvc == nil {
+				pvc.Annotations = maps.Clone(pvc.Annotations)
+				pvc.Annotations[resource.PVCCreatedForCluster] = string(ddc.UID)
 				if err := d.K8sclient.Create(ctx, &pvc); err != nil && !apierrors.IsAlreadyExists(err) {
 					message := fmt.Sprintf("ReconcilePVC create pvc failed, namespace: %s, name: %s create pvc %s, error %s.", ddc.Namespace, ddc.Name, pvc.Name, err.Error())
 					//d.K8srecorder.Event(ddc, string(EventWarning), PVCCreateFailed, message)
@@ -431,6 +461,13 @@ func (d *DisaggregatedSubDefaultController) ReconcilePVC(
 				klog.Infof(message)
 				d.K8srecorder.Event(ddc, string(EventNormal), PVCCreate, message)
 				continue
+			}
+
+			if !oldPvc.DeletionTimestamp.IsZero() {
+				if err := d.FinishPVCDeletion(ctx, oldPvc); err != nil {
+					return &Event{Type: EventWarning, Reason: PVCDeleteFailed, Message: err.Error()}, err
+				}
+				return nil, fmt.Errorf("waiting for deleting PVC %s/%s before recreating it", oldPvc.Namespace, oldPvc.Name)
 			}
 
 			oldQuantity := oldPvc.Spec.Resources.Requests[corev1.ResourceStorage]
@@ -452,7 +489,7 @@ func (d *DisaggregatedSubDefaultController) ReconcilePVC(
 			if oldQuantity.Cmp(newQuantity) == 1 {
 				message := fmt.Sprintf("ReconcilePVC pvc resize is rejected, PVC shrinking is not supported. namespace: %s, ddc name: %s, resize pvc %s", ddc.Namespace, ddc.Name, pvc.Name)
 				klog.Warningf(message)
-				d.K8srecorder.Event(ddc, string(EventWarning), PVCUpdateFailed, message)
+				return &Event{Type: EventWarning, Reason: PVCUpdateFailed, Message: message}, fmt.Errorf("%s", message)
 			}
 
 		}
@@ -697,19 +734,6 @@ func (d *DisaggregatedSubDefaultController) getEmptyDirVolumesVolumeMounts(confM
 		return d.getBEEmptyDirVolumesVolumeMounts(confMap)
 	default:
 		return nil, nil
-	}
-}
-
-// this function is a compensation, because the DownwardAPI annotations and labels are not mount in pod, so this function amends。
-func (d *DisaggregatedSubDefaultController) AddDownwardAPI(st *appv1.StatefulSet) {
-	t := &st.Spec.Template
-	for index, _ := range t.Spec.Containers {
-		if t.Spec.Containers[index].Name == resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME || t.Spec.Containers[index].Name == resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME ||
-			t.Spec.Containers[index].Name == resource.DISAGGREGATED_MS_MAIN_CONTAINER_NAME {
-			_, d_v_m := resource.GetPodInfoVolumesVolumeMounts()
-			t.Spec.Containers[index].VolumeMounts = append(t.Spec.Containers[index].VolumeMounts, d_v_m...)
-			break
-		}
 	}
 }
 

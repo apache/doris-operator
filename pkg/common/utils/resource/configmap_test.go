@@ -190,3 +190,26 @@ func Test_getCoreCmName(t *testing.T) {
 		})
 	}
 }
+
+func TestIsComputationNode(t *testing.T) {
+	for conf, want := range map[string]bool{
+		"":                                       false,
+		"be_port = 9060\n":                       false,
+		"be_node_role = mix\n":                   false,
+		"be_node_role = computation\n":           true,
+		"be_node_role=Computation\n":             true,
+		"be_node_role = computation # compute\n": false,
+		"# be_node_role = computation\n":         false,
+	} {
+		config, err := ResolveConfigMaps([]*corev1.ConfigMap{{Data: map[string]string{CN_RESOLVEKEY: conf}}}, dorisv1.Component_CN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := IsComputationNode(config); got != want {
+			t.Errorf("%q: got %v, want %v", conf, got, want)
+		}
+	}
+	if IsComputationNode(nil) || IsComputationNode(map[string]interface{}{BE_NODE_ROLE: 1}) {
+		t.Fatal("a missing or non-string role is not computation")
+	}
+}

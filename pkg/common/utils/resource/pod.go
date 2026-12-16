@@ -18,6 +18,7 @@
 package resource
 
 import (
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -29,6 +30,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -55,27 +57,36 @@ const (
 	BROKER_PRESTOP             = "/opt/apache-doris/broker_prestop.sh"
 
 	//keys for pod env variables
-	POD_NAME       = "POD_NAME"
-	POD_IP         = "POD_IP"
-	HOST_IP        = "HOST_IP"
-	POD_NAMESPACE  = "POD_NAMESPACE"
-	ADMIN_USER     = "USER"
-	ADMIN_PASSWD   = "PASSWD"
-	DORIS_ROOT_KEY = "DORIS_ROOT"
+	POD_NAME           = "POD_NAME"
+	POD_IP             = "POD_IP"
+	HOST_IP            = "HOST_IP"
+	POD_NAMESPACE      = "POD_NAMESPACE"
+	ADMIN_USER         = "USER"
+	ADMIN_PASSWD       = "PASSWD"
+	DORIS_ROOT_KEY     = "DORIS_ROOT"
+	DNS_READY_TIMEOUT  = "DNS_READY_TIMEOUT"
+	DNS_READY_INTERVAL = "DNS_READY_INTERVAL"
 
 	KRB5_MOUNT_PATH        = "KRB5_MOUNT_PATH"
 	KRB5_CONFIG            = "KRB5_CONFIG"
 	KEYTAB_MOUNT_PATH      = "KEYTAB_MOUNT_PATH"
 	KEYTAB_FINAL_USED_PATH = "KEYTAB_FINAL_USED_PATH"
 
-	DEFAULT_ADMIN_USER   = "root"
-	DEFAULT_ROOT_PATH    = "/opt/apache-doris"
-	POD_INFO_PATH        = "/etc/podinfo"
-	POD_INFO_VOLUME_NAME = "podinfo"
+	DEFAULT_ADMIN_USER         = "root"
+	DEFAULT_ROOT_PATH          = "/opt/apache-doris"
+	DEFAULT_DNS_READY_TIMEOUT  = "120"
+	DEFAULT_DNS_READY_INTERVAL = "2"
+	POD_INFO_PATH              = "/etc/podinfo"
+	POD_INFO_VOLUME_NAME       = "podinfo"
 
 	NODE_TOPOLOGYKEY = "kubernetes.io/hostname"
 
 	DEFAULT_INIT_IMAGE = "selectdb/alpine:latest"
+
+	DefaultSystemInitContainerName = "default-init"
+	SystemInitContainerName        = "init" // custom systemInitialization
+	MinBEMapCount                  = 2000000
+	MinBEOpenFiles                 = 60000
 
 	HEALTH_DISAGGREGATED_FE_PROBE_COMMAND = "/opt/apache-doris/fe_disaggregated_probe.sh"
 	HEALTH_DISAGGREGATED_BE_PROBE_COMMAND = "/opt/apache-doris/be_disaggregated_probe.sh"
@@ -89,6 +100,15 @@ const (
 	DISAGGREGATED_FE_MAIN_CONTAINER_NAME = "fe"
 	DISAGGREGATED_BE_MAIN_CONTAINER_NAME = "compute"
 	DISAGGREGATED_MS_MAIN_CONTAINER_NAME = "metaservice"
+
+	DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS int64 = 330
+
+	// The BE waits for local queries, then for fragments on other BEs.
+	defaultBEGraceWaitSeconds      int64 = 120
+	defaultBEGracePostDelaySeconds int64 = 30
+	// Leave time for the preStop script and process exit.
+	beShutdownMarginSeconds                     int64 = 50
+	DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS       = defaultBEGraceWaitSeconds + defaultBEGracePostDelaySeconds + beShutdownMarginSeconds
 )
 
 type ProbeType string
@@ -98,6 +118,69 @@ var (
 	TcpSocket ProbeType = "tcpSocket"
 	Exec      ProbeType = "exec"
 )
+
+const (
+	fqdnDNSCheck           = `host="$(hostname -f)"; (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && `
+	fqdnTLSReadinessScript = fqdnDNSCheck + `curl --fail --silent --output /dev/null --cacert "$1" --cert "$2" --key "$3" "https://${host}:${4}${5}"`
+	fqdnReadinessScript    = fqdnDNSCheck + `curl --fail --silent --output /dev/null "http://${host}:${1}${2}"`
+)
+
+func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}, port int32, path string) *corev1.Probe {
+	var command []string
+	if enableTLS == "true" {
+		caCert := GetString(config, TLS_CA_CERTIFICATE_PATH_KEY)
+		clientCert := GetString(config, TLS_CERTIFICATE_PATH_KEY)
+		clientKey := GetString(config, TLS_PRIVATE_KEY_PATH_KEY)
+		command = []string{
+			"bash", "-c",
+			fqdnTLSReadinessScript,
+			"doris-readiness-probe",
+			caCert,
+			clientCert,
+			clientKey,
+			strconv.Itoa(int(port)),
+			path,
+		}
+	} else {
+		command = []string{
+			"bash", "-c",
+			fqdnReadinessScript,
+			"doris-readiness-probe",
+			strconv.Itoa(int(port)),
+			path,
+		}
+	}
+
+	return newReadinessExecProbe(command)
+}
+
+func buildTLSReadinessExecProbe(config map[string]interface{}, port int32, path string) *corev1.Probe {
+	caCert := GetString(config, TLS_CA_CERTIFICATE_PATH_KEY)
+	clientCert := GetString(config, TLS_CERTIFICATE_PATH_KEY)
+	clientKey := GetString(config, TLS_PRIVATE_KEY_PATH_KEY)
+	command := []string{
+		"curl",
+		"--fail", "--silent", "--output", "/dev/null",
+		"--cacert", caCert,
+		"--cert", clientCert,
+		"--key", clientKey,
+		fmt.Sprintf("https://localhost:%d%s", port, path),
+	}
+
+	return newReadinessExecProbe(command)
+}
+
+func newReadinessExecProbe(command []string) *corev1.Probe {
+	return &corev1.Probe{
+		PeriodSeconds:    5,
+		FailureThreshold: 3,
+		ProbeHandler: corev1.ProbeHandler{
+			Exec: &corev1.ExecAction{
+				Command: command,
+			},
+		},
+	}
+}
 
 func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, componentType v1.ComponentType) corev1.PodTemplateSpec {
 	spec := getBaseSpecFromCluster(dcr, componentType)
@@ -259,7 +342,7 @@ func constructInitContainers(skipInit bool, componentType v1.ComponentType, podS
 	defaultImage := ""
 	var defaultInitContains []corev1.Container
 	if si != nil {
-		initContainer := newBaseInitContainer("init", si)
+		initContainer := newBaseInitContainer(SystemInitContainerName, si)
 		defaultImage = si.InitImage
 		defaultInitContains = append(defaultInitContains, initContainer)
 	}
@@ -281,7 +364,7 @@ func constructDisaggregatedInitContainers(skipDefaultInit bool, componentType dv
 		}
 		initContainer := corev1.Container{
 			Image:           initImage,
-			Name:            "init",
+			Name:            SystemInitContainerName,
 			Command:         si.Command,
 			ImagePullPolicy: corev1.PullIfNotPresent,
 			Args:            si.Args,
@@ -438,7 +521,7 @@ func NewBaseMainContainer(dcr *v1.DorisCluster, config map[string]interface{}, c
 		skipInit = dcr.Spec.BeSpec.SkipDefaultSystemInit
 	case v1.Component_CN:
 		spec = dcr.Spec.CnSpec.BaseSpec
-		skipInit = dcr.Spec.BeSpec.SkipDefaultSystemInit
+		skipInit = dcr.Spec.CnSpec.SkipDefaultSystemInit
 	case v1.Component_Broker:
 		spec = dcr.Spec.BrokerSpec.BaseSpec
 	default:
@@ -491,6 +574,11 @@ func NewBaseMainContainer(dcr *v1.DorisCluster, config map[string]interface{}, c
 		volumeMounts = append(volumeMounts, sharedVolumeMounts...)
 	}
 
+	imagePullPolicy := corev1.PullIfNotPresent
+	if spec.ImagePullPolicy != "" {
+		imagePullPolicy = spec.ImagePullPolicy
+	}
+
 	c := corev1.Container{
 		Image:           spec.Image,
 		Name:            string(componentType),
@@ -499,7 +587,7 @@ func NewBaseMainContainer(dcr *v1.DorisCluster, config map[string]interface{}, c
 		Ports:           []corev1.ContainerPort{},
 		Env:             envs,
 		VolumeMounts:    volumeMounts,
-		ImagePullPolicy: corev1.PullIfNotPresent,
+		ImagePullPolicy: imagePullPolicy,
 		Resources:       spec.ResourceRequirements,
 	}
 
@@ -542,7 +630,26 @@ func NewBaseMainContainer(dcr *v1.DorisCluster, config map[string]interface{}, c
 	c.LivenessProbe = livenessProbe(livenessPort, spec.LiveTimeout, health_api_path, commands, liveProbeType)
 	// use liveness as startup, when in debugging mode will not be killed
 	c.StartupProbe = startupProbe(livenessPort, spec.StartTimeout, health_api_path, commands, liveProbeType)
-	c.ReadinessProbe = readinessProbe(readnessPort, health_api_path, commands, readinessProbeType)
+	c.ReadinessProbe = readinessProbe(readnessPort, health_api_path, commands, readinessProbeType, spec.ReadinessProbePolicy)
+
+	// When TLS is enabled, replace HTTPGet readiness probe with Exec curl that carries client certs.
+	// In mTLS mode (tls_verify_mode=verify_fail_if_no_peer_cert), the HTTPS endpoint requires
+	// client certificates. Kubernetes HTTPGet probes cannot provide client certs, so we use
+	// an Exec probe with curl instead. This is compatible with both TLS and mTLS modes.
+	enableTLS := GetString(config, ENABLE_TLS_KEY)
+	if c.ReadinessProbe != nil && c.ReadinessProbe.HTTPGet != nil &&
+		GetStartMode(config) == START_MODEL_FQDN &&
+		(componentType == v1.Component_FE || componentType == v1.Component_BE || componentType == v1.Component_CN) {
+		c.ReadinessProbe = buildFQDNReadinessExecProbe(enableTLS, config, readnessPort, health_api_path)
+		if spec.ReadinessProbePolicy != nil {
+			applyReadinessProbePolicy(c.ReadinessProbe, spec.ReadinessProbePolicy.TimeoutSeconds, spec.ReadinessProbePolicy.FailureThreshold, spec.ReadinessProbePolicy.PeriodSeconds)
+		}
+	} else if enableTLS == "true" && c.ReadinessProbe != nil && c.ReadinessProbe.HTTPGet != nil {
+		c.ReadinessProbe = buildTLSReadinessExecProbe(config, readnessPort, health_api_path)
+		if spec.ReadinessProbePolicy != nil {
+			applyReadinessProbePolicy(c.ReadinessProbe, spec.ReadinessProbePolicy.TimeoutSeconds, spec.ReadinessProbePolicy.FailureThreshold, spec.ReadinessProbePolicy.PeriodSeconds)
+		}
+	}
 	c.Lifecycle = lifeCycle(prestopScript)
 
 	return c
@@ -663,6 +770,14 @@ func buildEnvFromPod() []corev1.EnvVar {
 		{
 			Name:  config_env_name,
 			Value: config_env_path,
+		},
+		{
+			Name:  DNS_READY_TIMEOUT,
+			Value: DEFAULT_DNS_READY_TIMEOUT,
+		},
+		{
+			Name:  DNS_READY_INTERVAL,
+			Value: DEFAULT_DNS_READY_INTERVAL,
 		},
 	}
 }
@@ -996,15 +1111,15 @@ func LivenessProbe(port, timeout int32, path string, commands []string, pt Probe
 	return livenessProbe(port, timeout, path, commands, pt)
 }
 
-func ReadinessProbe(port int32, path string, commands []string, pt ProbeType) *corev1.Probe {
-	return readinessProbe(port, path, commands, pt)
+func ReadinessProbe(port int32, path string, commands []string, pt ProbeType, policy *v1.ReadinessProbePolicy) *corev1.Probe {
+	return readinessProbe(port, path, commands, pt, policy)
 }
 
 // StartupProbe returns a startup probe.
 func startupProbe(port, timeout int32, path string, commands []string, pt ProbeType) *corev1.Probe {
 	var failurethreshold int32
-	if timeout < 300 {
-		timeout = 300
+	if timeout < 360 {
+		timeout = 360
 	}
 
 	failurethreshold = timeout / 5
@@ -1030,13 +1145,31 @@ func livenessProbe(port, timeout int32, path string, commands []string, pt Probe
 	}
 }
 
-// ReadinessProbe returns a readiness probe.
-func readinessProbe(port int32, path string, commands []string, pt ProbeType) *corev1.Probe {
-	return &corev1.Probe{
+// applyReadinessProbePolicy applies policy overrides to a readiness probe.
+// For each field, only overrides when the policy value > 0, otherwise keeps the probe's existing value.
+func applyReadinessProbePolicy(probe *corev1.Probe, timeoutSeconds, failureThreshold, periodSeconds int32) {
+	if periodSeconds > 0 {
+		probe.PeriodSeconds = periodSeconds
+	}
+	if failureThreshold > 0 {
+		probe.FailureThreshold = failureThreshold
+	}
+	if timeoutSeconds > 0 {
+		probe.TimeoutSeconds = timeoutSeconds
+	}
+}
+
+// readinessProbe returns a readiness probe with optional policy overrides.
+func readinessProbe(port int32, path string, commands []string, pt ProbeType, policy *v1.ReadinessProbePolicy) *corev1.Probe {
+	probe := &corev1.Probe{
 		PeriodSeconds:    5,
 		FailureThreshold: 3,
 		ProbeHandler:     getProbe(port, path, commands, pt),
 	}
+	if policy != nil {
+		applyReadinessProbePolicy(probe, policy.TimeoutSeconds, policy.FailureThreshold, policy.PeriodSeconds)
+	}
+	return probe
 }
 
 // LifeCycle returns a lifecycle.
@@ -1069,6 +1202,54 @@ func LifeCycleWithPreStopScript(lc *corev1.Lifecycle, preStopScript string) *cor
 		},
 	}
 	return lc
+}
+
+func AddTerminationGracePeriodSeconds(tplSpec *corev1.PodTemplateSpec, config map[string]interface{}, defaultSeconds int64) {
+	seconds := GetTerminationGracePeriodSeconds(config)
+	if seconds <= 0 {
+		seconds = defaultSeconds
+	}
+	if seconds > 0 {
+		tplSpec.Spec.TerminationGracePeriodSeconds = &seconds
+	}
+}
+
+// BEShutdownSettingError names the invalid setting without exposing the
+// supplied value in preflight reports or cluster status.
+type BEShutdownSettingError struct {
+	key string
+}
+
+func (e *BEShutdownSettingError) Error() string {
+	return fmt.Sprintf("be.conf: %s must be an integer between 0 and 2147483647", e.key)
+}
+
+// AddBETerminationGracePeriodSeconds sets the total shutdown budget for BE,
+// CN and compute group Pods. Both settings are Int32 in be.conf. Parse them
+// once and add in int64 so even the largest valid inputs fit.
+func AddBETerminationGracePeriodSeconds(tpl *corev1.PodTemplateSpec, config map[string]interface{}) error {
+	seconds := func(key string, fallback int64) (int64, error) {
+		value, present := config[key]
+		if !present {
+			return fallback, nil
+		}
+		raw, _ := value.(string)
+		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+		if err != nil || n < 0 {
+			return 0, &BEShutdownSettingError{key: key}
+		}
+		return n, nil
+	}
+	wait, err := seconds(GRACE_SHUTDOWN_WAIT_SECONDS, defaultBEGraceWaitSeconds)
+	if err != nil {
+		return err
+	}
+	delay, err := seconds(GRACE_SHUTDOWN_POST_DELAY_SECONDS, defaultBEGracePostDelaySeconds)
+	if err != nil {
+		return err
+	}
+	tpl.Spec.TerminationGracePeriodSeconds = ptr.To(wait + delay + beShutdownMarginSeconds)
+	return nil
 }
 
 // getProbe describe a health check.
@@ -1123,10 +1304,14 @@ func getExecProbe(commands []string) corev1.ProbeHandler {
 }
 
 func BuildDisaggregatedProbe(container *corev1.Container, cs *dv1.CommonSpec, componentType dv1.DisaggregatedComponentType) {
+	if cs == nil {
+		return
+	}
+
 	var failurethreshold int32
-	startTimeout := int32(300)
+	startTimeout := int32(360)
 	liveTimeout := cs.LiveTimeout
-	if cs.StartTimeout >= 300 {
+	if cs.StartTimeout >= 360 {
 		startTimeout = cs.StartTimeout
 	}
 	failurethreshold = startTimeout / 5
@@ -1179,6 +1364,9 @@ func BuildDisaggregatedProbe(container *corev1.Container, cs *dv1.CommonSpec, co
 		FailureThreshold: 3,
 		ProbeHandler:     ready,
 	}
+	if cs.ReadinessProbePolicy != nil {
+		applyReadinessProbePolicy(container.ReadinessProbe, cs.ReadinessProbePolicy.TimeoutSeconds, cs.ReadinessProbePolicy.FailureThreshold, cs.ReadinessProbePolicy.PeriodSeconds)
+	}
 }
 
 func getDefaultAffinity(componentType v1.ComponentType) *corev1.Affinity {
@@ -1222,16 +1410,54 @@ func constructAffinity(dcrAffinity *corev1.Affinity, componentType v1.ComponentT
 	return affinity
 }
 
+// defaultInitScript raises vm.max_map_count to the minimum that the BE startup
+// check requires and turns active swap off. It prints what it finds and does,
+// and when the node cannot be changed from the container, what the node needs.
+const defaultInitScript = `set -eu
+target=%[1]d
+fail() {
+    echo "$1 $2 on the node; this init container is retried until it succeeds. On nodes that are prepared in advance, systemInitMode: NodePrepared leaves it out." >&2
+    exit 1
+}
+map_count=$(cat /proc/sys/vm/max_map_count)
+if [ "$map_count" -lt "$target" ]; then
+    echo "vm.max_map_count is $map_count, raising it to $target"
+    sysctl -w vm.max_map_count="$target" || fail "sysctl exited with code $?." "Set vm.max_map_count to at least $target"
+    map_count=$(cat /proc/sys/vm/max_map_count)
+    [ "$map_count" -ge "$target" ] || fail "vm.max_map_count is still $map_count." "Set vm.max_map_count to at least $target"
+else
+    echo "vm.max_map_count is $map_count, at least $target"
+fi
+active_swaps() {
+    awk 'NR > 1 { s = s " " $1 } END { print substr(s, 2) }' /proc/swaps
+}
+swaps=$(active_swaps)
+if [ -n "$swaps" ]; then
+    echo "swap is active on the node ($swaps), turning it off"
+    swapoff -a || fail "swapoff -a exited with code $?: swap cannot be turned off from this container." "Turn swap off"
+    swaps=$(active_swaps)
+    [ -z "$swaps" ] || fail "swap is still active ($swaps)." "Turn swap off"
+fi
+echo "vm.max_map_count is $map_count and swap is off"`
+
 // for DDC and DCR
 func constructBeDefaultInitContainer(defaultImage string) corev1.Container {
-	return newBaseInitContainer(
-		"default-init",
+	c := newBaseInitContainer(
+		DefaultSystemInitContainerName,
 		&v1.SystemInitialization{
 			Command:   []string{"/bin/sh"},
 			InitImage: defaultImage,
-			Args:      []string{"-c", "sysctl -w vm.max_map_count=2000000 && swapoff -a"},
+			Args:      []string{"-c", fmt.Sprintf(defaultInitScript, MinBEMapCount)},
 		},
 	)
+	// The main BE and its init container can share an image but run as different users.
+	c.SecurityContext.RunAsUser = ptr.To(int64(0))
+	c.SecurityContext.RunAsGroup = ptr.To(int64(0))
+	c.SecurityContext.RunAsNonRoot = ptr.To(false)
+	// The log of a failed attempt is often gone when someone looks. Kubelet
+	// keeps its end as the termination message in the Pod status.
+	c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
+	return c
 }
 
 // the default value has updated, when updated statefulset use new default value.

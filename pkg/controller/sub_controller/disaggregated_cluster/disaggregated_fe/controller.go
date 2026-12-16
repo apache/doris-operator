@@ -21,6 +21,9 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"strconv"
 	"strings"
 
@@ -52,7 +55,8 @@ func New(mgr ctrl.Manager) *DisaggregatedFEController {
 	return &DisaggregatedFEController{
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
-			K8srecorder:    mgr.GetEventRecorderFor(disaggregatedFEController),
+			APIReader:      mgr.GetAPIReader(),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedFEController)),
 			ControllerName: disaggregatedFEController},
 	}
 }
@@ -86,7 +90,11 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	svcInternal := dfc.newInternalService(ddc, confMap)
 	svc := dfc.newService(ddc, confMap)
 
-	st := dfc.NewStatefulset(ddc, confMap)
+	st, err := dfc.RenderStatefulSet(ctx, ddc, confMap)
+	if err != nil {
+		return err
+	}
+	sc.CheckSystemInitialization(dfc.K8srecorder, ddc, st, false)
 	//initial fe status on start. in resource process step, may be use the status record the process.
 	dfc.initialFEStatus(ddc)
 
@@ -105,6 +113,18 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 			dfc.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
 		}
 		klog.Errorf("disaggregatedFEController reconcile service namespace %s name %s failed, err=%s", svc.Namespace, svc.Name, err.Error())
+		return err
+	}
+
+	// Keep Service repair active while an FE image change waits for BE.
+	reader := dfc.APIReader
+	if reader == nil {
+		reader = dfc.K8sclient
+	}
+	if err := sc.CheckFrontendUpgrade(ctx, reader, ddc); err != nil {
+		if sc.IsBackendUpgradePending(err) {
+			dfc.K8srecorder.Event(ddc, string(sc.EventNormal), sc.WaitBackendUpgrade, err.Error())
+		}
 		return err
 	}
 
@@ -275,9 +295,6 @@ func (dfc *DisaggregatedFEController) initialFEStatus(ddc *v1.DorisDisaggregated
 func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
 	var est appv1.StatefulSet
 	if err := dfc.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
-		// add downlaodAPI volume Mounts
-		dfc.DisaggregatedSubDefaultController.AddDownwardAPI(st)
-
 		if err = k8s.CreateClientObject(ctx, dfc.K8sclient, st); err != nil {
 			klog.Errorf("disaggregatedFEController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 			return &sc.Event{Type: sc.EventWarning, Reason: sc.FECreateResourceFailed, Message: err.Error()}, err
@@ -286,6 +303,10 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 		return nil, nil
 	} else if err != nil {
 		klog.Errorf("disaggregatedFEController reconcileStatefulset get statefulset failed, namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
+		return nil, err
+	}
+
+	if err := k8s.ValidateResourceOwner(cluster, &est); err != nil {
 		return nil, err
 	}
 
@@ -333,7 +354,6 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 			ddc_annos := (resource.Annotations)(cluster.Annotations)
 			msUniqueIdKey := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, cluster.GetFEStatefulsetName()))
 			ddc_annos.Add(msUniqueIdKey, "true")
-			dfc.DisaggregatedSubDefaultController.AddDownwardAPI(st)
 		}
 		return equal
 	}); err != nil {
@@ -406,7 +426,7 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 		}
 	} else { // use ip
 		podMap := make(map[string]string) // key is pod ip, value is pod name
-		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.getFEPodLabels(cluster))
+		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.newFEPodsSelector(cluster.Name))
 		if err != nil {
 			klog.Errorf("dropFEFromSQLClient failed, GetPods err:%s", err)
 			return nil
@@ -425,4 +445,27 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 	observes := mysql.FindNeedDeletedObservers(frontendMap, needRemovedAmount)
 	// drop node and return
 	return masterDBClient.DropObserver(observes)
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*appv1.StatefulSet, error) {
+	if ddc.Spec.FeSpec.Replicas == nil || *ddc.Spec.FeSpec.Replicas < ddc.GetElectionNumber() {
+		replicas := v1.DefaultFeReplicaNumber
+		if ddc.Spec.FeSpec.Replicas != nil {
+			replicas = *ddc.Spec.FeSpec.Replicas
+		}
+		replicas = max(replicas, ddc.GetElectionNumber())
+		ddc.Spec.FeSpec.Replicas = &replicas
+	}
+	st := dfc.NewStatefulset(ddc, confMap)
+	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
+		return nil, err
+	}
+	if err := feheap.Prepare(ddc, st); err != nil {
+		return nil, err
+	}
+	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
+		return nil, err
+	}
+	return st, nil
 }

@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"strconv"
 	"strings"
 
@@ -135,6 +137,8 @@ func (dms *DisaggregatedMSController) UpdateComponentStatus(obj client.Object) e
 	}
 	if availableReplicas == msReplicas && allUpdated {
 		ddc.Status.MetaServiceStatus.Phase = v1.Ready
+	} else {
+		ddc.Status.MetaServiceStatus.Phase = v1.Reconciling
 	}
 
 	return nil
@@ -150,7 +154,8 @@ func New(mgr ctrl.Manager) *DisaggregatedMSController {
 	return &DisaggregatedMSController{
 		sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
-			K8srecorder:    mgr.GetEventRecorderFor(metaServiceController),
+			APIReader:      mgr.GetAPIReader(),
+			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(metaServiceController)),
 			ControllerName: metaServiceController,
 		}}
 }
@@ -161,7 +166,11 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 	confMap := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
 	svc := dms.newService(ddc, confMap)
 
-	st := dms.newStatefulset(ddc, confMap)
+	st, err := dms.RenderStatefulSet(ctx, ddc, confMap)
+	if err != nil {
+		return err
+	}
+	sc.CheckSystemInitialization(dms.K8srecorder, ddc, st, false)
 	dms.initMSStatus(ddc)
 
 	dms.CheckSecretMountPath(ddc, ddc.Spec.MetaService.Secrets)
@@ -196,9 +205,6 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 func (dms *DisaggregatedMSController) reconcileStatefulset(ctx context.Context, st *appv1.StatefulSet, ddc *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
 	var est appv1.StatefulSet
 	if err := dms.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
-		// add downlaodAPI volume Mounts
-		dms.DisaggregatedSubDefaultController.AddDownwardAPI(st)
-
 		if err = k8s.CreateClientObject(ctx, dms.K8sclient, st); err != nil {
 			klog.Errorf("dms controller reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 			return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
@@ -207,6 +213,13 @@ func (dms *DisaggregatedMSController) reconcileStatefulset(ctx context.Context, 
 		return nil, nil
 	} else if err != nil {
 		klog.Errorf("dms controller reconcileStatefulset get statefulset failed, namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
+		return nil, err
+	}
+
+	if err := k8s.ValidateResourceOwner(ddc, &est); err != nil {
+		return nil, err
+	}
+	if err := sc.PreserveLegacyPodSelector(st, &est); err != nil {
 		return nil, err
 	}
 
@@ -227,7 +240,6 @@ func (dms *DisaggregatedMSController) reconcileStatefulset(ctx context.Context, 
 			ddc_annos := (resource.Annotations)(ddc.Annotations)
 			msUniqueIdKey := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, ddc.GetMSStatefulsetName()))
 			ddc_annos.Add(msUniqueIdKey, "true")
-			dms.DisaggregatedSubDefaultController.AddDownwardAPI(st)
 		}
 
 		return equal
@@ -248,4 +260,21 @@ func (dms *DisaggregatedMSController) initMSStatus(ddc *v1.DorisDisaggregatedClu
 	//re initial status to un available
 	ddc.Status.MetaServiceStatus.AvailableStatus = v1.UnAvailable
 	ddc.Status.MetaServiceStatus.Phase = initPhase
+}
+
+// RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
+func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*appv1.StatefulSet, error) {
+	fdbEndpoint, err := dms.resolveFDBEndpoint(ctx, ddc)
+	if err != nil {
+		dms.K8srecorder.Event(ddc, string(sc.EventWarning), string(sc.FDBAddressNotConfiged), err.Error())
+		return nil, err
+	}
+	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
+	if err := runtimeuser.Prepare(ctx, dms.K8sclient, ddc, st, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
+		return nil, err
+	}
+	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {
+		return nil, err
+	}
+	return st, nil
 }

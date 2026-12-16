@@ -30,6 +30,11 @@ var (
 
 // DorisClusterSpec defines the desired state of DorisCluster
 type DorisClusterSpec struct {
+	// RuntimeConfigPersistence preserves mutable configuration on an existing PVC.
+	// When omitted, new clusters enable it where safe storage exists; existing
+	// clusters keep their previous behavior until explicitly migrated.
+	RuntimeConfigPersistence *RuntimeConfigPersistenceSpec `json:"runtimeConfigPersistence,omitempty"`
+
 	//defines the fe cluster state that will be created by operator.
 	FeSpec *FeSpec `json:"feSpec,omitempty"`
 
@@ -99,8 +104,34 @@ type AdminUser struct {
 	Password string `json:"password,omitempty"`
 }
 
+// VolumePermissionMigration specifies how a workload adopts existing PVCs.
+type VolumePermissionMigration struct {
+	// Mode defaults to Auto. VerifyOnly checks prepared volumes as the target identity.
+	// +kubebuilder:validation:Enum=Auto;VerifyOnly
+	// +optional
+	Mode *string `json:"mode,omitempty"`
+
+	// Source and Target specify the direction of an externally prepared migration.
+	// +optional
+	Source *VolumePermissionIdentity `json:"source,omitempty"`
+	// +optional
+	Target *VolumePermissionIdentity `json:"target,omitempty"`
+}
+
+// VolumePermissionIdentity is the numeric owner of a workload's data.
+type VolumePermissionIdentity struct {
+	// +kubebuilder:validation:Minimum=0
+	UID int64 `json:"uid"`
+	// +kubebuilder:validation:Minimum=0
+	GID int64 `json:"gid"`
+}
+
 // FeSpec describes a template for creating copies of a fe software service.
 type FeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the number of fe in election. electionNumber <= replicas, left as observers. default value=3
 	ElectionNumber *int32 `json:"electionNumber,omitempty"`
 
@@ -110,20 +141,30 @@ type FeSpec struct {
 
 // BeSpec describes a template for creating copies of a be software service.
 type BeSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the foundation spec for creating be software services.
 	BaseSpec `json:",inline"`
 
-	// EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-	// Default value is 'false'.
-	// Enabling it means that the container must be started in privileged mode.
-	// Please confirm whether the host machine and k8s cluster allow it.
+	// EnableWorkloadGroup enables Workload Group CPU control. Default value is 'false'.
+	// A root BE runs its container in privileged mode. A non-root BE keeps its unprivileged
+	// container, and the Operator adds the privileged doris-cgroup-helper sidecar. The helper
+	// requires restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd
+	// systemd scope on the node.
+	// Please confirm whether the host machine and k8s cluster allow the privileged container.
 	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
 	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
 
-	// SkipDefaultSystemInit is a switch that skips the default initialization and is used to set the default environment configuration required by the doris BE node.
-	// Default value is 'false'.
-	// Default System Init means that the container must be started in privileged mode.
-	// Default System Init configuration is implemented through the initContainers of the pod, so changes to this configuration may be ignored by k8s when it is not the first deployment.
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	//EnableFeAffinity schedule the be pod on the hosts that have fe pod. when in test situation or have 3 fe and 3 be nodes, and wants one fe and one be in same host.
@@ -149,7 +190,7 @@ type FeAddress struct {
 // Endpoints describe the address outside k8s.
 type Endpoints struct {
 	//the ip or domain array.
-	Address []string `json:":address,omitempty"`
+	Address []string `json:"address,omitempty"`
 
 	// the fe port that for query. the field `query_port` defines in fe config.
 	Port int `json:"port,omitempty"`
@@ -157,9 +198,28 @@ type Endpoints struct {
 
 // CnSpec describes a template for creating copies of a cn software service. cn, the service for external table.
 type CnSpec struct {
+	// VolumePermissionMigration controls the handling of previous PVC permissions.
+	// +optional
+	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
+
 	//the foundation spec for creating cn software services.
 	BaseSpec `json:",inline"`
 
+	// EnableWorkloadGroup enables Workload Group CPU control on CN, as it does on BE.
+	// Default value is 'false'. A root CN runs its container in privileged mode. A non-root
+	// CN keeps its unprivileged container, and the Operator adds the privileged
+	// doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+	// cgroup v2, the CPU controller and a containerd systemd scope on the node.
+	EnableWorkloadGroup bool `json:"enableWorkloadGroup,omitempty"`
+
+	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
+	// Both explicit modes keep the BE startup checks enabled.
+	// +kubebuilder:validation:Enum=Operator;NodePrepared
+	// +optional
+	SystemInitMode *string `json:"systemInitMode,omitempty"`
+
+	// SkipDefaultSystemInit skips the default init and opts out of the BE startup checks.
+	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
 	//AutoScalingPolicy auto scaling strategy
@@ -184,6 +244,26 @@ type BrokerSpec struct {
 	KickOffAffinityBe bool `json:"kickOffAffinityBe,omitempty"`
 }
 
+// ReadinessProbePolicy defines the timing policy for readiness probe.
+// This allows users to tune readiness probe behavior to avoid unnecessary endpoint removal
+// during transient resource pressure (e.g. large queries causing temporary health check timeouts).
+type ReadinessProbePolicy struct {
+	// Number of seconds after which the readiness probe times out.
+	// Defaults to 1 (Kubernetes default).
+	// +optional
+	TimeoutSeconds int32 `json:"timeoutSeconds,omitempty"`
+
+	// Minimum consecutive failures for the readiness probe to be considered failed.
+	// Defaults to 3.
+	// +optional
+	FailureThreshold int32 `json:"failureThreshold,omitempty"`
+
+	// How often (in seconds) to perform the readiness probe.
+	// Defaults to 5.
+	// +optional
+	PeriodSeconds int32 `json:"periodSeconds,omitempty"`
+}
+
 // BaseSpec describe the foundation spec of pod about doris components.
 type BaseSpec struct {
 
@@ -192,6 +272,10 @@ type BaseSpec struct {
 
 	//Number of seconds after which the probe times out. Defaults to 180 second.
 	LiveTimeout int32 `json:"liveTimeout,omitempty"`
+
+	// ReadinessProbePolicy defines the timing policy for readiness probe.
+	// +optional
+	ReadinessProbePolicy *ReadinessProbePolicy `json:"readinessProbePolicy,omitempty"`
 
 	//annotation for fe pods. user can config monitor annotation for collect to monitor system.
 	Annotations map[string]string `json:"annotations,omitempty"`
@@ -222,6 +306,14 @@ type BaseSpec struct {
 	// +patchMergeKey=name
 	// +patchStrategy=merge
 	ImagePullSecrets []corev1.LocalObjectReference `json:"imagePullSecrets,omitempty" patchStrategy:"merge" patchMergeKey:"name" protobuf:"bytes,15,rep,name=imagePullSecrets"`
+
+	// ImagePullPolicy is the pull policy for the component's container. Defaults to IfNotPresent.
+	// Set it to Always when the image is referenced by a mutable tag, since a node that has already
+	// cached that tag will otherwise keep running the image it pulled first.
+	// More info: https://kubernetes.io/docs/concepts/containers/images#updating-images
+	// +optional
+	// +kubebuilder:validation:Enum=Always;Never;IfNotPresent
+	ImagePullPolicy corev1.PullPolicy `json:"imagePullPolicy,omitempty"`
 
 	//the reference for cn configMap.
 	//+optional
@@ -423,6 +515,19 @@ type DorisClusterStatus struct {
 
 	//describe broker cluster status, record running, creating and failed pods.
 	BrokerStatus *ComponentStatus `json:"brokerStatus,omitempty"`
+
+	// Conditions report the state of reconciliation that the component
+	// statuses do not show. Reconciled is False, with a reason and a message
+	// naming the component, when a configuration, an admission policy or a
+	// pending step stops the Operator from applying the desired state.
+	// VolumePermissionMigration is True while a PVC permission migration is in
+	// progress, and names a Pod of the migration that cannot start.
+	// +optional
+	// +listType=map
+	// +listMapKey=type
+	// +patchMergeKey=type
+	// +patchStrategy=merge
+	Conditions []metav1.Condition `json:"conditions,omitempty" patchStrategy:"merge" patchMergeKey:"type"`
 }
 
 type CnStatus struct {
@@ -513,4 +618,12 @@ type DorisClusterList struct {
 
 func init() {
 	SchemeBuilder.Register(&DorisCluster{}, &DorisClusterList{})
+}
+
+// RuntimeConfigPersistenceSpec controls persistence of FE, BE and MS mutable configuration.
+type RuntimeConfigPersistenceSpec struct {
+	// Enabled overrides the operator's recorded default. Enabling an existing
+	// cluster requires the runtime configuration migration tool. Disabling an
+	// already enabled cluster is not supported because it would lose overrides.
+	Enabled bool `json:"enabled"`
 }

@@ -1,3 +1,4 @@
+#!/bin/bash
 # Licensed to the Apache Software Foundation (ASF) under one
 # or more contributor license agreements.  See the NOTICE file
 # distributed with this work for additional information
@@ -14,25 +15,24 @@
 # KIND, either express or implied.  See the License for the
 # specific language governing permissions and limitations
 # under the License.
-#
----
-name: License Check
-on: [push, pull_request_target]
 
-jobs:
-  license-check:
-    name: "License Check"
-    runs-on: ubuntu-latest
-    steps:
-      - name: "Checkout ${{ github.ref }} ( ${{ github.sha }} )"
-        if: ${{ github.event_name != 'pull_request_target' }}
-        uses: actions/checkout@v3
-      - name: Checkout ${{ github.ref }} ( ${{ github.event.pull_request.head.sha }} )
-        if: ${{ github.event_name == 'pull_request_target' }}
-        uses: actions/checkout@v3
-        with:
-          ref: ${{ github.event.pull_request.head.sha }}
-      - name: Check License
-        uses: apache/skywalking-eyes@v0.2.0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+# /proc/<pid>/stat starts with PID and a parenthesized comm, which may
+# contain spaces or parentheses. starttime is field 20 after that prefix.
+process_start_time() {
+ local stat
+ stat=$(cat "${1:-/proc}/$2/stat") || return 1
+ [[ "$stat" == *") "* ]] || return 1
+ awk '{if (NF >= 20 && $20 ~ /^[0-9]+$/) print $20; else exit 1}' <<< "${stat##*) }"
+}
+
+# The final assignment, including an empty one, is the effective value.
+be_setting() {
+ awk -v key="$2" '
+  $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
+   value = $0
+   sub(/^[^=]*=[[:space:]]*/, "", value)
+   sub(/[[:space:]]+$/, "", value)
+  }
+  END {print value}
+ ' "$1"
+}
