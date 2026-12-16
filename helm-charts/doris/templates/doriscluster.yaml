@@ -35,7 +35,12 @@ spec:
   runtimeConfigPersistence:
     {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}
   {{- end }}
-  {{- if .Values.dorisCluster.adminUser }}
+  {{- if .Values.dorisCluster.authSecretProviderClass }}
+  {{- if or .Values.dorisCluster.adminUser .Values.dorisCluster.authSecret .Values.dorisCluster.authSecretName }}
+  {{- fail "dorisCluster.authSecretProviderClass conflicts with adminUser, authSecret and authSecretName" }}
+  {{- end }}
+  authSecretProviderClass: {{ .Values.dorisCluster.authSecretProviderClass | quote }}
+  {{- else if .Values.dorisCluster.adminUser }}
   adminUser:
     {{- toYaml .Values.dorisCluster.adminUser | nindent 4 }}
   {{- else if .Values.dorisCluster.authSecret }}

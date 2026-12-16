@@ -28,7 +28,12 @@ spec:
   runtimeConfigPersistence:
     {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}
   {{- end }}
+  {{- if .Values.authSecretProviderClass }}
   {{- if .Values.adminUser }}
+  {{- fail "authSecretProviderClass conflicts with adminUser" }}
+  {{- end }}
+  authSecretProviderClass: {{ .Values.authSecretProviderClass | quote }}
+  {{- else if .Values.adminUser }}
   adminUser:
     name: {{ .Values.adminUser.name }}
     password: {{ .Values.adminUser.password }}

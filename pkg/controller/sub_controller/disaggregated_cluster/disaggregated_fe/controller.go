@@ -501,5 +501,8 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
 		return nil, err
 	}
+	if err := resource.MountManagementCSI(st, ddc); err != nil {
+		return nil, err
+	}
 	return resource.WithPodExtensions(st, &ddc.Spec.FeSpec.PodExtensions, "spec.feSpec")
 }

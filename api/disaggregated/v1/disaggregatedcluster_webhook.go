@@ -21,6 +21,7 @@ import (
 	"context"
 	"fmt"
 
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/klog/v2"
@@ -112,6 +113,9 @@ func (ddc *DorisDisaggregatedCluster) validate() []error {
 }
 
 func (ddc *DorisDisaggregatedCluster) validateManagementUser() []error {
+	if err := dorisv1.ValidateAuthSecretProviderClass(ddc.Spec.AuthSecretProviderClass, ddc.Spec.AuthSecret, ddc.Spec.AdminUser != nil); err != nil {
+		return []error{err}
+	}
 	if ddc.Spec.AdminUser == nil || !strings.EqualFold(ddc.Spec.AdminUser.Name, "admin") {
 		return nil
 	}

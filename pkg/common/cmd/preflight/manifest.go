@@ -228,7 +228,7 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 		items = append(items, item{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
 			cn.New(api, discardEvents).RenderStatefulSet})
 	}
-	if spec := cluster.Spec.BrokerSpec; spec != nil && !spec.PodExtensions.Empty() {
+	if spec := cluster.Spec.BrokerSpec; spec != nil && (cluster.Spec.AuthSecretProviderClass != "" || !spec.PodExtensions.Empty()) {
 		items = append(items, item{v1.Component_Broker, "spec.brokerSpec", &spec.BaseSpec, nil, nil, broker.New(api, discardEvents).RenderStatefulSet})
 	}
 	var components []component
@@ -276,6 +276,9 @@ func (discardRecorder) AnnotatedEventf(runtime.Object, map[string]string, string
 var discardEvents record.EventRecorder = discardRecorder{}
 
 func prepareClusterPolicies(ctx context.Context, c client.Client, cluster client.Object) error {
+	if _, _, err := resource.ManagementClass(cluster); err != nil {
+		return err
+	}
 	if err := feheap.EnsurePolicy(ctx, c, cluster); err != nil {
 		return fmt.Errorf("FE heap policy: %w", err)
 	}

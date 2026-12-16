@@ -974,5 +974,8 @@ func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.
 		return nil, err
 	}
 	dcgs.useNewDefaultValuesInStatefulset(st)
+	if err := resource.MountManagementCSI(st, ddc); err != nil {
+		return nil, err
+	}
 	return resource.WithPodExtensions(st, &cg.PodExtensions, fmt.Sprintf("spec.computeGroups[%s]", cg.UniqueId))
 }

@@ -146,6 +146,18 @@ string
 the password key is <code>password</code>. the username defaults to <code>root</code> and is omitempty.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>authSecretProviderClass</code><br/>
+<em>string</em>
+</td>
+<td>
+<p>Names the Secrets Store CSI SecretProviderClass in the cluster namespace for node registration.
+Expose <code>username</code> and plaintext <code>password</code> for root or a user with <code>NODE_PRIV</code>.
+An administrator must <a href="operation/initial_password.md#bind-the-operator-first">bind the Operator mount</a> separately.
+Omit <code>authSecret</code> and <code>adminUser</code> when using this field.</p>
+</td>
+</tr>
 </table>
 </td>
 </tr>
@@ -1243,6 +1255,18 @@ string
 the password key is <code>password</code>. the username defaults to <code>root</code> and is omitempty.</p>
 </td>
 </tr>
+<tr>
+<td>
+<code>authSecretProviderClass</code><br/>
+<em>string</em>
+</td>
+<td>
+<p>Names the Secrets Store CSI SecretProviderClass in the cluster namespace for node registration.
+Expose <code>username</code> and plaintext <code>password</code> for root or a user with <code>NODE_PRIV</code>.
+An administrator must <a href="operation/initial_password.md#bind-the-operator-first">bind the Operator mount</a> separately.
+Omit <code>authSecret</code> and <code>adminUser</code> when using this field.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="doris.selectdb.com/v1.DorisClusterStatus">DorisClusterStatus
@@ -1604,7 +1628,7 @@ string
 <p>Optional name of an existing Secrets Store CSI SecretProviderClass in the FE namespace.
 For a new database, provide <code>username</code> (root) and exactly one of <code>passwordHash</code>
 (two-stage SHA-1, <code>*</code> followed by 40 hex digits) or <code>password</code> (plaintext).
-Omit <code>initial_root_password</code> from FE configuration and configure management credentials separately with <code>spec.authSecret</code>.</p>
+Omit <code>initial_root_password</code> from FE configuration and configure management credentials separately with <code>spec.authSecret</code> or <code>spec.authSecretProviderClass</code>.</p>
 </td>
 </tr>
 <tr>

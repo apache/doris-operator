@@ -55,6 +55,16 @@ type DorisClusterSpec struct {
 	// the password key is `password`. the username defaults to `root` and is omitempty.
 	AuthSecret string `json:"authSecret,omitempty"`
 
+	// AuthSecretProviderClass names a Secrets Store CSI SecretProviderClass in
+	// the cluster namespace for node registration. Provide username and plaintext
+	// password files for root or a user with NODE_PRIV. Requires a separate
+	// Operator mount binding. Mutually exclusive with authSecret and adminUser.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	AuthSecretProviderClass string `json:"authSecretProviderClass,omitempty"`
+
 	// EnableRestartWhenConfigChange configmap monitoring, default is false.
 	// When EnableRestartWhenConfigChange is true, changing the doris core configmap will cause a rolling restart of the corresponding node
 	EnableRestartWhenConfigChange bool `json:"enableRestartWhenConfigChange,omitempty"`
@@ -132,7 +142,7 @@ type FeSpec struct {
 	// in this namespace for new databases only. Provide username (root) and exactly
 	// one of passwordHash (a '*' followed by 40 hex digits, double SHA-1) or password
 	// (plaintext). Do not also set initial_root_password in FE configuration.
-	// Management credentials are configured separately with spec.authSecret.
+	// Management credentials are configured separately with authSecret or authSecretProviderClass.
 	// +optional
 	// +kubebuilder:validation:MinLength=1
 	// +kubebuilder:validation:MaxLength=253

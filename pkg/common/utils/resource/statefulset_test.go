@@ -192,3 +192,20 @@ func TestLegacyReadinessProbeWithTemplateChange(t *testing.T) {
 		})
 	}
 }
+
+func TestStatefulSetServiceAccountAlias(t *testing.T) {
+	desired := &appv1.StatefulSet{}
+	desired.Spec.Template.Spec.ServiceAccountName = "nodes"
+	live := desired.DeepCopy()
+	live.Spec.Template.Spec.DeprecatedServiceAccount = "nodes"
+	if !StatefulsetDeepEqualWithKey(desired, live, "hash", false) {
+		t.Fatal("the API server's serviceAccount alias must not trigger an update")
+	}
+	for _, account := range []string{"other", ""} {
+		next := desired.DeepCopy()
+		next.Spec.Template.Spec.ServiceAccountName = account
+		if StatefulSetDeepEqual(next, live, false) {
+			t.Fatalf("missed a real change to serviceAccountName %q", account)
+		}
+	}
+}

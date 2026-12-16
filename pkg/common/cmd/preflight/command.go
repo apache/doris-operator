@@ -192,6 +192,10 @@ func (opts options) run(cmd *cobra.Command) error {
 	if existing {
 		results.addClusterConditions(manifest.object)
 	}
+	if class, _, _ := unstructured.NestedString(manifest.object.Object, "spec", "authSecretProviderClass"); class != "" {
+		results.add(advice, "management credentials", "verify the Operator binding and both CSI mounts for %s %s/%s. Preflight does not read credentials or test the database login",
+			manifest.object.GetKind(), namespace, manifest.object.GetName())
+	}
 	configMaps := manifest.configMaps(namespace)
 	owner := &probeOwner{api: api, namespace: namespace}
 	probes := probeRunner{api: api, kube: kube, timeout: opts.timeout,

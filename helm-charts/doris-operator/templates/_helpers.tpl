@@ -73,3 +73,20 @@ doris operator service name.
 {{- define "operator.serviceName" }}
 {{- print "doris-operator-service" }}
 {{- end }}
+
+{{/* Keep the binding key in sync with resource.ReadManagementCSI. */}}
+{{- define "operator.managementMount" -}}
+{{- if not (has .kind (list "DorisCluster" "DorisDisaggregatedCluster")) -}}
+{{- fail "managementBindings.kind must be DorisCluster or DorisDisaggregatedCluster" -}}
+{{- end -}}
+{{- if or (gt (len (default "" .namespace)) 63) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" (default "" .namespace))) -}}
+{{- fail "managementBindings.namespace must be a namespace name" -}}
+{{- end -}}
+{{- range $key := list "name" "authSecretProviderClass" "operatorSecretProviderClass" -}}
+{{- $value := default "" (index $ $key) -}}
+{{- if or (gt (len $value) 253) (not (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?([.][a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $value)) -}}
+{{- fail (printf "managementBindings.%s must be a DNS subdomain" $key) -}}
+{{- end -}}
+{{- end -}}
+{{- printf "/var/run/doris-operator/management/%s/%s/%s/%s" .kind .namespace .name .authSecretProviderClass -}}
+{{- end -}}

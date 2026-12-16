@@ -105,6 +105,9 @@ func (bk *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := runtimeuser.Prepare(ctx, bk.K8sclient, dcr, &st, nil); err != nil {
 		return nil, err
 	}
+	if err := resource.MountManagementCSI(&st, dcr); err != nil {
+		return nil, err
+	}
 	return resource.WithPodExtensions(&st, &dcr.Spec.BrokerSpec.PodExtensions, "spec.brokerSpec")
 }
 

@@ -118,6 +118,15 @@ spec:
             {{- include "operator.default.resources" . | indent 8 }}
             {{- end }}
           volumeMounts:
+            {{- $seen := dict }}
+            {{- range $i, $binding := .Values.dorisOperator.managementBindings }}
+            {{- $path := include "operator.managementMount" $binding }}
+            {{- if hasKey $seen $path }}{{ fail "duplicate Operator management binding" }}{{ end }}
+            {{- $_ := set $seen $path true }}
+            - name: management-{{ $i }}
+              mountPath: {{ $path | quote }}
+              readOnly: true
+            {{- end }}
             - mountPath:  /tmp/k8s-webhook-server/serving-certs
               name: cert
               readOnly: true
@@ -126,6 +135,14 @@ spec:
       - name: {{ print .Values.dorisOperator.image.imagePullSecret}}
       {{- end }}
       volumes:
+        {{- range $i, $binding := .Values.dorisOperator.managementBindings }}
+        - name: management-{{ $i }}
+          csi:
+            driver: secrets-store.csi.k8s.io
+            readOnly: true
+            volumeAttributes:
+              secretProviderClass: {{ $binding.operatorSecretProviderClass | quote }}
+        {{- end }}
         - name: cert
           secret:
             defaultMode: 420

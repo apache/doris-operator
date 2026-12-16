@@ -34,6 +34,9 @@ dorisCluster:
   adminUser: {}
   # name: root
   # password: "12345"
+  # For CSI management credentials set only this field and configure the
+  # matching dorisOperator.managementBindings entry in the Operator chart.
+  authSecretProviderClass: ""
   # Option 1: Reference an existing secret
   # Use this when you have created a secret outside of this Helm chart
   # Example: kubectl create secret generic doris-auth --type=kubernetes.io/basic-auth --from-literal=username=root --from-literal=password='your-password'

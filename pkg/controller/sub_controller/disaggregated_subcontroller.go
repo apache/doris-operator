@@ -311,6 +311,9 @@ func (d *DisaggregatedSubDefaultController) RestrictConditionsEqual(new *appv1.S
 }
 
 func (d *DisaggregatedSubDefaultController) GetManagementAdminUserAndPWD(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) (string, string, error) {
+	if ddc.Spec.AuthSecretProviderClass != "" {
+		return resource.ReadManagementCSI(ddc)
+	}
 	secret, err := k8s.GetManagementSecret(ctx, d.K8sclient, ddc.Namespace, ddc.Spec.AuthSecret)
 	if err != nil {
 		return "", "", err

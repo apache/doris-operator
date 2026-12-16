@@ -46,6 +46,16 @@ type DorisDisaggregatedClusterSpec struct {
 	// the password key is `password`. the username defaults to `root` and is omitempty.
 	AuthSecret string `json:"authSecret,omitempty"`
 
+	// AuthSecretProviderClass names a Secrets Store CSI SecretProviderClass in
+	// the cluster namespace for node registration. Provide username and plaintext
+	// password files for root or a user with NODE_PRIV. Requires a separate
+	// Operator mount binding. Mutually exclusive with authSecret and adminUser.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$`
+	AuthSecretProviderClass string `json:"authSecretProviderClass,omitempty"`
+
 	//administrator for register or drop component from fe cluster. adminUser for all component register and operator drop component.
 	//+Deprecated, from 1.4.1 please use secret config username and password.
 	AdminUser *AdminUser `json:"adminUser,omitempty"`

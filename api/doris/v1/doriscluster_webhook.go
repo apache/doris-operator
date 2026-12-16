@@ -38,6 +38,7 @@ import (
 	"fmt"
 	"k8s.io/apimachinery/pkg/runtime"
 	kerrors "k8s.io/apimachinery/pkg/util/errors"
+	"k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/klog/v2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -140,9 +141,27 @@ func (r *DorisCluster) validateConfiguration() []error {
 }
 
 func (r *DorisCluster) validateManagementUser() []error {
+	if err := ValidateAuthSecretProviderClass(r.Spec.AuthSecretProviderClass, r.Spec.AuthSecret, r.Spec.AdminUser != nil); err != nil {
+		return []error{err}
+	}
 	if r.Spec.AdminUser == nil || !strings.EqualFold(r.Spec.AdminUser.Name, "admin") {
 		return nil
 	}
 
 	return []error{fmt.Errorf("'adminUser.name' error: admin is not supported as management user, use root or a dedicated user with NODE_PRIV")}
+}
+
+// ValidateAuthSecretProviderClass is shared by admission and rendering, including
+// clusters where the webhook is disabled. Keep existing non-CSI sources unchanged.
+func ValidateAuthSecretProviderClass(class, secret string, hasAdminUser bool) error {
+	if class == "" {
+		return nil
+	}
+	if secret != "" || hasAdminUser {
+		return fmt.Errorf("spec.authSecretProviderClass cannot be combined with spec.authSecret or spec.adminUser")
+	}
+	if len(validation.IsDNS1123Subdomain(class)) != 0 {
+		return fmt.Errorf("spec.authSecretProviderClass must name a SecretProviderClass in the cluster namespace")
+	}
+	return nil
 }

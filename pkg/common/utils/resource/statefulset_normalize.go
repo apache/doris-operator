@@ -74,6 +74,11 @@ func normalizedPodTemplate(template, desired corev1.PodTemplateSpec) corev1.PodT
 	}
 	result.ObjectMeta = metav1.ObjectMeta{Labels: labels, Annotations: annotations}
 	pod := &result.Spec
+	// The API server mirrors serviceAccountName into its deprecated alias.
+	// Compare the effective account so this default does not trigger a rollout.
+	if pod.DeprecatedServiceAccount == pod.ServiceAccountName {
+		pod.DeprecatedServiceAccount = ""
+	}
 	if pod.RestartPolicy == "" {
 		pod.RestartPolicy = corev1.RestartPolicyAlways
 	}
