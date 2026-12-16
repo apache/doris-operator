@@ -27,6 +27,8 @@ import (
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
 )
 
@@ -36,13 +38,13 @@ func renderDisaggregated(t *testing.T, values string) dv1.DorisDisaggregatedClus
 }
 
 // Render a copy so the release version placeholder stays intact in the source chart.
-func renderDisaggregatedCluster(t *testing.T, values string) dv1.DorisDisaggregatedCluster {
+func renderTemplate(t *testing.T, chartName, template, values string) []byte {
 	t.Helper()
 	if _, err := exec.LookPath("helm"); err != nil {
 		t.Skip("helm is required to render the chart")
 	}
 	chart := t.TempDir()
-	if err := os.CopyFS(chart, os.DirFS("doris-disaggregated")); err != nil {
+	if err := os.CopyFS(chart, os.DirFS(chartName)); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(chart, "Chart.yaml")
@@ -53,18 +55,39 @@ func renderDisaggregatedCluster(t *testing.T, values string) dv1.DorisDisaggrega
 	if err := os.WriteFile(path, bytes.ReplaceAll(data, []byte("{operatorVersion}"), []byte("0.0.0-ci")), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("helm", "template", "test", chart, "--show-only", "templates/dorisdisaggregatedcluster.yaml", "-f", "-")
+	cmd := exec.Command("helm", "template", "test", chart, "--show-only", template, "-f", "-")
 	cmd.Stdin = strings.NewReader(values)
 	cmd.Stderr = os.Stderr
 	out, err := cmd.Output()
 	if err != nil {
 		t.Fatal(err)
 	}
+	return out
+}
+
+func renderDisaggregatedCluster(t *testing.T, values string) dv1.DorisDisaggregatedCluster {
+	t.Helper()
+	out := renderTemplate(t, "doris-disaggregated", "templates/dorisdisaggregatedcluster.yaml", values)
 	var cluster dv1.DorisDisaggregatedCluster
 	if err := yaml.UnmarshalStrict(out, &cluster); err != nil {
 		t.Fatalf("decode rendered DorisDisaggregatedCluster: %v", err)
 	}
 	return cluster
+}
+
+func TestOperatorSeccompProfile(t *testing.T) {
+	out := renderTemplate(t, "doris-operator", "templates/deployment.yaml", "")
+	var deployment appsv1.Deployment
+	if err := yaml.UnmarshalStrict(out, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	sc := deployment.Spec.Template.Spec.SecurityContext
+	if sc == nil || sc.SeccompProfile == nil {
+		t.Fatal("operator Pod is missing securityContext.seccompProfile")
+	}
+	if got := sc.SeccompProfile.Type; got != corev1.SeccompProfileTypeRuntimeDefault {
+		t.Errorf("operator Pod seccomp profile = %q, want RuntimeDefault", got)
+	}
 }
 
 func checkScheduling(t *testing.T, name string, got dv1.CommonSpec, expected string) {
