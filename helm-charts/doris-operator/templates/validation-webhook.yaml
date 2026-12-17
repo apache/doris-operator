@@ -1,0 +1,73 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+{{- $webhook := .Values.dorisOperator.validationWebhook | default dict }}
+{{- if $webhook.enabled }}
+{{- $ca := required "validationWebhook.caBundle must contain the PEM CA certificate" $webhook.caBundle }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: doris-operator-service
+  namespace: {{ .Release.Namespace }}
+spec:
+  ports:
+    - name: https
+      port: 443
+      targetPort: 9443
+  selector:
+    control-plane: {{ template "kube-doris.name" . }}-operator
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata:
+  name: doris-operator-validate-webhook
+webhooks:
+  - name: vdoriscluster.kb.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 3
+    clientConfig:
+      caBundle: {{ $ca | b64enc | quote }}
+      service:
+        name: doris-operator-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-doris-selectdb-com-v1-doriscluster
+    rules:
+      - apiGroups: [doris.selectdb.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [dorisclusters]
+  {{- if eq (dig "startDisaggregatedOperator" true .Values.dorisOperator | toString) "true" }}
+  - name: vdorisdisaggregatedcluster.kb.io
+    admissionReviewVersions: [v1]
+    sideEffects: None
+    failurePolicy: Ignore
+    timeoutSeconds: 3
+    clientConfig:
+      caBundle: {{ $ca | b64enc | quote }}
+      service:
+        name: doris-operator-service
+        namespace: {{ .Release.Namespace }}
+        path: /validate-disaggregated-cluster-doris-com-v1-dorisdisaggregatedcluster
+    rules:
+      - apiGroups: [disaggregated.cluster.doris.com]
+        apiVersions: [v1]
+        operations: [CREATE, UPDATE]
+        resources: [dorisdisaggregatedclusters]
+  {{- end }}
+{{- end }}

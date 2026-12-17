@@ -17,6 +17,12 @@
 
 
 dorisOperator:
+  # Optional admission validation. The installer supplies an existing TLS
+  # Secret and the public CA in PEM format. See doc/operation/operator_rbac.md.
+  validationWebhook:
+    enabled: false
+    tlsSecretName: ""
+    caBundle: ""
   # One read-only CSI mount per cluster and node-side SecretProviderClass.
   # operatorSecretProviderClass must exist in the Operator's namespace.
   managementBindings: []

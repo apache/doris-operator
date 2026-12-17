@@ -60,20 +60,6 @@ doris operator pod default resource.
       memory: 4Gi
 {{- end }}
 
-{{/*
-cancle webhook set, webhook is deprecated.
-*/}}
-{{- define "webhook.enable" -}}
-{{- print "false" }}
-{{- end }}
-
-{{/*
-doris operator service name.
-*/}}
-{{- define "operator.serviceName" }}
-{{- print "doris-operator-service" }}
-{{- end }}
-
 {{/* Keep the binding key in sync with resource.ReadManagementCSI. */}}
 {{- define "operator.managementMount" -}}
 {{- if not (has .kind (list "DorisCluster" "DorisDisaggregatedCluster")) -}}

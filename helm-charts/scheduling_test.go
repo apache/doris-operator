@@ -55,7 +55,11 @@ func templateCommand(t *testing.T, chartName, template, values string) *exec.Cmd
 	if err := os.WriteFile(path, bytes.ReplaceAll(data, []byte("{operatorVersion}"), []byte("0.0.0-ci")), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("helm", "template", "test", chart, "--show-only", template, "-f", "-")
+	args := []string{"template", "test", chart, "-f", "-"}
+	if template != "" {
+		args = append(args, "--show-only", template)
+	}
+	cmd := exec.Command("helm", args...)
 	cmd.Stdin = strings.NewReader(values)
 	return cmd
 }

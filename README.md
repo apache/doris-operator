@@ -55,6 +55,9 @@ kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 >[!WARNING]
 >When custom the FE startup configuration, please set  `enable_fqdn_mode=true`. Please refer to [the official doc](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster) for how to use.
 
+For installations from this branch, see [Operator permissions and optional validation](doc/operation/operator_rbac.md).
+When upgrading standalone YAML, check for old webhook registrations left behind by `kubectl apply`.
+
 ### Installing from source
 
 `make install` uses server-side apply to install or update both the `DorisCluster`

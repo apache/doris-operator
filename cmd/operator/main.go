@@ -110,7 +110,8 @@ func main() {
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&f.Opts)))
 	webhookServer := webhook.NewServer(webhook.Options{
-		Port: 9443,
+		Port:    9443,
+		CertDir: envs.WebhookCertDir,
 	})
 	defaultNamespaces := map[string]cache.Config{}
 	if f.Namespace != "" {
@@ -170,7 +171,6 @@ func main() {
 		c.Init(mgr, options)
 	}
 	(&controller.PVCFinalizerReconciler{}).Init(mgr, options)
-	(&unnamedwatches.WResource{}).Init(mgr, options)
 	if err := mgr.AddHealthzCheck("healthz", healthz.Ping); err != nil {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
@@ -180,8 +180,11 @@ func main() {
 		os.Exit(1)
 	}
 
-	// enable webhook, check webhook certificate
-	if options.EnableWebHook {
+	// Older custom manifests opt into self-managed certificates. A mounted
+	// TLS pair is loaded and reloaded by controller-runtime without watching
+	// or writing either admission configuration through the Kubernetes API.
+	if options.EnableWebHook && envs.WebhookCertDir == "" {
+		(&unnamedwatches.WResource{}).Init(mgr, options)
 		//wait for the secret have
 		interval := time.Second * 1
 		timeout := time.Second * 30
@@ -205,6 +208,13 @@ func main() {
 
 		if err != nil {
 			setupLog.Error(err, "check webhook certificate failed")
+			os.Exit(1)
+		}
+	}
+
+	if options.EnableWebHook {
+		if err := mgr.AddReadyzCheck("webhook", webhookServer.StartedChecker()); err != nil {
+			setupLog.Error(err, "unable to register webhook readiness check")
 			os.Exit(1)
 		}
 	}

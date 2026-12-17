@@ -197,20 +197,7 @@ rules:
       - secrets
     verbs:
       - get
-      - update
       - list
-      - watch
-  - apiGroups:
-      - ""
-    resources:
-      - serviceaccounts
-    verbs:
-      - create
-      - delete
-      - get
-      - list
-      - patch
-      - update
       - watch
   - apiGroups:
       - ""
@@ -282,18 +269,6 @@ rules:
       - get
       - patch
       - update
-  - apiGroups:
-      - rbac.authorization.k8s.io
-    resources:
-      - rolebindings
-    verbs:
-      - create
-      - delete
-      - get
-      - list
-      - patch
-      - update
-      - watch
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -328,35 +303,6 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: doris-operator
   namespace: doris
----
-apiVersion: v1
-kind: Secret
-metadata:
-  name: doris-operator-secret-cert
-  namespace: doris
-  labels:
-    control-plane: doris-operator
-    app.kubernetes.io/instance: doris-operator
----
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
-    app.kubernetes.io/created-by: doris-operator
-    app.kubernetes.io/part-of: doris-operator
-  name: doris-operator-service
-  namespace: doris
-spec:
-  ports:
-    - name: https
-      port: 443
-      targetPort: 9443
-  selector:
-    control-plane: doris-operator
-    app.kubernetes.io/name: deployment
-    app.kubernetes.io/instance: doris-operator
-    app.kubernetes.io/created-by: doris-operator
-    app.kubernetes.io/part-of: doris-operator
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -411,14 +357,6 @@ spec:
               value: "false"
             - name: START_DISAGGREGATED_OPERATOR
               value: "true"
-            - name: OPERATOR_NAMESPACE
-              value: "doris"
-            - name: OPERATOR_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: SERVICE_NAME
-              value: doris-operator-service
           livenessProbe:
             httpGet:
               path: /healthz
@@ -438,14 +376,5 @@ spec:
             requests:
               cpu: "1"
               memory: 2Gi
-          volumeMounts:
-            - mountPath:  /tmp/k8s-webhook-server/serving-certs
-              name: cert
-              readOnly: true
-      volumes:
-        - name: cert
-          secret:
-            defaultMode: 420
-            secretName: doris-operator-secret-cert
       serviceAccountName: doris-operator
       terminationGracePeriodSeconds: 10
