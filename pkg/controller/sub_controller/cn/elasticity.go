@@ -272,6 +272,11 @@ func (cn *Controller) Advance(ctx context.Context, p *scaling.Pool, approved boo
 			return errors.New("unexpected manual CN retirement")
 		}
 	}
+	// Ready Pods can still include the CN that is no longer accepting work.
+	p.Status.ServingReplicas = a.To
+	if enabled && a.Stage != "Submitted" && a.Stage != "Decommissioning" {
+		p.Status.ServingReplicas = a.From
+	}
 	if !absent {
 		a.AbsentSince = nil
 	}
