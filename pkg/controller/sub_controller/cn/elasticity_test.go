@@ -18,6 +18,10 @@
 package cn
 
 import (
+	"context"
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jmoiron/sqlx"
+	"strings"
 	"testing"
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
@@ -61,5 +65,25 @@ func TestCNMembershipExcludesOrdinaryBE(t *testing.T) {
 	be.BackendID = "99"
 	if _, err := readView(p, []*mysql.Backend{&be}, true); err == nil {
 		t.Fatal("ordinary BE replacement went unnoticed")
+	}
+}
+
+func TestShrinkCheckSurvivesEndOfInspection(t *testing.T) {
+	raw, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}
+	mock.ExpectQuery("ADMIN SHOW FRONTEND CONFIG LIKE 'drop_backend_after_decommission'").WillReturnRows(sqlmock.NewRows([]string{"Value"}).AddRow("false"))
+	mock.ExpectClose()
+	check := shrinkCheck(context.Background(), &scaling.Pool{}, db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil || !strings.Contains(err.Error(), "drop_backend_after_decommission=true") {
+		t.Fatalf("missing preflight result: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
 	}
 }

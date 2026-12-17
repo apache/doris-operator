@@ -205,13 +205,22 @@ func (cn *Controller) Inspect(ctx context.Context, p *scaling.Pool) error {
 	if a := p.Status.Action; a != nil && a.Stage == "Verifying" {
 		p.Stage("Completed")
 	}
-	p.CheckShrink = func() error {
-		if err := automaticDrop(db); err != nil {
-			return err
+	if p.Policy != nil && p.Policy.ScaleIn.Enabled {
+		p.CheckShrink = shrinkCheck(ctx, p, db)
+	}
+	return nil
+}
+
+// Inspect owns the SQL connection. Capture the prerequisite before it
+// closes, and report a failure only if a scale-in is actually requested.
+func shrinkCheck(ctx context.Context, p *scaling.Pool, db *mysql.DB) func() error {
+	configErr := automaticDrop(db)
+	return func() error {
+		if configErr != nil {
+			return configErr
 		}
 		return scaling.CheckDrainSignals(ctx, p.Pod(*p.STS.Spec.Replicas-1), p.Last)
 	}
-	return nil
 }
 
 // Both flags must initially be false (CheckBackend). Do not take over an
