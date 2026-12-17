@@ -116,7 +116,7 @@ endif
 
 .PHONY: build
 build: manifests generate vet helm ## Build manager binary.
-	go build -ldflags=$(LDFLAGS) -o bin/dorisoperator cmd/operator/main.go
+	go build -ldflags=$(LDFLAGS) -o bin/dorisoperator ./cmd/operator
 	go build -ldflags=$(LDFLAGS) -o bin/dorisctl cmd/dorisctl/main.go
 	go build -o bin/doris-debug cmd/doris-debug/main.go
 
@@ -130,7 +130,7 @@ release-cli: ## Build standalone dorisctl archives and checksums. Pass VERSION u
 
 .PHONY: run
 run: manifests generate fmt vet ## Run a controller from your host.
-	go run -ldflags=$(LDFLAGS)  cmd/operator/main.go
+	go run -ldflags=$(LDFLAGS)  ./cmd/operator
 
 # If you wish built the manager image targeting other platforms you can use the --platform flag.
 # (i.e. docker build --platform linux/arm64 ). However, you must enable docker buildKit for it.
