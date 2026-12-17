@@ -421,3 +421,26 @@ func TestAutomaticJournalDoesNotCancelItsOwnDrain(t *testing.T) {
 		t.Fatal("used stale parent conditions")
 	}
 }
+
+func TestBalanceUsesDorisIntegerAverageAndStrictThresholds(t *testing.T) {
+	for _, tc := range []struct {
+		counts   []int64
+		gap      int64
+		fraction float64
+		want     bool
+	}{
+		{[]int64{23, 22, 23, 21}, 2, .05, true},
+		{[]int64{23, 22, 23, 21}, 2, .04, false},
+		{[]int64{21, 19}, 2, .05, false},
+		{[]int64{21, 19}, 3, .05, true},
+		{[]int64{1, 0, 0}, 2, .05, true},
+		{[]int64{0, 0, 0}, 2, .05, true},
+		{[]int64{42, 1, 1}, 2, .05, false},
+		{[]int64{0, -1}, 2, .05, false},
+		{nil, 2, .05, false},
+	} {
+		if got := balanced(tc.counts, tc.gap, tc.fraction); got != tc.want {
+			t.Errorf("%v gap %d fraction %f: %t", tc.counts, tc.gap, tc.fraction, got)
+		}
+	}
+}

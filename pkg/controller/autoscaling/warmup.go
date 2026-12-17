@@ -99,6 +99,47 @@ func (p *Pool) performance(ctx context.Context) error {
 	return nil
 }
 
+// Match CloudTabletRebalancer.isTransferValid in Doris 4.1.5. FE uses
+// integer division before applying the configured percentage and can
+// also stop when the absolute gap is small.
+func balanced(counts []int64, gap int64, fraction float64) bool {
+	if len(counts) == 0 || gap <= 0 || fraction < 0 || fraction > 1 || math.IsNaN(fraction) {
+		return false
+	}
+	low, high, total := counts[0], counts[0], int64(0)
+	for _, n := range counts {
+		if n < 0 || n > math.MaxInt64-total {
+			return false
+		}
+		low, high, total = min(low, n), max(high, n), total+n
+	}
+	mean := float64(total / int64(len(counts)))
+	return high-low < gap || float64(high) < mean*(1+fraction) && float64(low) > mean*(1-fraction)
+}
+
+func groupBalanced(db *mysql.DB, counts []int64) (bool, error) {
+	var rows []struct {
+		Key   string `db:"Key"`
+		Value string `db:"Value"`
+	}
+	if err := db.USelect(&rows, "ADMIN SHOW FRONTEND CONFIG LIKE 'cloud_rebalance_%threshold'"); err != nil {
+		return false, err
+	}
+	config := map[string]string{}
+	for _, r := range rows {
+		config[r.Key] = r.Value
+	}
+	gap, err := strconv.ParseInt(config["cloud_rebalance_number_threshold"], 10, 64)
+	if err != nil || gap <= 0 {
+		return false, errors.New("invalid cloud_rebalance_number_threshold")
+	}
+	fraction, err := strconv.ParseFloat(config["cloud_rebalance_percent_threshold"], 64)
+	if err != nil || math.IsNaN(fraction) || fraction < 0 || fraction > 1 {
+		return false, errors.New("invalid cloud_rebalance_percent_threshold")
+	}
+	return balanced(counts, gap, fraction), nil
+}
+
 func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, counts []int64) error {
 	a := p.Status.Action
 	if a.Stage == "SubmittingWarmup" {
@@ -106,22 +147,17 @@ func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, coun
 	}
 	if a.Stage == "Verifying" || a.Stage == "Balancing" {
 		p.Stage("Balancing")
+		ok, err := groupBalanced(db, counts)
+		if err != nil || !ok {
+			a.StableSince = nil
+			p.Status.Reason = "WaitingForBalance"
+			return err
+		}
 		hash := Digest(counts)
 		if a.BalanceHash != hash || a.StableSince == nil {
 			a.BalanceHash = hash
 			a.StableSince = p.timestamp()
 			return nil
-		}
-		var total int64
-		for _, n := range counts {
-			total += n
-		}
-		mean := float64(total) / float64(len(counts))
-		for _, n := range counts {
-			if n < 0 || math.Abs(float64(n)-mean) > math.Max(1, mean*0.05) {
-				a.StableSince = nil
-				return nil
-			}
 		}
 		if p.now.Sub(a.StableSince.Time) < 3*time.Minute {
 			return nil
