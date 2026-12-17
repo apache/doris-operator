@@ -390,3 +390,34 @@ func TestBEProbeRequestsBRPCConsoleOutput(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestAutomaticJournalDoesNotCancelItsOwnDrain(t *testing.T) {
+	c := &dd.DorisDisaggregatedCluster{}
+	c.Spec.ComputeGroups = []dd.ComputeGroup{{UniqueId: "bi"}, {UniqueId: "ingest"}}
+	c.Status.Conditions = []metav1.Condition{{Type: "Reconciled", Status: metav1.ConditionTrue}, {Type: "RolloutComplete", Status: metav1.ConditionFalse}}
+	c.Status.FEStatus.Phase = dd.Ready
+	c.Status.MetaServiceStatus.Phase = dd.Ready
+	c.Status.ComputeGroupStatuses = []dd.ComputeGroupStatus{{UniqueId: "bi", ComputeGroupId: "abc"}, {UniqueId: "ingest"}}
+	g := &c.Status.ComputeGroupStatuses[0]
+	g.Phase = dd.Decommissioning
+	g.Replicas, g.AvailableReplicas, g.UpdatedReplicas = 3, 3, 3
+	c.Status.ComputeGroupStatuses[1].Phase = dd.Ready
+	p := Pool{Owner: c, Group: &c.Spec.ComputeGroups[0], STS: &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{decommission: "prepared"}}}, Status: &api.PoolStatus{Key: "cg/bi", ComputeGroupID: "abc", Action: &api.Action{Stage: "Draining", From: 3, To: 2}}}
+	if !p.canContinueDrain() {
+		t.Fatal("the prepared journal blocked its own submission")
+	}
+	g.UpdatedReplicas = 2
+	if p.canContinueDrain() {
+		t.Fatal("ignored rollout")
+	}
+	g.UpdatedReplicas = 3
+	c.Status.ComputeGroupStatuses[1].Phase = dd.GracefulRolling
+	if p.canContinueDrain() {
+		t.Fatal("ignored peer rollout")
+	}
+	c.Status.ComputeGroupStatuses[1].Phase = dd.Ready
+	c.Generation++
+	if p.canContinueDrain() {
+		t.Fatal("used stale parent conditions")
+	}
+}

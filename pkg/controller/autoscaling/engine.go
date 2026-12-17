@@ -566,7 +566,7 @@ func (p *Pool) resume(ctx context.Context) error {
 	approved := false
 	if mode(p.Policy) == api.Auto && !p.legacy && Validate(p.Policy, s.Key, p.Owner.GetName(), s.ComputeGroupID) == nil {
 		ready, err := p.syncTarget(ctx)
-		if err == nil && ready && (a.Stage == "Draining" || a.Stage == "Disabling" || a.Stage == "WaitingForDrain") && p.declared == s.DeclaredReplicas && p.healthy && step(p.Policy, a.From, s.RecommendedReplicas) == a.To {
+		if err == nil && ready && (a.Stage == "Draining" || a.Stage == "Disabling" || a.Stage == "WaitingForDrain") && p.declared == s.DeclaredReplicas && p.canContinueDrain() && step(p.Policy, a.From, s.RecommendedReplicas) == a.To {
 			approved = p.verifyMetrics(ctx, a.To) == nil
 		}
 	} else {
@@ -601,4 +601,38 @@ func (p *Pool) resume(ctx context.Context) error {
 	s.Action = nil
 	s.Phase = "CoolingDown"
 	return nil
+}
+
+// Preparing the DDC journal changes the component phase to Decommissioning.
+// This revokes RolloutComplete even with every replica at the latest revision.
+// Allow only the existing drain to resume. Advance validates the journal's
+// action ID, source and member identities again before any SQL.
+func (p *Pool) canContinueDrain() bool {
+	if p.healthy {
+		return true
+	}
+	ddc, ok := p.Owner.(*dv1.DorisDisaggregatedCluster)
+	if !ok || p.Group == nil || p.Status.Action == nil || p.Status.Action.Stage != "Draining" || p.STS.Annotations[decommission] == "" {
+		return false
+	}
+	status := &ddc.Status
+	c := meta.FindStatusCondition(status.Conditions, condition.Reconciled)
+	if c == nil || c.ObservedGeneration != ddc.Generation || c.Status != metav1.ConditionTrue || meta.IsStatusConditionTrue(status.Conditions, condition.VolumePermissionMigration) {
+		return false
+	}
+	if status.FEStatus.Phase != dv1.Ready || status.MetaServiceStatus.Phase != dv1.Ready || len(status.ComputeGroupStatuses) != len(ddc.Spec.ComputeGroups) {
+		return false
+	}
+	found := false
+	for _, g := range status.ComputeGroupStatuses {
+		if g.UniqueId == p.Group.UniqueId {
+			if found || g.Phase != dv1.Decommissioning || g.ComputeGroupId != p.Status.ComputeGroupID || g.Replicas != p.Status.Action.From || g.AvailableReplicas != g.Replicas || g.UpdatedReplicas != g.Replicas {
+				return false
+			}
+			found = true
+		} else if g.Phase != dv1.Ready {
+			return false
+		}
+	}
+	return found
 }
