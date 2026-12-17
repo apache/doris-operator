@@ -175,8 +175,9 @@ func checkDrain(ctx context.Context, pod *core.Pod, be *mysql.Backend, idle bool
 	if err := counters(ctx, pod.Status.PodIP, be.HttpPort, "/metrics", idle, "streaming_load_current_processing", "load_channel_count"); err != nil {
 		return err
 	}
+	// BRPC serves HTML to Go clients unless console mode is explicit.
 	for _, key := range []string{"fragment_executing_count", "wal_total_count"} {
-		if err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/"+key, idle, key); err != nil {
+		if err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/"+key+"?console=1", idle, key); err != nil {
 			return err
 		}
 	}

@@ -20,8 +20,10 @@ package autoscaling
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -358,5 +360,33 @@ func TestIdentityAndWarmup(t *testing.T) {
 	}
 	if _, err := warmupSQL("bi", api.Table{Database: "sales", Table: "orders", Partition: "x; drop table t"}); err == nil {
 		t.Fatal("accepted SQL text")
+	}
+}
+
+func TestBEProbeRequestsBRPCConsoleOutput(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/metrics" {
+			fmt.Fprint(w, "doris_be_streaming_load_current_processing 0\ndoris_be_load_channel_count 0\n")
+			return
+		}
+		if r.URL.Query().Get("console") != "1" {
+			fmt.Fprint(w, "<html></html>")
+			return
+		}
+		fmt.Fprintf(w, "%s : 0\r\n", strings.TrimPrefix(r.URL.Path, "/vars/"))
+	}))
+	defer server.Close()
+	host, portString, err := net.SplitHostPort(server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(portString)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pod := &core.Pod{Status: core.PodStatus{PodIP: host}}
+	be := &mysql.Backend{Status: `{"currentFragmentNum":0,"isLoadDisabled":false,"isQueryDisabled":false}`, HttpPort: port, BrpcPort: port}
+	if err := checkDrain(context.Background(), pod, be, true); err != nil {
+		t.Fatal(err)
 	}
 }
