@@ -277,7 +277,7 @@ func TestDrainRequiresEveryCounter(t *testing.T) {
 			t.Error(bad)
 		}
 	}
-	if err := readCounters(strings.NewReader("fragment_executing_count: 0\nwal_total_count: 0"), true, "wal_total_count", "fragment_executing_count"); err != nil {
+	if err := readCounters(strings.NewReader("fragment_executing_count : 0\r\nwal_total_count : 0\r\n"), true, "wal_total_count", "fragment_executing_count"); err != nil {
 		t.Fatal(err)
 	}
 }

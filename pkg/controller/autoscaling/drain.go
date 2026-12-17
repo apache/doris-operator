@@ -135,7 +135,12 @@ func readCounters(r io.Reader, idle bool, names ...string) error {
 			if metric != name {
 				continue
 			}
-			v, err := strconv.ParseFloat(fields[1], 64)
+			// BRPC renders "name : value". Prometheus renders "name value".
+			value := fields[1]
+			if len(fields) == 3 && value == ":" {
+				value = fields[2]
+			}
+			v, err := strconv.ParseFloat(value, 64)
 			if err != nil || v < 0 || math.IsInf(v, 0) || math.IsNaN(v) || idle && v != 0 {
 				return fmt.Errorf("waiting for zero %s", name)
 			}
