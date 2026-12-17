@@ -61,6 +61,14 @@ the Operator checks that it can list and watch each enabled cluster resource in 
 configured scope. If an API is missing, check the installed CRDs. If access is denied,
 check the Operator ServiceAccount's role and binding.
 
+### Optional admission validation
+
+The default installation needs no webhook or certificate. To opt in, set
+`dorisOperator.validationWebhook.enabled=true`, supply an existing TLS Secret
+in `dorisOperator.validationWebhook.tlsSecretName` and pass the public CA
+using `--set-file dorisOperator.validationWebhook.caBundle=ca.crt`.
+See [Operator permissions, upgrades and certificate rotation](../../doc/operation/operator_rbac.md).
+
 ### Bind management credentials from Secrets Store CSI
 
 Each entry in `dorisOperator.managementBindings` adds a read-only CSI mount to the Operator.

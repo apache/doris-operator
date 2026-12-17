@@ -42,8 +42,8 @@ func TestHelmManagementBindings(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod := deployment.Spec.Template.Spec
-	if len(pod.Volumes) != 3 || len(pod.Containers[0].VolumeMounts) != 3 {
-		t.Fatal("expected two CSI mounts and webhook certificate")
+	if len(pod.Volumes) != 2 || len(pod.Containers[0].VolumeMounts) != 2 {
+		t.Fatal("expected only the two CSI mounts")
 	}
 	for i, class := range []string{"warehouse-login", "compute-login"} {
 		kind := []string{"DorisCluster", "DorisDisaggregatedCluster"}[i]

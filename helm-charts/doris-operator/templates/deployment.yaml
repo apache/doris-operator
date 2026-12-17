@@ -15,6 +15,11 @@
 # specific language governing permissions and limitations
 # under the License.
 
+{{- $webhook := .Values.dorisOperator.validationWebhook | default dict }}
+{{- if and (hasKey $webhook "enabled") (not (kindIs "bool" $webhook.enabled)) }}
+{{- fail "validationWebhook.enabled must be a boolean" }}
+{{- end }}
+{{- $certDir := "/var/run/doris-operator/webhook" }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -86,19 +91,13 @@ spec:
                 - "ALL"
           env:
             - name: ENABLE_WEBHOOK
-              value: "{{ template  "webhook.enable" . }}"
+              value: {{ $webhook.enabled | default false | quote }}
+            {{- if $webhook.enabled }}
+            - name: WEBHOOK_CERT_DIR
+              value: {{ $certDir }}
+            {{- end }}
             - name: START_DISAGGREGATED_OPERATOR
               value: {{ dig "startDisaggregatedOperator" true .Values.dorisOperator | quote }}
-            - name: OPERATOR_NAMESPACE
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.namespace
-            - name: OPERATOR_NAME
-              valueFrom:
-                fieldRef:
-                  fieldPath: metadata.name
-            - name: SERVICE_NAME
-              value: {{ template "operator.serviceName" . }}
           livenessProbe:
             httpGet:
               path: /healthz
@@ -117,6 +116,7 @@ spec:
             {{ else }}
             {{- include "operator.default.resources" . | indent 8 }}
             {{- end }}
+          {{- if or .Values.dorisOperator.managementBindings $webhook.enabled }}
           volumeMounts:
             {{- $seen := dict }}
             {{- range $i, $binding := .Values.dorisOperator.managementBindings }}
@@ -127,13 +127,17 @@ spec:
               mountPath: {{ $path | quote }}
               readOnly: true
             {{- end }}
-            - mountPath:  /tmp/k8s-webhook-server/serving-certs
-              name: cert
+            {{- if $webhook.enabled }}
+            - name: cert
+              mountPath: {{ $certDir }}
               readOnly: true
+            {{- end }}
+          {{- end }}
       {{- if .Values.dorisOperator.image.imagePullSecret }}
       imagePullSecrets:
       - name: {{ print .Values.dorisOperator.image.imagePullSecret}}
       {{- end }}
+      {{- if or .Values.dorisOperator.managementBindings $webhook.enabled }}
       volumes:
         {{- range $i, $binding := .Values.dorisOperator.managementBindings }}
         - name: management-{{ $i }}
@@ -143,10 +147,12 @@ spec:
             volumeAttributes:
               secretProviderClass: {{ $binding.operatorSecretProviderClass | quote }}
         {{- end }}
+        {{- if $webhook.enabled }}
         - name: cert
           secret:
-            defaultMode: 420
-            secretName: doris-operator-secret-cert
+            secretName: {{ required "validationWebhook.tlsSecretName is required" $webhook.tlsSecretName | quote }}
+        {{- end }}
+      {{- end }}
       serviceAccountName: {{ template  "operator.serviceAccountName" . }}
       terminationGracePeriodSeconds: 10
       {{- if .Values.dorisOperator.nodeSelector }}

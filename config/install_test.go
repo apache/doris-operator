@@ -141,6 +141,7 @@ esac
 			run("kubectl", "auth", "can-i", "watch", resource, "-A", as)
 		}
 		run("kubectl", "auth", "can-i", "create", "statefulsets.apps", as)
+		checkRestrictedAccess(t, namespace, account)
 	}
 
 	run("make", deploy...)
@@ -204,5 +205,56 @@ func TestUpgradeSingleCRDInstall(t *testing.T) {
 			t.Fatal("applying the CRD bundle replaced the existing DorisCluster definition")
 		}
 		run("kubectl", "get", disaggregatedClusterResource, "--all-namespaces")
+	}
+}
+
+// The installer creates the bindings. The running Operator must have no
+// authority to change them, even when it manages every namespace.
+func checkRestrictedAccess(t *testing.T, namespace, account string) {
+	t.Helper()
+	as := "--as=system:serviceaccount:" + namespace + ":" + account
+	for _, permission := range []struct{ verb, resource string }{
+		{"create", "clusterrolebindings.rbac.authorization.k8s.io"},
+		{"delete", "clusterrolebindings.rbac.authorization.k8s.io"},
+		{"update", "rolebindings.rbac.authorization.k8s.io"},
+		{"update", "validatingwebhookconfigurations.admissionregistration.k8s.io"},
+		{"update", "mutatingwebhookconfigurations.admissionregistration.k8s.io"},
+		{"create", "serviceaccounts"},
+		{"update", "secrets"},
+	} {
+		cmd := exec.Command("kubectl", "auth", "can-i", permission.verb, permission.resource, "-n", namespace, as)
+		// kubectl also exits nonzero for transport and discovery errors.
+		out, err := cmd.Output()
+		if err == nil || strings.TrimSpace(string(out)) != "no" {
+			t.Fatalf("expected denial of %s %s for %s, got %q (%v)", permission.verb, permission.resource, account, out, err)
+		}
+	}
+}
+
+func TestStandaloneOperatorAccess(t *testing.T) {
+	for _, manifest := range []string{"operator.yaml", "disaggregated-operator.yaml", "operator-sign-ns.yaml"} {
+		t.Run(manifest, func(t *testing.T) {
+			run := setupInstaller(t)
+			run("kubectl", "apply", "-f", "config/operator/"+manifest)
+			const namespace = "doris"
+			account := run("kubectl", "get", "deployment", "doris-operator", "-n", namespace,
+				"-o", "jsonpath={.spec.template.spec.serviceAccountName}")
+			as := "--as=system:serviceaccount:" + namespace + ":" + account
+			run("kubectl", "auth", "can-i", "create", "statefulsets.apps", "-n", namespace, as)
+			run("kubectl", "auth", "can-i", "get", "secrets", "-n", namespace, as)
+			run("kubectl", "auth", "can-i", "update", "leases.coordination.k8s.io", "-n", namespace, as)
+			checkRestrictedAccess(t, namespace, account)
+
+			volumes := run("kubectl", "get", "deployment", "doris-operator", "-n", namespace, "-o",
+				"jsonpath={.spec.template.spec.volumes[*].secret.secretName}")
+			if volumes != "" {
+				t.Fatalf("disabled webhook still depends on Secret %s", volumes)
+			}
+			objects := run("kubectl", "get", "validatingwebhookconfigurations,mutatingwebhookconfigurations,services,secrets",
+				"-n", namespace, "-o", "name")
+			if strings.TrimSpace(objects) != "" {
+				t.Fatalf("unexpected webhook resources in a fresh installation: %s", objects)
+			}
+		})
 	}
 }

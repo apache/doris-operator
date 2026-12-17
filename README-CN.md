@@ -55,6 +55,9 @@ kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 >[!WARNING]
 >1. 当定制化 FE 启动配置时，请设置 `enable_fqdn_mode=true`。请参考[官方文档](https://doris.apache.org/zh-CN/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)了解更详细的使用介绍。
 
+从当前分支安装时，默认无需准入 Webhook。使用独立 YAML 升级后，请检查旧版遗留的 Webhook 注册对象。
+参见 [Operator 权限、升级清理和可选校验](doc/operation/operator_rbac.md)。
+
 ### 从源码安装
 
 `make install` 通过服务端应用安装或更新 `DorisCluster` 和 `DorisDisaggregatedCluster` 两种资源定义。
