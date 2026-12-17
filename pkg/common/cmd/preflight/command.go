@@ -178,6 +178,7 @@ func (opts options) run(cmd *cobra.Command) error {
 		operatorNamespace = namespace
 	}
 	oldOperator := checkOperator(ctx, api, operatorNamespace, &results)
+	results.checkElasticity(manifest.object, kube.Discovery())
 	existing, kept, err := dryRunCluster(ctx, api, manifest.object)
 	if err != nil {
 		results.manifestRejected(manifest.object.GetKind(), err)

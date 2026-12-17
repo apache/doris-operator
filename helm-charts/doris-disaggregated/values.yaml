@@ -152,6 +152,7 @@ computeGroupNames:
 # replaced in full when specified. Use labels: {}, nodeSelector: {}, affinity: {} or
 # tolerations: [] to clear the corresponding inherited field.
 computeGroupOverrides: {}
+# Set computeGroupOverrides.<name>.elasticity per group. See doc/operation/elasticity.md.
 
 computeSpec:
   # Extra or replacement be.conf settings. Each computeGroupOverrides.<name>.beConf

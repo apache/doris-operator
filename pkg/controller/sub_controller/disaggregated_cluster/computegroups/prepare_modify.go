@@ -161,11 +161,14 @@ func (dcgs *DisaggregatedComputeGroupsController) getMasterSqlClient(ctx context
 		Port:     strconv.FormatInt(int64(queryPort), 10),
 		Database: "mysql",
 	}
-	if cluster.Spec.EnableDecommission {
+	if cluster.Spec.EnableDecommission || cluster.Status.Elasticity != nil {
 		dbConf.Timeout = 10 * time.Second
 	}
 	tlsConfig, secretName := dcgs.DisaggregatedSubDefaultController.FindSecretTLSConfig(confMap, cluster)
-	secret, _ := k8s.GetSecret(context.Background(), dcgs.K8sclient, cluster.Namespace, secretName)
+	secret, err := k8s.GetSecret(ctx, dcgs.K8sclient, cluster.Namespace, secretName)
+	if tlsConfig != nil && err != nil {
+		return nil, err
+	}
 
 	// Connect to the master and run the SQL statement of system admin, because it is not excluded that the user can shrink be and fe at the same time
 	masterDBClient, err := mysql.NewDorisMasterSqlDB(dbConf, tlsConfig, secret)

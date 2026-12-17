@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
+	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	"regexp"
 	"strconv"
 	"strings"
@@ -182,6 +183,14 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
 	}
 
+	pool := scaling.Find(ddc.Status.Elasticity, "cg/"+cg.UniqueId)
+	if pool != nil && pool.Action != nil && pool.Action.Stage == "Adding" {
+		// Prepare operator-managed claims before allowing the next ordinal.
+		if event, err := dcgs.ReconcilePVC(ctx, ddc, cvs, dv1.DisaggregatedBE, st, cg); err != nil {
+			return event, err
+		}
+		return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
+	}
 	event, err := dcgs.reconcileStatefulset(ctx, st, ddc, cg)
 	if err != nil {
 		klog.Errorf("disaggregatedComputeGroupsController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
@@ -274,7 +283,15 @@ func sharesNodePort(old, external *corev1.Service) bool {
 // reconcileStatefulset return bool means reconcile print error message.
 func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx context.Context, st *appv1.StatefulSet, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (*sc.Event, error) {
 	var est appv1.StatefulSet
-	if err := dcgs.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
+	reader := client.Reader(dcgs.K8sclient)
+	pool := scaling.Find(cluster.Status.Elasticity, "cg/"+cg.UniqueId)
+	if pool != nil && pool.CommittedReplicas > 0 {
+		reader = dcgs.PVCReader()
+	}
+	if err := reader.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
+		if pool != nil && pool.Action != nil {
+			return nil, errors.New("cannot recreate compute group with an active scaling action")
+		}
 		//if err = k8s.CreateClientObject(ctx, dcgs.K8sclient, st); err != nil {
 		//	klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 		//	return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
@@ -297,6 +314,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	}
 
 	if err := k8s.ValidateResourceOwner(cluster, &est); err != nil {
+		return nil, err
+	}
+	if handled, err := scaling.ReconcileCount(ctx, dcgs.K8sclient, dcgs.PVCReader(), cluster, st, &est, "cg/"+cg.UniqueId, cluster.Status.Elasticity); handled {
 		return nil, err
 	}
 	if err := sc.PreserveLegacyPodSelector(st, &est); err != nil {
@@ -583,6 +603,32 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 		return false, err
 	}
 
+	if ddc.DeletionTimestamp.IsZero() {
+		for _, st := range stss {
+			if st.Annotations[scaling.Marker] != "" && ownerReference2ddc(&st, ddc) {
+				key := "cg/" + getUniqueIdFromClientObject(&st)
+				if s := scaling.Find(ddc.Status.Elasticity, key); s == nil || s.CommittedReplicas == 0 {
+					return true, nil
+				}
+			}
+		}
+		if ddc.Status.Elasticity != nil {
+			for _, s := range ddc.Status.Elasticity.Pools {
+				if s.CommittedReplicas == 0 {
+					continue
+				}
+				found := false
+				for _, cg := range ddc.Spec.ComputeGroups {
+					if "cg/"+cg.UniqueId == s.Key {
+						found = true
+					}
+				}
+				if !found {
+					return true, nil
+				}
+			}
+		}
+	}
 	//clear unused service and statefulset.
 	delSvcNames := dcgs.findUnusedSvcs(svcs, ddc)
 	delStsNames, delUniqueIds := dcgs.findUnusedStssAndUniqueIds(stss, ddc)
@@ -754,6 +800,14 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearStatefulsetUnusedPVCs(ctx
 		return fmt.Errorf("refusing PVC cleanup for StatefulSet %s/%s with a different owner", sts.Namespace, sts.Name)
 	}
 	protectedReplicas := max(*cg.Replicas, *sts.Spec.Replicas)
+	key := "cg/" + cg.UniqueId
+	pool := scaling.Find(latest.Status.Elasticity, key)
+	if sts.Annotations[scaling.Marker] != "" || pool != nil && pool.CommittedReplicas != 0 {
+		if pool == nil || !scaling.Matches(&sts, &latest, key) || pool.WorkloadUID != sts.UID || pool.CommittedReplicas != *sts.Spec.Replicas || pool.Action != nil || pool.Phase == "Blocked" {
+			return nil
+		}
+		protectedReplicas = pool.CommittedReplicas
+	}
 	pvcLabels := dcgs.newCGPodsSelector(latest.Name, cgs.UniqueId)
 	var currentPVCs corev1.PersistentVolumeClaimList
 	if err := reader.List(ctx, &currentPVCs, client.InNamespace(latest.Namespace), client.MatchingLabels(pvcLabels)); err != nil {
@@ -798,7 +852,7 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearStatefulsetUnusedPVCs(ctx
 			return err
 		}
 		if checkedDDC.UID != latest.UID || checkedDDC.Generation != latest.Generation ||
-			checkedSTS.UID != sts.UID || checkedSTS.Generation != sts.Generation {
+			checkedSTS.UID != sts.UID || checkedSTS.Generation != sts.Generation || pool != nil && (checkedDDC.ResourceVersion != latest.ResourceVersion || checkedSTS.ResourceVersion != sts.ResourceVersion) {
 			return fmt.Errorf("PVC cleanup snapshot changed for %s/%s; retrying", latest.Namespace, sts.Name)
 		}
 		if err := dcgs.DeleteUnusedPVC(ctx, pvc); err != nil {

@@ -29,6 +29,7 @@ import (
 )
 
 const (
+	scaleResource                = "dorisscaletargets.autoscaling.doris.apache.org"
 	dorisClusterResource         = "dorisclusters.doris.selectdb.com"
 	disaggregatedClusterResource = "dorisdisaggregatedclusters.disaggregated.cluster.doris.com"
 )
@@ -79,6 +80,25 @@ func TestInstallDorisCRDs(t *testing.T) {
 	// Use the checked-in manifests without regenerating files in the source tree.
 	run("make", "-o", "manifests", "install")
 	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
+	run("kubectl", "wait", "--for=condition=Established", "crd/"+scaleResource)
+	target := filepath.Join(t.TempDir(), "target.yaml")
+	if err := os.WriteFile(target, []byte(`apiVersion: autoscaling.doris.apache.org/v1alpha1
+kind: DorisScaleTarget
+metadata:
+  name: sample
+spec:
+  replicas: 4
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("kubectl", "create", "-f", target)
+	run("kubectl", "patch", scaleResource, "sample", "--type=merge", "--subresource=status", "-p", `{"status":{"replicas":4,"selector":"pool=bi"}}`)
+	run("kubectl", "scale", scaleResource+"/sample", "--replicas=2")
+	raw := run("kubectl", "get", "--raw", "/apis/autoscaling.doris.apache.org/v1alpha1/namespaces/default/dorisscaletargets/sample/scale")
+	if !strings.Contains(raw, `"spec":{"replicas":2}`) || !strings.Contains(raw, `"status":{"replicas":4,"selector":"pool=bi"}`) {
+		t.Fatalf("scale lost observed state: %s", raw)
+	}
+	run("kubectl", "delete", scaleResource, "sample")
 	instance := filepath.Join(t.TempDir(), "ddc.yaml")
 	if err := os.WriteFile(instance, []byte(`apiVersion: disaggregated.cluster.doris.com/v1
 kind: DorisDisaggregatedCluster

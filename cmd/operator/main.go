@@ -36,6 +36,7 @@ package main
 import (
 	"context"
 	"fmt"
+	scaling "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/cmd/operator/conf"
@@ -90,6 +91,7 @@ func init() {
 
 	utilruntime.Must(dorisv1.AddToScheme(scheme))
 	utilruntime.Must(dv1.AddToScheme(scheme))
+	utilruntime.Must(scaling.AddToScheme(scheme))
 	//deprecated:
 	//utilruntime.Must(dmsv1.AddToScheme(scheme))
 	//add foundationdb scheme

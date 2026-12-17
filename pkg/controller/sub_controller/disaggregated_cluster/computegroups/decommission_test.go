@@ -466,3 +466,32 @@ func TestDecommissionTransientMSRemovalDoesNotShrinkOrResubmit(t *testing.T) {
 		t.Fatal("transient MS removal advanced the task or repeated SQL")
 	}
 }
+
+func TestAutomaticDecommissionNeedsCompletedDrainBeforeAbsence(t *testing.T) {
+	task, snapshot := decommissionFixture()
+	task.Source = "Auto"
+	task.Targets[0].Phase = decommissionSubmitted
+	delete(snapshot.Nodes, 1)
+	delete(snapshot.Backends, 1)
+	now := time.Now()
+	sql := &decommissionSQLRecorder{}
+	save := func() error { return nil }
+	for _, ts := range []time.Time{now, now.Add(time.Minute)} {
+		done, err := advanceDecommission(task, snapshot, ts, sql, save)
+		if done || err == nil || task.Targets[0].AbsentSince != nil {
+			t.Fatal("unexpected disappearance accepted")
+		}
+	}
+	task.Targets[0].Phase = decommissionDropping
+	then := metav1.NewTime(now.Add(-time.Minute))
+	task.Targets[0].CompletedAt = &then
+	if done, err := advanceDecommission(task, snapshot, now, sql, save); done || err != nil {
+		t.Fatalf("first absence %v %v", done, err)
+	}
+	if done, err := advanceDecommission(task, snapshot, now.Add(21*time.Second), sql, save); !done || err != nil {
+		t.Fatalf("second absence %v %v", done, err)
+	}
+	if sql.dropCalls != 0 || sql.decommissionCalls != 0 {
+		t.Fatal("replayed SQL after absence")
+	}
+}

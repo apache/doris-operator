@@ -20,6 +20,8 @@ package fake
 
 import (
 	clientset "github.com/apache/doris-operator/client/clientset/versioned"
+	autoscalingv1alpha1 "github.com/apache/doris-operator/client/clientset/versioned/typed/autoscaling/v1alpha1"
+	fakeautoscalingv1alpha1 "github.com/apache/doris-operator/client/clientset/versioned/typed/autoscaling/v1alpha1/fake"
 	disaggregatedv1 "github.com/apache/doris-operator/client/clientset/versioned/typed/disaggregated/v1"
 	fakedisaggregatedv1 "github.com/apache/doris-operator/client/clientset/versioned/typed/disaggregated/v1/fake"
 	dorisv1 "github.com/apache/doris-operator/client/clientset/versioned/typed/doris/v1"
@@ -33,8 +35,12 @@ import (
 
 // NewSimpleClientset returns a clientset that will respond with the provided objects.
 // It's backed by a very simple object tracker that processes creates, updates and deletions as-is,
-// without applying any validations and/or defaults. It shouldn't be considered a replacement
+// without applying any field management, validations and/or defaults. It shouldn't be considered a replacement
 // for a real clientset and is mostly useful in simple unit tests.
+//
+// DEPRECATED: NewClientset replaces this with support for field management, which significantly improves
+// server side apply testing. NewClientset is only available when apply configurations are generated (e.g.
+// via --with-applyconfig).
 func NewSimpleClientset(objects ...runtime.Object) *Clientset {
 	o := testing.NewObjectTracker(scheme, codecs.UniversalDecoder())
 	for _, obj := range objects {
@@ -80,6 +86,11 @@ var (
 	_ clientset.Interface = &Clientset{}
 	_ testing.FakeClient  = &Clientset{}
 )
+
+// AutoscalingV1alpha1 retrieves the AutoscalingV1alpha1Client
+func (c *Clientset) AutoscalingV1alpha1() autoscalingv1alpha1.AutoscalingV1alpha1Interface {
+	return &fakeautoscalingv1alpha1.FakeAutoscalingV1alpha1{Fake: &c.Fake}
+}
 
 // DisaggregatedV1 retrieves the DisaggregatedV1Client
 func (c *Clientset) DisaggregatedV1() disaggregatedv1.DisaggregatedV1Interface {

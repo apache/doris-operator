@@ -125,6 +125,15 @@ rules:
       - statefulsets/status
     verbs:
       - get
+  - apiGroups: ["autoscaling.doris.apache.org"]
+    resources: ["dorisscaletargets"]
+    verbs: ["get", "list", "watch", "create", "delete"]
+  - apiGroups: ["autoscaling.doris.apache.org"]
+    resources: ["dorisscaletargets/status"]
+    verbs: ["update", "patch"]
+  - apiGroups: ["metrics.k8s.io"]
+    resources: ["pods"]
+    verbs: ["list"]
   - apiGroups:
       - autoscaling
     resources:

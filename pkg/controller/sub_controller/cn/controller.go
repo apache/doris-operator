@@ -20,6 +20,7 @@ package cn
 import (
 	"context"
 	"fmt"
+	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -39,6 +40,7 @@ import (
 )
 
 type Controller struct {
+	Reader client.Reader
 	sub_controller.SubDefaultController
 }
 
@@ -59,6 +61,9 @@ func New(k8sclient client.Client, k8srecorder record.EventRecorder) *Controller 
 }
 
 func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error {
+	if dcr.Spec.CnSpec != nil && dcr.Spec.CnSpec.AutoScalingPolicy != nil && (dcr.Spec.CnSpec.Elasticity != nil || scaling.Find(dcr.Status.Elasticity, "cn") != nil) {
+		return nil
+	}
 	if dcr.Spec.CnSpec == nil {
 		if _, err := cn.ClearResources(ctx, dcr); err != nil {
 			klog.Errorf("cn controller sync clearResource  namespace=%s,srcName=%s, err=%s\n", dcr.Namespace, dcr.Name, err.Error())
@@ -122,6 +127,20 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 		return nil
 	}
 
+	reader := cn.Reader
+	if reader == nil {
+		reader = cn.K8sclient
+	}
+	var live appv1.StatefulSet
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(cnStatefulSet), &live); err == nil {
+		if handled, err := scaling.ReconcileCount(ctx, cn.K8sclient, reader, dcr, cnStatefulSet, &live, "cn", dcr.Status.Elasticity); handled {
+			return err
+		}
+	} else if !apierrors.IsNotFound(err) {
+		return err
+	} else if pool := scaling.Find(dcr.Status.Elasticity, "cn"); pool != nil && pool.Action != nil {
+		return fmt.Errorf("cannot recreate CN with an active scaling action")
+	}
 	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
 		klog.Errorf("cn controller sync statefulset name=%s, namespace=%s,failed. message=%s.",
 			cnStatefulSet.Name, cnStatefulSet.Namespace, err.Error())
@@ -251,6 +270,23 @@ func (cn *Controller) deployAutoScaler(ctx context.Context, policy dorisv1.AutoS
 }
 
 func (cn *Controller) ClearResources(ctx context.Context, dcr *dorisv1.DorisCluster) (bool, error) {
+	if dcr.Spec.CnSpec == nil && dcr.DeletionTimestamp.IsZero() && dcr.Status.CnStatus != nil {
+		if s := scaling.Find(dcr.Status.Elasticity, "cn"); s != nil && s.CommittedReplicas > 0 {
+			return true, nil
+		}
+		reader := cn.Reader
+		if reader == nil {
+			reader = cn.K8sclient
+		}
+		var live appv1.StatefulSet
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: dcr.Namespace, Name: dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_CN)}, &live); err == nil {
+			if live.Annotations[scaling.Marker] != "" {
+				return true, nil
+			}
+		} else if !apierrors.IsNotFound(err) {
+			return false, err
+		}
+	}
 	if dcr.Status.CnStatus == nil {
 		return true, nil
 	}

@@ -1,0 +1,124 @@
+# Experimental pool autoscaling
+
+Install the CRDs in `config/crd/bases/crds.yaml` with server-side apply and
+update the Operator role before upgrading the Operator. No existing pool
+opts in on upgrade. Keep the target CRD installed until every managed pool
+has been released.
+
+A policy belongs in `spec.computeGroups[].elasticity` on a
+DorisDisaggregatedCluster or `spec.cnSpec.elasticity` on a DorisCluster.
+Helm uses `computeGroupOverrides.<name>.elasticity` and `cnSpec.elasticity`.
+Keep the full group list on updates. The classic chart enables the legacy
+CN HPA by default. To migrate, pin the old HPA at its live count, align
+`replicas`, disable `cnSpec.autoScalingPolicy.enable`, and wait for the old
+HPA to disappear before adding the policy.
+
+Start with this fragment in a compute group. Keep its current replica
+count in the specified range and set a CPU request for the main container.
+
+```yaml
+elasticity:
+  mode: Observe
+  minReplicas: 2
+  maxReplicas: 6
+  metrics:
+    - type: ContainerResource
+      containerResource:
+        name: cpu
+        container: compute
+        target: {type: Utilization, averageUtilization: 65}
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 60
+    scaleDown:
+      stabilizationWindowSeconds: 1800
+  cooldown: 15m
+  scaleIn: {enabled: false}
+```
+
+For CN, use container `cn`, configure `be_node_role=computation` in
+`be.conf`, and verify that every CN is alive and has zero tablets. Check
+external query profiles to confirm work reaches the CNs. The new policy
+does not manage regular BE, FE, MS or Broker nodes.
+
+## Observe and enable
+
+Check `kubectl get dorisscaletargets,hpa,sts` and the parent field
+`status.elasticity.pools`. Each pool has its own target. HPA writes the
+recommendation to its scale subresource. The Operator publishes the
+StatefulSet selector and observed count. In Observe mode the declared
+replica count still controls the workload.
+
+Change to `Auto` to transfer control at the current stable count. Each
+action changes one replica. Leave the declared count alone during Auto.
+The cooldown starts after the action finishes and defaults to 15 minutes
+for compute groups and 5 minutes for CN. A new action requires fresh
+metric samples. One action can run per parent.
+
+The Operator rechecks resource metrics through metrics.k8s.io. For custom
+and external metrics grant the Operator read access separately to the
+specific adapter resources in the workload namespace. For example, the
+following additional Role rule allows one external demand metric.
+
+```yaml
+- apiGroups: ["external.metrics.k8s.io"]
+  resources: ["query_demand"]
+  verbs: ["list"]
+```
+
+Bind the Role to the Operator service account. The HPA controller also
+needs its normal metric permissions and get/update on
+`dorisscaletargets/scale`. Use an adapter that returns a single fresh
+series for an external metric, scoped by namespace, `cluster` (parent
+name) and `pool` (uniqueId or cn). A compute group can use its actual
+`compute_group_id` instead of pool. Pod metrics require every selected
+Pod. Object metrics support a Service owned by the parent that selects
+exactly the pool. Missing series must stay unavailable.
+
+## Before enabling scale-in
+
+Validate the exact Doris image, FE membership, metrics endpoints and
+storage lifecycle in staging. Only enable scale-in for pools where new
+writes go through FE scheduling. Exclude fixed direct-to-BE clients.
+Confirm spare capacity, failure domains and query completion independently.
+The Operator checks registration, advancing heartbeats, fragments, load
+channels, Stream Load and WAL. It cannot follow a complete client request
+across distributed query stages or prove that an external router drained.
+Keep scale-in off if these conditions cannot be verified.
+
+Set `scaleIn.enabled` to true only after these checks. Automatic compute
+group removal always uses MS decommission and all registered FE views,
+including when `enableDecommission` is false. CN requires automatic backend
+removal after decommission and waits for scheduling to stop before
+submission. Allow access to FE SQL, MS management HTTP for compute groups,
+BE HTTP metrics and BRPC bvars. Investigate uncertain submissions using
+the persisted action, FE audit log and MS state. Never clear an action or
+force-delete its Pod to bypass a wait.
+
+Compute groups follow the Doris balance policy. `warmup.mode` defaults
+to `FollowDoris`. Neither this mode nor `Disabled` sends extra warmup SQL.
+For `Explicit`, give the management identity USAGE on the group and SELECT
+on each table. Specify up to 32 entries in `warmup.tables`, each with
+`database`, `table` and optionally `partition`. Check byte budgets before
+use. Expansion runs one job at a time and waits for its recorded JobId.
+The Operator observes tablet counts over three minutes. Verify the
+rebalancer and data placement separately, especially for colocated tables.
+
+Optional `warmup.verifyPerformance` requires a trusted external metric
+`doris_compute_group_performance_verified` selected by cluster and
+compute_group_id. Publish 1 only for a complete successful window per
+your P95, error and remote-read budgets. Omit the series on missing data.
+This check gates further actions. It does not roll back a completed step.
+
+## Release before removing a group or downgrading
+
+1. Set mode to `Paused`. Wait for the HPA to disappear and the action to finish.
+2. Set the declared count in the parent and deployment source to the live
+   count. Wait for `releaseReady: true`.
+3. Remove the policy. Verify that the pool record, target and
+   `autoscaling.doris.apache.org/managed-pool` annotation on the StatefulSet
+   have disappeared before changing manual replicas or reverting the binary.
+
+An early removal can produce `ReleaseBlocked`. Restore the same pool key
+and policy, then follow the release steps. Resolve any unexpected changes
+of Pod, backend or workload identity before continuing.

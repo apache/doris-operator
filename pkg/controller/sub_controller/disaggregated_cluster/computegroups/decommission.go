@@ -50,6 +50,8 @@ const (
 // The task is persisted before any SQL is sent. A Submitted task is deliberately
 // not resubmitted on restart or transport failure: SQL may already have committed.
 type decommissionAction struct {
+	Source         string               `json:"source,omitempty"`
+	ActionID       string               `json:"actionId,omitempty"`
 	ComputeGroupID string               `json:"computeGroupID"`
 	FromReplicas   int32                `json:"fromReplicas"`
 	Replicas       int32                `json:"replicas"`
@@ -112,6 +114,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown
 		if err := json.Unmarshal([]byte(raw), &action); err != nil {
 			return true, errors.New("invalid decommission action annotation")
 		}
+		if action.Source != "" && action.Source != "Manual" {
+			return true, errors.New("automatic decommission requires its persisted parent action")
+		}
 		if err := action.validate(*st.Spec.Replicas, *est.Spec.Replicas, cgStatus.ComputeGroupId); err != nil {
 			return true, err
 		}
@@ -126,7 +131,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown
 		return true, err
 	}
 	if raw == "" {
-		action = decommissionAction{ComputeGroupID: cgStatus.ComputeGroupId, FromReplicas: *est.Spec.Replicas, Replicas: *st.Spec.Replicas}
+		action = decommissionAction{Source: "Manual", ComputeGroupID: cgStatus.ComputeGroupId, FromReplicas: *est.Spec.Replicas, Replicas: *st.Spec.Replicas}
 		for ordinal := action.FromReplicas - 1; ordinal >= action.Replicas; ordinal-- {
 			action.Targets = append(action.Targets, decommissionTarget{Ordinal: ordinal, Phase: decommissionPrepared})
 		}
@@ -304,6 +309,17 @@ func (dcgs *DisaggregatedComputeGroupsController) decommissionSnapshot(ctx conte
 	if err != nil {
 		return nil, err
 	}
+	if action.Source == "Auto" {
+		masters := 0
+		for _, fe := range frontends {
+			if fe.IsMaster {
+				masters++
+			}
+		}
+		if masters != 1 {
+			return nil, errors.New("missing or ambiguous FE master")
+		}
+	}
 	if len(frontends) == 0 {
 		return nil, errors.New("no FE observations are available")
 	}
@@ -477,6 +493,9 @@ func advanceDecommission(action *decommissionAction, snapshot *decommissionSnaps
 			}
 		}
 		if !inMS && !inFE && backend == nil {
+			if action.Source == "Auto" && (target.CompletedAt == nil || target.Phase != decommissionDropping) {
+				return false, errors.New("automatic target disappeared without completed retirement and drain evidence")
+			}
 			// Some MS versions implement state changes using a remove/add pair.
 			// A single missing observation must not be mistaken for a durable DROP.
 			if target.AbsentSince == nil {

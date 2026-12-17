@@ -16,6 +16,7 @@ header:
     - "**/*.json"
     - "**/*.txt"
     - '**/.helmignore'
+    - 'helm-charts/doris-operator/crds/autoscaling.doris.apache.org_dorisscaletargets.yaml'
     - 'helm-charts/doris-operator/crds/doris.apache.com_dorisclusters.yaml'
     - 'helm-charts/doris-operator/crds/disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml'
     - 'LICENSE'

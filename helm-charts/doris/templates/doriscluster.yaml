@@ -264,6 +264,13 @@ spec:
     {{- end }}
   {{- if .Values.dorisCluster.enabledCn }}
   cnSpec:
+    {{- with .Values.cnSpec.elasticity }}
+    {{- if $.Values.cnSpec.autoScalingPolicy.enable }}
+      {{- fail "cnSpec.elasticity and autoScalingPolicy cannot be enabled together" }}
+    {{- end }}
+    elasticity:
+      {{- toYaml . | nindent 6 }}
+    {{- end }}
     {{- include "doriscluster.podExtensions" .Values.cnSpec }}
     {{- with .Values.cnSpec.securityContext }}
     securityContext:
