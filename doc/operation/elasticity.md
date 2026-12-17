@@ -75,6 +75,51 @@ name) and `pool` (uniqueId or cn). A compute group can use its actual
 Pod. Object metrics support a Service owned by the parent that selects
 exactly the pool. Missing series must stay unavailable.
 
+## Test address reuse before allowing a second scale-out
+
+A StatefulSet can reuse an ordinal and DNS name with a different Pod IP.
+In a local test with Doris 4.1.5, an existing CN sent BRPC exchanges to
+the previous IP after the replacement CN had already registered. A query
+failed even though both Pods were Ready and both heartbeats were healthy.
+The BE DNS cache refreshes once per minute and keeps the last address
+when lookup fails. Extending the cooldown **before** creating the Pod
+cannot ensure its new address has propagated.
+
+For this image, keep automatic scale-in off until a full
+expand, retire, expand cycle succeeds under concurrent queries. Verify
+the new address in peer logs before the new backend accepts traffic. A
+separate maintenance change can use the existing `initContainers` field
+on the CN spec or compute group to delay registration. The following
+example is for a test pool that never scales below one and uses a
+headless Service with `publishNotReadyAddresses: true`.
+
+```yaml
+initContainers:
+  - name: wait-for-peer-dns
+    image: apache/doris:be-4.1.5
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        case "$(hostname)" in *-0) exit 0;; esac
+        sleep 90
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65534
+      runAsGroup: 65534
+      allowPrivilegeEscalation: false
+      capabilities: {drop: ["ALL"]}
+    resources:
+      requests: {cpu: 10m, memory: 16Mi}
+      limits: {cpu: 100m, memory: 64Mi}
+```
+
+This changes the Pod template and delays restarts as well as scale-out.
+The Operator never inserts the delay automatically. Preserve other init
+containers when editing the list. Measure DNS publication, negative
+caching, peer refresh and scheduling in the actual deployment. A fixed
+wait alone cannot prove that every peer has refreshed its cache.
+
 ## Before enabling scale-in
 
 Validate the exact Doris image, FE membership, metrics endpoints and
