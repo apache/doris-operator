@@ -64,7 +64,6 @@ func TestDefaultBEInitOverridesNonRootPod(t *testing.T) {
 		disaggregated.Spec.Containers = []corev1.Container{NewContainerWithCommonSpec(common)}
 		disaggregated.Spec.Containers[0].Name = DISAGGREGATED_BE_MAIN_CONTAINER_NAME
 		for _, pod := range []*corev1.PodTemplateSpec{&integrated, &disaggregated} {
-			UseNewDefaultInitContainerImage(pod)
 			if !reflect.DeepEqual(pod.Spec.SecurityContext, nonRoot) {
 				t.Fatal("default init changed Pod security context")
 			}
@@ -302,10 +301,10 @@ func TestNonRootSystemInitialization(t *testing.T) {
 			// The default init is always present here and runs as root.
 			pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: tc.pod}}
 			if tc.custom {
-				constructInitContainers(false, v1.Component_BE, &pod, si)
+				constructInitContainers(&pod, true, "doris:be", "", si)
 				pod.InitContainers[1].SecurityContext.RunAsUser = tc.own
 			} else {
-				constructInitContainers(false, v1.Component_BE, &pod, nil)
+				constructInitContainers(&pod, true, "doris:be", "", nil)
 			}
 			uid, nonRoot := NonRootSystemInitialization(&pod)
 			if uid != tc.want || nonRoot != (tc.want != 0) {
@@ -314,7 +313,7 @@ func TestNonRootSystemInitialization(t *testing.T) {
 		})
 	}
 	pod := corev1.PodSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: pointer.Int64(10001)}}
-	constructDisaggregatedInitContainers(false, dv1.DisaggregatedBE, &pod, &dv1.SystemInitialization{Command: si.Command})
+	constructInitContainers(&pod, true, "doris:be", "", si)
 	if uid, nonRoot := NonRootSystemInitialization(&pod); !nonRoot || uid != 10001 || pod.InitContainers[1].Name != SystemInitContainerName {
 		t.Fatalf("compute group custom init: %d, %v, %+v", uid, nonRoot, pod.InitContainers)
 	}
@@ -717,5 +716,60 @@ func TestBETerminationRejectsInvalidSeconds(t *testing.T) {
 				t.Errorf("%s=%v: expected rejection naming the key and no grace period, got %v, %v", key, value, err, tpl.Spec.TerminationGracePeriodSeconds)
 			}
 		}
+	}
+}
+
+func TestSystemInitUsesComponentImage(t *testing.T) {
+	const component = "offline.example/doris@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	for _, override := range []string{"", "registry.example/init:1", "selectdb/alpine:latest"} {
+		want := override
+		if want == "" {
+			want = component
+		}
+		check := func(pod corev1.PodTemplateSpec, builtIn bool, policy corev1.PullPolicy) {
+			t.Helper()
+			inits := pod.Spec.InitContainers
+			wantCount := 1
+			if builtIn {
+				wantCount++
+			}
+			if len(inits) != wantCount || (builtIn && inits[0].Name != DefaultSystemInitContainerName) {
+				t.Fatalf("unexpected init sequence: %+v", inits)
+			}
+			for _, init := range inits {
+				if init.Image != want || init.ImagePullPolicy != policy {
+					t.Fatalf("got %s (%s), want %s (%s)", init.Image, init.ImagePullPolicy, want, policy)
+				}
+			}
+			last := inits[len(inits)-1]
+			if last.Name != SystemInitContainerName || !reflect.DeepEqual(last.Command, []string{"true"}) {
+				t.Fatalf("changed custom init: %+v", last)
+			}
+		}
+		for _, ct := range []v1.ComponentType{v1.Component_BE, v1.Component_CN, v1.Component_FE, v1.Component_Broker} {
+			cluster := dcr.DeepCopy()
+			spec := getBaseSpecFromCluster(cluster, ct)
+			spec.Image, spec.ImagePullPolicy = component, corev1.PullNever
+			spec.SystemInitialization = &v1.SystemInitialization{InitImage: override, Command: []string{"true"}}
+			policy := corev1.PullNever
+			if override != "" {
+				policy = corev1.PullIfNotPresent
+			}
+			check(NewPodTemplateSpec(cluster, nil, ct), ct == v1.Component_BE || ct == v1.Component_CN, policy)
+			if spec.SystemInitialization.InitImage != override {
+				t.Fatal("mutated cluster spec")
+			}
+		}
+		for _, ct := range []dv1.DisaggregatedComponentType{dv1.DisaggregatedBE, dv1.DisaggregatedMS, dv1.DisaggregatedFE} {
+			spec := &dv1.CommonSpec{Image: component, SystemInitialization: &dv1.SystemInitialization{InitImage: override, Command: []string{"true"}}}
+			check(NewPodTemplateSpecWithCommonSpec(false, spec, ct), ct == dv1.DisaggregatedBE, corev1.PullIfNotPresent)
+			if spec.SystemInitialization.InitImage != override {
+				t.Fatal("mutated disaggregated spec")
+			}
+		}
+	}
+	pod := NewPodTemplateSpecWithCommonSpec(true, &dv1.CommonSpec{Image: component, SystemInitialization: &dv1.SystemInitialization{}}, dv1.DisaggregatedBE)
+	if len(pod.Spec.InitContainers) != 0 {
+		t.Fatal("empty initialization must not launch the server image")
 	}
 }

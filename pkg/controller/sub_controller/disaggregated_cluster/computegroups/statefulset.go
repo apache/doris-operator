@@ -234,7 +234,3 @@ func (dcgs *DisaggregatedComputeGroupsController) newSpecificEnvs(ddc *dv1.Doris
 
 	return cgEnvs
 }
-
-func (dcgs *DisaggregatedComputeGroupsController) useNewDefaultValuesInStatefulset(st *appv1.StatefulSet) {
-	resource.UseNewDefaultInitContainerImage(&st.Spec.Template)
-}

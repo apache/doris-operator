@@ -117,12 +117,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return nil
 	}
 
-	//use new default value before apply new statefulset.
-	ndf := func(st *appv1.StatefulSet, est *appv1.StatefulSet) {
-		be.useNewDefaultValuesInStatefulset(st)
-	}
-
-	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual, ndf); err != nil {
+	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual); err != nil {
 		klog.Errorf("fe controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			st.Name, st.Namespace, dcr.Name, err.Error())
 		return err
@@ -176,7 +171,6 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := runtimeuser.AttachHelper(&st, policy.WorkloadGroup); err != nil {
 		return nil, err
 	}
-	be.useNewDefaultValuesInStatefulset(&st)
 	if err := resource.MountManagementCSI(&st, dcr); err != nil {
 		return nil, err
 	}

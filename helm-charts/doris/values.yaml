@@ -239,7 +239,7 @@ feSpec:
     # when use specific storageclass, the storageClassName should reConfig, example as annotation.
     #   storageClassName: ""
   systemInitialization: {}
-    # initImage: "selectdb/alpine:latest"
+    # initImage: "registry.example.com/node-tools:1.0"
     # command: ["/sbin/sysctl"]
     # args: ["-w", "vm.max_map_count=2000000"]
     # requests: {cpu: 100m, memory: 64Mi}
@@ -434,7 +434,7 @@ beSpec:
     # when use specific storageclass, the storageClassName should reConfig, example as annotation.
     #   storageClassName: ""
   systemInitialization: {}
-    # initImage: "selectdb/alpine:latest"
+    # initImage: "registry.example.com/node-tools:1.0"
     # command: ["/sbin/sysctl"]
     # args: ["-w", "vm.max_map_count=2000000"]
     # requests: {cpu: 100m, memory: 64Mi}
@@ -627,7 +627,7 @@ cnSpec:
     # when use specific storageclass, the storageClassName should reConfig, example as annotation.
     #   storageClassName: ""
   systemInitialization: {}
-    # initImage: "selectdb/alpine:latest"
+    # initImage: "registry.example.com/node-tools:1.0"
     # command: ["/sbin/sysctl"]
     # args: ["-w", "vm.max_map_count=2000000"]
     # requests: {cpu: 100m, memory: 64Mi}
@@ -799,7 +799,7 @@ brokerSpec:
     # when use specific storageclass, the storageClassName should reConfig, example as annotation.
     #   storageClassName: ""
   systemInitialization: {}
-    # initImage: "selectdb/alpine:latest"
+    # initImage: "registry.example.com/node-tools:1.0"
     # command: ["/sbin/sysctl"]
     # args: ["-w", "vm.max_map_count=2000000"]
     # requests: {cpu: 100m, memory: 64Mi}

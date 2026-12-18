@@ -283,7 +283,7 @@ type CommonSpec struct {
 }
 
 type SystemInitialization struct {
-	//Image for doris initialization, default is selectdb/alpine:latest.
+	// Image for system initialization. Defaults to the component image.
 	InitImage string `json:"initImage,omitempty"`
 
 	// Entrypoint array. Not executed within a shell.

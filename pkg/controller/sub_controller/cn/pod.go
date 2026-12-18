@@ -36,18 +36,6 @@ func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 	cnContainer := cn.cnContainer(dcr)
 	containers = append(containers, cnContainer)
 
-	// The built-in node setup can run from the CN image, including on
-	// offline nodes. Keep explicit images and custom init commands intact.
-	if si := dcr.Spec.CnSpec.SystemInitialization; si == nil || si.InitImage == "" {
-		for i := range podTemplateSpec.Spec.InitContainers {
-			init := &podTemplateSpec.Spec.InitContainers[i]
-			if init.Name == resource.DefaultSystemInitContainerName {
-				init.Image = cnContainer.Image
-				init.ImagePullPolicy = cnContainer.ImagePullPolicy
-			}
-		}
-	}
-
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.CnSpec.ContainerSecurityContext)
 	podTemplateSpec.Spec.Containers = containers
 	return podTemplateSpec, nil

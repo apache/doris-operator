@@ -55,4 +55,4 @@ spec:
     # The init container uses the BE image unless initImage is set.
     #systemInitialization:
     #  command: ["/bin/sh", "-c", "echo madvise > /sys/kernel/mm/transparent_hugepage/enabled"]
-    #  initImage: selectdb/alpine:2.0.2
+    #  initImage: registry.example.com/node-tools:1.0

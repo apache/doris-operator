@@ -38,7 +38,23 @@ For Helm, render the final manifests with the installation values first and pass
 - `default-init` prints the values it finds and the changes it makes. When it cannot raise `vm.max_map_count` or turn swap off from the container, it fails with a message that names the setting to prepare on the node, and the end of its log stays in the Pod status as the termination message.
 - A custom `systemInitialization` keeps running its command in a privileged init container named `init`. That container has no identity of its own: it runs as the Pod's user, or as the user of its image when the Pod sets none. With a non-root image the command therefore runs as a non-root user, and commands that need root, such as `sysctl`, fail or are ignored. When the Pod runs as a non-root user, the Operator records a `SystemInitializationNonRoot` Warning event and Preflight reports ADVICE. Neither notices when only the main container is set to root through `containerSecurityContext` and the image's user is not root. Use `systemInitMode` for `vm.max_map_count` and swap, and prepare other node settings in advance.
 
-For `DorisCluster.spec.cnSpec`, the built-in `default-init` uses the CN image and its pull policy unless you set `systemInitialization.initImage`. A custom `systemInitialization` command runs separately. For offline deployments, specify an available image for that command and for any extra init containers.
+**Upgrade note for initialization images.** The built-in node setup and custom
+`systemInitialization` commands now default to the component image, including
+private registries and digests. Integrated clusters inherit the component pull
+policy. Disaggregated clusters keep `IfNotPresent`. An explicit `initImage`
+applies to both steps with `IfNotPresent`, even if it matches the old Alpine
+default. Extra `initContainers` keep their own images. An empty
+`systemInitialization: {}` does not start the component server as an init.
+
+Before upgrading, compare the live StatefulSet images to the CR. Older BE and
+compute group controllers could replace an explicit `selectdb/alpine:latest`
+with the BE image. Remove that override to continue using the BE image. For
+commands that rely on Alpine tools, paths or its default user, select a
+compatible, pinned `initImage` explicitly. Supply a command when inheriting the
+component image to avoid passing custom arguments to the server entrypoint.
+Check that the image is available on every node and provides the required tools
+and privileges. A changed Pod template may cause a rolling restart. A failing
+init blocks startup until you fix the command or restore a compatible image.
 
 Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. `enableWorkloadGroup` on BE, CN, or a compute group requests Workload Group CPU control, and the resolved identity selects how the Operator provides it. A root main container runs privileged, as in earlier releases. A non-root main container stays unprivileged, and the Operator adds the privileged `doris-cgroup-helper` sidecar. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
 

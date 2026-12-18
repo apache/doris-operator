@@ -37,7 +37,7 @@ func trustStoreExtensions() v1.PodExtensions {
 			{Name: "settings", ConfigMap: &corev1.ConfigMapVolumeSource{LocalObjectReference: corev1.LocalObjectReference{Name: "settings"}}},
 		},
 		InitContainers: []corev1.Container{
-			{Name: "prepare", Image: DEFAULT_INIT_IMAGE, Command: []string{"prepare"}, VolumeMounts: []corev1.VolumeMount{
+			{Name: "prepare", Image: "registry.example/tools:1", Command: []string{"prepare"}, VolumeMounts: []corev1.VolumeMount{
 				{Name: "ca", MountPath: "/ca", ReadOnly: true}, {Name: "trust", MountPath: "/work"},
 			}},
 			{Name: "verify", Image: "verify:1", VolumeMounts: []corev1.VolumeMount{{Name: "trust", MountPath: "/check", ReadOnly: true}}},
@@ -49,7 +49,7 @@ func trustStoreExtensions() v1.PodExtensions {
 func managedTemplate() *appsv1.StatefulSet {
 	st := &appsv1.StatefulSet{}
 	st.Spec.Template.Spec = corev1.PodSpec{
-		InitContainers: []corev1.Container{{Name: DefaultSystemInitContainerName, Image: DEFAULT_INIT_IMAGE}, {Name: "prepare-runtime-config"}},
+		InitContainers: []corev1.Container{{Name: DefaultSystemInitContainerName, Image: "doris:be"}, {Name: "prepare-runtime-config"}},
 		Containers: []corev1.Container{{Name: "be", Image: "doris:be", SecurityContext: &corev1.SecurityContext{Privileged: ptr.To(true)},
 			VolumeMounts: []corev1.VolumeMount{{Name: "auth", MountPath: "/credentials"}}}, {Name: "sidecar"}},
 		Volumes: []corev1.Volume{{Name: "auth"}},
@@ -75,8 +75,7 @@ func TestPodExtensions(t *testing.T) {
 		pod.InitContainers[2].Name != "prepare" || pod.InitContainers[3].Name != "verify" {
 		t.Fatalf("init order: %+v", pod.InitContainers)
 	}
-	UseNewDefaultInitContainerImage(&st.Spec.Template)
-	if pod.InitContainers[0].Image != "doris:be" || pod.InitContainers[2].Image != DEFAULT_INIT_IMAGE {
+	if pod.InitContainers[0].Image != "doris:be" || pod.InitContainers[2].Image != "registry.example/tools:1" {
 		t.Fatal("default image substitution affected a user container")
 	}
 	if len(pod.Volumes) != 4 || pod.Volumes[1].Secret.SecretName != "minio-ca" || pod.Volumes[2].EmptyDir == nil || pod.Volumes[3].ConfigMap.Name != "settings" {
