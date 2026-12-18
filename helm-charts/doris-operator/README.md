@@ -9,41 +9,22 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/apache/doris-operator?color=00FFFF)](https://img.shields.io/github/go-mod/go-version/apache/doris-operator)
 [![docs](https://img.shields.io/website?url=https%3A%2F%2Fdoris.apache.org%2Fdocs%2Finstall%2Fdeploy-on-kubernetes%2Finstall-config-cluster&label=docs&color=7FFF00)](https://doris.apache.org/docs/install/deploy-on-kubernetes/install-config-cluster)
 
-Doris-Operator is plugins of Kubernetes controller for providing doris to user. Doris-Operator be build with [Kubebuilder](https://github.com/kubernetes-sigs/kubebuilder). This helm-chart deploy [doris-operator](https://github.com/selectdb/doris-operator) on Kubernetes.
-## Install doris-operator
+Use the Helm repository URL and chart version from the Apache Doris release
+instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
+`CHART_VERSION` to the published version.
 
-### Add helm-chart repo of doris-operator in helm 
+```bash
+helm repo add doris "$DORIS_HELM_REPO"
+helm repo update doris
+helm search repo doris/ --versions
+helm install operator doris/doris-operator --version "$CHART_VERSION" -n doris --create-namespace
+```
 
-This helm chart have resources about RBAC , deployment ...etc for doris-operator running.
-    
-1. Add the selectdb repository
-    ```Bash
-    helm repo add selectdb https://charts.selectdb.com
-    ```
+To supply your own settings, add `-f values.yaml`. To change the repository of
+an existing installation, keep its release name and namespace. Review the saved
+image overrides with `helm get values` and update the CRDs as described below
+before running `helm upgrade`. Changing the repository does not migrate an API group.
 
-2. Update the Helm Chart Repo to the latest version
-    ```Bash
-    $ helm repo update selectdb
-    ```
-
-3. Check the Helm Chart Repo is the latest version
-    ```Bash
-    helm search repo selectdb
-    NAME                       CHART VERSION    APP VERSION   DESCRIPTION
-    selectdb/doris-operator    1.3.1            1.3.1         Doris-operator for doris creat ...
-    selectdb/doris             1.3.1            2.0.3         Apache Doris is an easy-to-use ...
-    ```
-
-### Install the doris-operator
-- Install doris-operator in `doris` namespace using the default config:
-    ```Bash
-    helm install operator selectdb/doris-operator --create-namespace  -n doris
-    ```
-- Custom the values.yaml, use the follow command to deploy:
-    ```Bash
-    helm install -f values.yaml operator selectdb/doris-operator --create-namespace -n doris
-    ```
-  
 ### Controller selection and upgrades
 
 The chart enables both cluster controllers by default. For an Operator that only manages

@@ -84,6 +84,7 @@ validate_release_config() {
   done
 
   [[ "$TAG" == "$VERSION" ]] || die "release.env: TAG must equal VERSION"
+  [[ "$TAG" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "expected a final release tag (X.Y.Z)"
   [[ "$PKG_BASE" == "apache-doris-operator-${VERSION}-src" ]] ||
     die "release.env: PKG_BASE must be apache-doris-operator-${VERSION}-src"
   [[ "$ARCHIVE_PREFIX" == "${PKG_BASE}/" ]] ||
@@ -144,7 +145,7 @@ verify_tag_consistency() {
 
   git -C "$REPO_DIR" show-ref --verify --quiet "refs/tags/${TAG}" ||
     die "local tag ${TAG} does not exist in ${REPO_DIR}"
-  local_commit="$(git -C "$REPO_DIR" rev-parse "${TAG}^{commit}")"
+  local_commit="$(git -C "$REPO_DIR" rev-parse "refs/tags/${TAG}^{commit}")"
 
   remote_refs="$(
     git -C "$REPO_DIR" ls-remote --tags "$GIT_REMOTE" \
@@ -161,7 +162,18 @@ verify_tag_consistency() {
   [[ -n "$remote_commit" ]] || die "remote tag ${TAG} does not exist on ${GIT_REMOTE}"
   [[ "$local_commit" == "$remote_commit" ]] ||
     die "tag mismatch for ${TAG}: local=${local_commit}, ${GIT_REMOTE}=${remote_commit}"
-  ok "tag ${TAG} resolves to ${local_commit} locally and on ${GIT_REMOTE}"
+  TAG_COMMIT="$local_commit"
+  ok "tag ${TAG} resolves to ${TAG_COMMIT} locally and on ${GIT_REMOTE}"
+}
+
+# Export only tracked files at the exact commit checked above. The caller
+# owns the temporary directory. Never pass the release manager's checkout
+# (including local signing configuration and release output) to Buildx.
+export_release_tree() {
+  local destination="$1"
+  mkdir -p "$destination"
+  git -C "$REPO_DIR" archive --format=tar "${TAG_COMMIT:?verify the tag first}" |
+    tar -xf - -C "$destination"
 }
 
 SOURCE_ARCHIVE=""
@@ -178,7 +190,7 @@ create_source_archive() {
 
   if ! (
     set -o pipefail
-    git -C "$REPO_DIR" archive --format=tar --prefix="$ARCHIVE_PREFIX" "$TAG" |
+    git -C "$REPO_DIR" archive --format=tar --prefix="$ARCHIVE_PREFIX" "${TAG_COMMIT:?verify the tag first}" |
       gzip -n > "$temporary"
   ); then
     rm -f "$temporary"
@@ -204,7 +216,7 @@ checksum_and_verify() {
   basename="$(basename "$file")"
   checksum="${basename}.sha512"
   (
-    cd "$directory"
+    cd "$directory" || exit 1
     rm -f "$checksum"
     sha512sum "$basename" > "$checksum"
     sha512sum --check "$checksum"
@@ -219,6 +231,8 @@ prepare_source_artifacts() {
   checksum_and_verify "$SOURCE_ARCHIVE"
   SOURCE_SIGNATURE="${SOURCE_ARCHIVE}.asc"
   SOURCE_CHECKSUM="${SOURCE_ARCHIVE}.sha512"
+  # Returned to the calling release script.
+  # shellcheck disable=SC2034
   SOURCE_ARTIFACTS=("$SOURCE_ARCHIVE" "$SOURCE_SIGNATURE" "$SOURCE_CHECKSUM")
 }
 
@@ -270,7 +284,7 @@ stage_and_commit_version_dir() {
   local relative working_copy file
 
   [[ "$svn_dir" == "${svn_base}/"* ]] || die "SVN target is not below configured base: ${svn_dir}"
-  relative="${svn_dir#${svn_base}/}"
+  relative="${svn_dir#"${svn_base}"/}"
   [[ -n "$relative" && "$relative" != */* ]] || die "SVN target must be one version directory: ${svn_dir}"
   [[ "$#" -gt 0 ]] || die "no files supplied for SVN upload"
 
@@ -310,6 +324,8 @@ stage_and_commit_version_dir() {
   fi
 
   svn commit "${SVN_AUTH_ARGS[@]}" -m "$commit_message" "$working_copy"
+  # Returned to the calling release script.
+  # shellcheck disable=SC2034
   SVN_COMMITTED=1
   ok "committed release files: ${svn_dir}/"
 }

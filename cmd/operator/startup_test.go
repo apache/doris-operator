@@ -36,6 +36,15 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
 
+func TestPrintReleaseVersion(t *testing.T) {
+	var out strings.Builder
+	Print(&out)
+	want := "version=" + VERSION + "\ncommit=" + COMMIT + "\nbuild_date=" + BUILD_DATE + "\n"
+	if out.String() != want {
+		t.Fatalf("version output = %q, want %q", out.String(), want)
+	}
+}
+
 func TestEnabledClusterAPIs(t *testing.T) {
 	crd := func(file string) string {
 		return filepath.Join("..", "..", "config", "crd", "bases", file)

@@ -31,14 +31,17 @@ COPY . .
 # the docker BUILDPLATFORM arg will be linux/arm64 when for Apple x86 it will be linux/amd64. Therefore,
 # by leaving it empty we can ensure that the container and binary shipped on it will have the same platform.
 RUN make manifests && make generate
-RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o dorisoperator cmd/operator/main.go
+ARG VERSION=dev
+ARG COMMIT=unknown
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a \
+    -ldflags "-X main.VERSION=${VERSION} -X main.COMMIT=${COMMIT} -X main.BUILD_DATE=$(date -u +%Y%m%d-%T)" \
+    -o dorisoperator ./cmd/operator
 
 # in CN
-# RUN CGO_ENABLED=0 GO111MODULE="on" GOPROXY="https://goproxy.cn,direct" GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o dorisoperator cmd/operator/main.go
+# RUN CGO_ENABLED=0 GO111MODULE="on" GOPROXY="https://goproxy.cn,direct" GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH} go build -a -o dorisoperator ./cmd/operator
 
 # Use distroless as minimal base image to package the manager binary
 # Refer to https://github.com/GoogleContainerTools/distroless for more details
-# FROM selectdb/operator-static:nonroot
 FROM apache/doris:operator-static-nonroot
 WORKDIR /
 COPY --from=builder /workspace/dorisoperator .

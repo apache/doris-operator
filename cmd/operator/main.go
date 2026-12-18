@@ -70,7 +70,6 @@ import (
 var (
 	scheme   = runtime.NewScheme()
 	setupLog = ctrl.Log.WithName("setup")
-	printVar bool
 )
 
 var (
@@ -82,9 +81,7 @@ var (
 
 // Print version information to a given out writer.
 func Print(out io.Writer) {
-	if printVar {
-		fmt.Fprint(out, "version="+VERSION+"\ncommit="+COMMIT+"\nbuild_date="+BUILD_DATE+"\n")
-	}
+	fmt.Fprint(out, "version="+VERSION+"\ncommit="+COMMIT+"\nbuild_date="+BUILD_DATE+"\n")
 }
 
 // Register both schemas even when the disaggregated controller is disabled.

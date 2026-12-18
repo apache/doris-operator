@@ -12,40 +12,21 @@ for upgrade requirements, volume isolation and configuration examples.
 
 ## Install doris 
 
-### Add helm-chart repo and install doris-operator 
-this document and doris-operator installation document are duplicated. you can skip If they have already been executed completely.
-1. Add the selectdb repository 
-    ```Bash
-    $ helm repo add selectdb https://charts.selectdb.com
-    ```
-2. Update the Helm Chart Repo to the latest version 
-    ```Bash
-    $ helm repo update selectdb
-    ```
-3. Check the Helm Chart Repo is the latest version 
-    ```Bash
-    $ helm search repo selectdb
-    NAME                       CHART VERSION    APP VERSION   DESCRIPTION
-    selectdb/doris-operator    1.3.1            1.3.1         Doris-operator for doris creat ...
-    selectdb/doris             1.3.1            2.0.3         Apache Doris is an easy-to-use ...
-    ```
-4. Install doris-operator (with default config in a namespace named `doris`)
-   ```Bash
-   $ helm install operator selectdb/doris-operator
-   ```
+Use the Helm repository URL and chart version from the Apache Doris release
+instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
+`CHART_VERSION` to the published version.
 
-### Install the doris use doriscluster  
-- Use default config for deploying doris 
-  This deploy only deploy fe and be components using default storageClass for providing persistent volume.
-  ```bash
-  $ helm install doriscluster selectdb/doris
-  ```
-- Custom doris deploying
-  when you want to specify resources or different deployment type, please custom the [`values.yaml`](./values.yaml) and use next command for deploying.  
-  ```bash
-  # helm pull --untar selectdb/doris
-  $ helm install -f values.yaml doriscluster doris 
-  ```
+```bash
+helm repo add doris "$DORIS_HELM_REPO"
+helm repo update doris
+helm search repo doris/ --versions
+helm install operator doris/doris-operator --version "$CHART_VERSION" -n doris --create-namespace
+helm install doriscluster doris/doris --version "$CHART_VERSION" -n doris
+```
+
+Skip the first install if the Operator already runs in this cluster. Pass
+`-f values.yaml` to customize the cluster. When switching repositories, retain
+the existing FE and BE image versions unless you intend to upgrade Doris.
 
 ### Validate installation status
 After executing the installation command, deployment and distribution, service deployment scheduling and startup will take a certain amount of time. Check the deployment status of Pods through the kubectl get pods command.  
