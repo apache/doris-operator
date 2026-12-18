@@ -3908,7 +3908,8 @@ spec:
                           type: string
                         type: array
                       initImage:
-                        description: Image for doris initialization, default is selectdb/alpine:latest.
+                        description: Image for system initialization. Defaults to
+                          the component image.
                         type: string
                       limits:
                         additionalProperties:
@@ -7758,7 +7759,8 @@ spec:
                           type: string
                         type: array
                       initImage:
-                        description: Image for doris initialization, default is selectdb/alpine:latest.
+                        description: Image for system initialization. Defaults to
+                          the component image.
                         type: string
                       limits:
                         additionalProperties:
@@ -12270,7 +12272,8 @@ spec:
                           type: string
                         type: array
                       initImage:
-                        description: Image for doris initialization, default is selectdb/alpine:latest.
+                        description: Image for system initialization. Defaults to
+                          the component image.
                         type: string
                       limits:
                         additionalProperties:
@@ -16136,7 +16139,8 @@ spec:
                           type: string
                         type: array
                       initImage:
-                        description: Image for doris initialization, default is selectdb/alpine:latest.
+                        description: Image for system initialization. Defaults to
+                          the component image.
                         type: string
                       limits:
                         additionalProperties:

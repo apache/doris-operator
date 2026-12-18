@@ -31,10 +31,6 @@ func (be *Controller) buildBEStatefulSet(dcr *v1.DorisCluster, config map[string
 	return st, err
 }
 
-func (be *Controller) useNewDefaultValuesInStatefulset(st *appv1.StatefulSet) {
-	resource.UseNewDefaultInitContainerImage(&st.Spec.Template)
-}
-
 // statefulSetsEqual preserves the shared hash and legacy-env comparison, then
 // verifies the replica count owned by the native BE controller.
 func (be *Controller) statefulSetsEqual(new, old *appv1.StatefulSet) bool {

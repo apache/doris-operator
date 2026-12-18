@@ -1437,7 +1437,7 @@ string
 </em>
 </td>
 <td>
-<p>Image for doris initialization, default is selectdb/alpine:latest.</p>
+<p>Image for system initialization. Defaults to the component image.</p>
 </td>
 </tr>
 <tr>

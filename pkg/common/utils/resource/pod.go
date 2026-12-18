@@ -81,8 +81,6 @@ const (
 
 	NODE_TOPOLOGYKEY = "kubernetes.io/hostname"
 
-	DEFAULT_INIT_IMAGE = "selectdb/alpine:latest"
-
 	DefaultSystemInitContainerName = "default-init"
 	SystemInitContainerName        = "init" // custom systemInitialization
 	MinBEMapCount                  = 2000000
@@ -185,7 +183,6 @@ func newReadinessExecProbe(command []string) *corev1.Probe {
 func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, componentType v1.ComponentType) corev1.PodTemplateSpec {
 	spec := getBaseSpecFromCluster(dcr, componentType)
 	var volumes []corev1.Volume
-	var si *v1.SystemInitialization
 	var dcrAffinity *corev1.Affinity
 	var defaultInitContainers []corev1.Container
 	var SecurityContext *corev1.PodSecurityContext
@@ -196,22 +193,18 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 	switch componentType {
 	case v1.Component_FE:
 		volumes = newVolumesFromBaseSpec(dcr.Spec.FeSpec.BaseSpec, sharedPaths, config, componentType)
-		si = dcr.Spec.FeSpec.BaseSpec.SystemInitialization
 		dcrAffinity = dcr.Spec.FeSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.FeSpec.BaseSpec.SecurityContext
 	case v1.Component_BE:
 		volumes = newVolumesFromBaseSpec(dcr.Spec.BeSpec.BaseSpec, sharedPaths, config, componentType)
-		si = dcr.Spec.BeSpec.BaseSpec.SystemInitialization
 		dcrAffinity = dcr.Spec.BeSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.BeSpec.BaseSpec.SecurityContext
 		skipInit = dcr.Spec.BeSpec.SkipDefaultSystemInit
 	case v1.Component_CN:
-		si = dcr.Spec.CnSpec.BaseSpec.SystemInitialization
 		dcrAffinity = dcr.Spec.CnSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.CnSpec.BaseSpec.SecurityContext
 		skipInit = dcr.Spec.CnSpec.SkipDefaultSystemInit
 	case v1.Component_Broker:
-		si = dcr.Spec.BrokerSpec.BaseSpec.SystemInitialization
 		dcrAffinity = dcr.Spec.BrokerSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.BrokerSpec.BaseSpec.SecurityContext
 	default:
@@ -273,7 +266,8 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 		},
 	}
 
-	constructInitContainers(skipInit, componentType, &pts.Spec, si)
+	builtIn := !skipInit && (componentType == v1.Component_BE || componentType == v1.Component_CN)
+	constructInitContainers(&pts.Spec, builtIn, spec.Image, spec.ImagePullPolicy, spec.SystemInitialization)
 	pts.Spec.Affinity = constructAffinity(dcrAffinity, componentType)
 
 	return pts
@@ -282,7 +276,6 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 // for disaggregated cluster.
 func NewPodTemplateSpecWithCommonSpec(skipDefaultInit bool, cs *dv1.CommonSpec, componentType dv1.DisaggregatedComponentType) corev1.PodTemplateSpec {
 	var vs []corev1.Volume
-	si := cs.SystemInitialization
 	var defaultInitContainers []corev1.Container
 	vs, _ = appendPodInfoVolumesVolumeMounts(vs, nil)
 	pts := corev1.PodTemplateSpec{
@@ -304,7 +297,8 @@ func NewPodTemplateSpecWithCommonSpec(skipDefaultInit bool, cs *dv1.CommonSpec, 
 			Volumes:            vs,
 		},
 	}
-	constructDisaggregatedInitContainers(skipDefaultInit, componentType, &pts.Spec, si)
+	builtIn := !skipDefaultInit && componentType == dv1.DisaggregatedBE
+	constructInitContainers(&pts.Spec, builtIn, cs.Image, corev1.PullIfNotPresent, (*v1.SystemInitialization)(cs.SystemInitialization))
 	return pts
 }
 
@@ -338,50 +332,28 @@ func ApplySecurityContext(containers []corev1.Container, securityContext *corev1
 	return containers
 }
 
-func constructInitContainers(skipInit bool, componentType v1.ComponentType, podSpec *corev1.PodSpec, si *v1.SystemInitialization) {
-	defaultImage := ""
-	var defaultInitContains []corev1.Container
-	if si != nil {
-		initContainer := newBaseInitContainer(SystemInitContainerName, si)
-		defaultImage = si.InitImage
-		defaultInitContains = append(defaultInitContains, initContainer)
+// Resolve the image while the CR still distinguishes an omitted image from
+// an explicit override. Do not mutate the CR or rewrite extra init containers.
+func constructInitContainers(pod *corev1.PodSpec, builtIn bool, image string, policy corev1.PullPolicy, si *v1.SystemInitialization) {
+	if policy == "" {
+		policy = corev1.PullIfNotPresent
 	}
-
-	// the init containers have sequence，should confirm use initial is always in the first priority.
-	if !skipInit && (componentType == v1.Component_BE || componentType == v1.Component_CN) {
-		podSpec.InitContainers = append(podSpec.InitContainers, constructBeDefaultInitContainer(defaultImage))
+	if si != nil && si.InitImage != "" {
+		image, policy = si.InitImage, corev1.PullIfNotPresent
 	}
-	podSpec.InitContainers = append(podSpec.InitContainers, defaultInitContains...)
-}
-
-func constructDisaggregatedInitContainers(skipDefaultInit bool, componentType dv1.DisaggregatedComponentType, podSpec *corev1.PodSpec, si *dv1.SystemInitialization) {
-	initImage := DEFAULT_INIT_IMAGE
-	var defaultInitContains []corev1.Container
-	if si != nil {
-		enablePrivileged := true
-		if si.InitImage != "" {
-			initImage = si.InitImage
-		}
-		initContainer := corev1.Container{
-			Image:           initImage,
-			Name:            SystemInitContainerName,
-			Command:         si.Command,
-			ImagePullPolicy: corev1.PullIfNotPresent,
-			Args:            si.Args,
-			Resources:       si.ResourceRequirements,
-			SecurityContext: &corev1.SecurityContext{
-				Privileged: &enablePrivileged,
-			},
-		}
-		si.InitImage = initImage
-		defaultInitContains = append(defaultInitContains, initContainer)
+	if builtIn {
+		c := constructBeDefaultInitContainer(image)
+		c.ImagePullPolicy = policy
+		pod.InitContainers = append(pod.InitContainers, c)
 	}
-
-	// the init containers have sequence，should confirm use initial is always in the first priority.
-	if !skipDefaultInit && componentType == dv1.DisaggregatedBE {
-		podSpec.InitContainers = append(podSpec.InitContainers, constructBeDefaultInitContainer(initImage))
+	// An empty block must not run the component's server entrypoint as an init.
+	if si != nil && (si.InitImage != "" || len(si.Command) != 0 || len(si.Args) != 0) {
+		custom := *si
+		custom.InitImage = image
+		c := newBaseInitContainer(SystemInitContainerName, &custom)
+		c.ImagePullPolicy = policy
+		pod.InitContainers = append(pod.InitContainers, c)
 	}
-	podSpec.InitContainers = append(podSpec.InitContainers, defaultInitContains...)
 }
 
 // newVolumesFromBaseSpec return corev1.Volume build from baseSpec.
@@ -491,12 +463,8 @@ func mergeEnvs(src []corev1.EnvVar, dst []corev1.EnvVar) []corev1.EnvVar {
 // for DCR
 func newBaseInitContainer(name string, si *v1.SystemInitialization) corev1.Container {
 	enablePrivileged := true
-	initImage := si.InitImage
-	if initImage == "" {
-		initImage = DEFAULT_INIT_IMAGE
-	}
 	c := corev1.Container{
-		Image:           initImage,
+		Image:           si.InitImage,
 		Name:            name,
 		Command:         si.Command,
 		ImagePullPolicy: corev1.PullIfNotPresent,
@@ -1455,22 +1423,4 @@ func constructBeDefaultInitContainer(defaultImage string) corev1.Container {
 	// keeps its end as the termination message in the Pod status.
 	c.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
 	return c
-}
-
-// the default value has updated, when updated statefulset use new default value.
-func UseNewDefaultInitContainerImage(pts *corev1.PodTemplateSpec) {
-	var beImage string
-	for _, c := range pts.Spec.Containers {
-		if c.Name == string(v1.Component_BE) || c.Name == string(DISAGGREGATED_BE_MAIN_CONTAINER_NAME) {
-			beImage = c.Image
-			break
-		}
-	}
-
-	//use be image as default init image
-	for i, init := range pts.Spec.InitContainers {
-		if (init.Name == DefaultSystemInitContainerName || init.Name == SystemInitContainerName) && init.Image == DEFAULT_INIT_IMAGE {
-			pts.Spec.InitContainers[i].Image = beImage
-		}
-	}
 }
