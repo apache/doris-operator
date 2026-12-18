@@ -28,11 +28,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v3
+        uses: actions/checkout@a37ce9120846195fa4ece8f58b268e6043cb2f26 # v3.7.0
         with:
           fetch-depth: 0
       - name: Install Helm
-        uses: azure/setup-helm@v3
+        uses: azure/setup-helm@5119fcb9089d432beecbf79bb2c7915207344b78 # v3.5
       - name: package and index
         run: |
           make helm VERSION="${GITHUB_REF_NAME#v}"
@@ -42,7 +42,7 @@ jobs:
           helm package doris-disaggregated -d package
           helm repo index ./package --url  https://charts.selectdb.com  --merge  ./index.yaml
       - name: install ossutil
-        uses:  manyuanrong/setup-ossutil@v2.0
+        uses:  manyuanrong/setup-ossutil@a0ac4f99d200197e98b7429b087ada30710bfafc # v2.0
         with:
           endpoint: "oss-cn-beijing.aliyuncs.com"
           access-key-id: ${{ secrets.OSS_KEY_ID }}
