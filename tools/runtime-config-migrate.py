@@ -36,7 +36,7 @@ POLICY = "doris.apache.org/runtime-config-policy"
 MIGRATION = "doris.apache.org/runtime-config-migration"
 STORE = ".doris-runtime-config"
 KINDS = {"ddc": "dorisdisaggregatedclusters.disaggregated.cluster.doris.com",
-         "dcr": "dorisclusters.doris.selectdb.com"}
+         "dcr": "dorisclusters.doris.apache.org"}
 
 
 def parse_conf(text):

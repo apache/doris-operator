@@ -40,7 +40,7 @@ import (
 
 func TestVerifyOnlyPreviewUsesFinalTemplateWithoutChangingTheCluster(t *testing.T) {
 	ctx := context.Background()
-	manifest, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	manifest, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   name: demo
@@ -153,7 +153,7 @@ spec:
 }
 
 func TestPreviewLeavesImageOnlyIdentityPendingWithoutProbe(t *testing.T) {
-	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:

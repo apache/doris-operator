@@ -31,7 +31,7 @@ import (
 )
 
 func TestApplyRejectsForeignOwnedResource(t *testing.T) {
-	expected := metav1.OwnerReference{APIVersion: "doris.selectdb.com/v1", Kind: "DorisCluster", Name: "doris", UID: "current"}
+	expected := metav1.OwnerReference{APIVersion: "doris.apache.org/v1", Kind: "DorisCluster", Name: "doris", UID: "current"}
 	for _, test := range []struct {
 		name   string
 		owners []metav1.OwnerReference

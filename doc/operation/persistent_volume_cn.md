@@ -30,7 +30,7 @@ ConfigMap 是 Kubernetes 中用于存储配置文件的资源对象，它允许�
 Doris-Operator 提供了使用 Kubernetes 默认 `StorageClass` 模式来支持 FE 和 BE 数据存储，其中存储路径（mountPath）使用镜像里的默认配置。
 如果用户需要自己指定 StorageClass 则需要在 `spec.feSpec.persistentVolumes` 内修改 `persistentVolumeClaimSpec.storageClassName`，参考如下：
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -192,7 +192,7 @@ data:
 ```
 使用以上两个 `ConfigMap` 的 `doriscluster` 部署样例:
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -286,7 +286,7 @@ Doris 的 BE 服务支持多盘挂载，在服务器时代能够很好满足一�
 为实现服务和配置解耦，Doris 采用 `ConfigMap` 来作为配置的承载，实现配置文件动态挂载给服务使用。
 以下为 BE 服务使用 `ConfigMap` 来承载配置文件，挂载两块盘供BE使用的 doriscluster 配置：
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:

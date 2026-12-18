@@ -29,7 +29,7 @@ import (
 )
 
 const (
-	dorisClusterResource         = "dorisclusters.doris.selectdb.com"
+	dorisClusterResource         = "dorisclusters.doris.apache.org"
 	disaggregatedClusterResource = "dorisdisaggregatedclusters.disaggregated.cluster.doris.com"
 )
 
@@ -193,7 +193,7 @@ esac
 // installation in place and be safe to repeat.
 func TestUpgradeSingleCRDInstall(t *testing.T) {
 	run := setupInstaller(t)
-	run("kubectl", "create", "-f", "config/crd/bases/doris.apache.com_dorisclusters.yaml")
+	run("kubectl", "create", "-f", "config/crd/bases/doris.apache.org_dorisclusters.yaml")
 	uid := func() string {
 		return run("kubectl", "get", "crd", dorisClusterResource, "-o", "jsonpath={.metadata.uid}")
 	}

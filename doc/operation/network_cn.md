@@ -13,7 +13,7 @@ $ kubectl -n {namespace} get service
 ```
 在使用过程中，请将 {namespace} 替换成部署时候指定的 namespace。以我们默认的样例部署的 Doris 集群为例：
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -63,7 +63,7 @@ service:
 ```
 以默认的配置作为修改蓝本为例，我们在云平台上使用 `LoadBalancer` 作为 FE 和 BE 的访问模式，部署配置如下：
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -111,7 +111,7 @@ mysql -h ac48284932b044251bfac389b453118f-1412731848.us-east-1.elb.amazonaws.com
 ### NodePort 模式
 私网环境下，在 Kubernetes 外部访问内部服务，推荐使用 Kubernetes 的 `NodePort` 模式， 使用默认的配置为蓝本配置私网下 `NodePort` 访问模式如下：
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -168,7 +168,7 @@ $ mysql -h 10.16.10.8 -P 31545 -uroot
 另外，可以根据自身平台需要，指定自己需要的 nodePort。
 Kubernetes master 将从给定的配置范围内（一般默认：30000-32767）分配端口，每个 Node 将从该端口（每个 Node 上的同一端口）代理到 Service。像上面的例子那样如果不指定的话会自动生成一个随机的端口。
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:

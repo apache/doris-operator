@@ -127,7 +127,7 @@ func TestProbesRunWithoutAnOwnerWhenTheConfigMapIsForbidden(t *testing.T) {
 // The representative Pod names the controller of the real Pods: the
 // StatefulSet, or the cluster before the StatefulSet exists.
 func TestRepresentativePodNamesTheControllerOfTheRealPods(t *testing.T) {
-	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:
@@ -145,7 +145,7 @@ spec:
 		t.Fatalf("%v %+v", err, components)
 	}
 	fe := components[0]
-	want := []metav1.OwnerReference{{APIVersion: "doris.selectdb.com/v1", Kind: "DorisCluster", Name: "demo", UID: "cluster", Controller: ptr.To(true)}}
+	want := []metav1.OwnerReference{{APIVersion: "doris.apache.org/v1", Kind: "DorisCluster", Name: "demo", UID: "cluster", Controller: ptr.To(true)}}
 	if got := fe.admissionPod().OwnerReferences; !reflect.DeepEqual(got, want) {
 		t.Fatalf("new cluster: got %+v, want %+v", got, want)
 	}

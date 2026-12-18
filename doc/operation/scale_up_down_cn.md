@@ -2,14 +2,14 @@
 Doris在 K8S 之上的扩缩容可通过修改 DorisCluster 资源对应组件的 replicas 字段来实现。修改可直接编辑对应的资源，也可通过重新下发资源。
 
 ## 获取 DorisCluster 资源
-使用命令 `kubectl -n {namespace} get doriscluster` 获取已部署 DorisCluster 资源的名称.
+使用命令 `kubectl -n {namespace} get dorisclusters.doris.apache.org` 获取已部署 DorisCluster 资源的名称.
 ```shell
-kubectl -n default get doriscluster
+kubectl -n default get dorisclusters.doris.apache.org
 NAME                  FESTATUS    BESTATUS    CNSTATUS   BROKERSTATUS
 doriscluster-sample   available   available
 ```
 ## 扩缩容资源
-K8S所有运维操作通过修改资源为最终状态，由 Operator 服务自动完成运维。扩缩容操作可通过 `kubectl -n {namespace} edit doriscluster {name}` 直接进入编辑模式修改对应 spec 的 replicas 值，保存退出后 Doris-Operator 完成运维，
+K8S所有运维操作通过修改资源为最终状态，由 Operator 服务自动完成运维。扩缩容操作可通过 `kubectl -n {namespace} edit dorisclusters.doris.apache.org {name}` 直接进入编辑模式修改对应 spec 的 replicas 值，保存退出后 Doris-Operator 完成运维，
 也可以通过如下命令实现不同组件的扩缩容。
 ### FE扩容
 
@@ -23,7 +23,7 @@ doriscluster-sample-fe-0   1/1     Running   0              10d
 ```
 **扩容FE**  
 ```shell
-kubectl -n default patch doriscluster doriscluster-sample --type merge --patch '{"spec":{"feSpec":{"replicas":3}}}'
+kubectl -n default patch dorisclusters.doris.apache.org doriscluster-sample --type merge --patch '{"spec":{"feSpec":{"replicas":3}}}'
 ```
 **检测扩容结果**  
 ```shell
@@ -42,7 +42,7 @@ doriscluster-sample-be-0   1/1     Running   0             3d2h
 ```
 **扩容BE**
 ```shell
- kubectl -n default patch doriscluster doriscluster-sample --type merge --patch '{"spec":{"beSpec":{"replicas":3}}}'
+ kubectl -n default patch dorisclusters.doris.apache.org doriscluster-sample --type merge --patch '{"spec":{"beSpec":{"replicas":3}}}'
 ```
 **查看扩容结果**
 ```shell

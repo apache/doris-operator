@@ -24,6 +24,8 @@ Doris-Operator 用于在 Kubernetes 上创建、配置和管理 Doris 集群，�
 
 ## 安装
 
+> 当前源码使用 `doris.apache.org/v1`。下面的 26.0.1 示例仍使用旧组。升级已有集群前，请阅读 [DorisCluster 迁移说明](doc/operation/doriscluster-api-migration.md)。只安装新 CRD 不会迁移原有集群。
+
 选择一个[发布版本](https://github.com/apache/doris-operator/releases)，在同一个终端会话中执行以下三步。示例使用 26.0.1。
 
 **1. 安装两种资源定义（CRD）。** 默认的 Operator 部署清单会启动两个控制器，即使只创建 `DorisCluster`，也需要安装两种 CRD。如果 Operator 报错 `no matches for kind "DorisDisaggregatedCluster"`，可使用当前运行的版本重新执行这一步，保留已有的 `DorisCluster` 定义并补齐缺失的定义。

@@ -30,7 +30,7 @@ Existing Pods keep their previous grace period until replaced.
 
 1. Delete the cluster resource:
    ```shell
-   kubectl -n {namespace} delete doriscluster {name}
+   kubectl -n {namespace} delete dorisclusters.doris.apache.org {name}
    # for a storage-compute decoupled cluster
    kubectl -n {namespace} delete dorisdisaggregatedcluster {name}
    ```

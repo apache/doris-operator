@@ -30,7 +30,7 @@
 
 1. 删除集群资源：
    ```shell
-   kubectl -n {namespace} delete doriscluster {name}
+   kubectl -n {namespace} delete dorisclusters.doris.apache.org {name}
    # 存算分离集群
    kubectl -n {namespace} delete dorisdisaggregatedcluster {name}
    ```

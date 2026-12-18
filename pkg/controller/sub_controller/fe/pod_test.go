@@ -25,7 +25,7 @@ import (
 
 func Test_buildFEPodTemplateSpec(t *testing.T) {
 	dcrJsonStr := `{
-    "apiVersion": "doris.selectdb.com/v1",
+    "apiVersion": "doris.apache.org/v1",
         "kind": "DorisCluster",
         "metadata": {
         "name": "doriscluster-sample",

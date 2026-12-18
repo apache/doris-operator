@@ -56,7 +56,7 @@ func (r *DorisCluster) SetupWebhookWithManager(mgr ctrl.Manager) error {
 		Complete()
 }
 
-// +kubebuilder:unnamedwatches:path=/mutate-doris-selectdb-com-v1-doriscluster,mutating=true,failurePolicy=ignore,sideEffects=None,groups=doris.selectdb.com,resources=dorisclusters,verbs=create;update;delete,versions=v1,name=mdoriscluster.kb.io,admissionReviewVersions=v1
+// +kubebuilder:unnamedwatches:path=/mutate-doris-apache-org-v1-doriscluster,mutating=true,failurePolicy=ignore,sideEffects=None,groups=doris.apache.org,resources=dorisclusters,verbs=create;update;delete,versions=v1,name=mdoriscluster.kb.io,admissionReviewVersions=v1
 var _ webhook.CustomDefaulter = &DorisCluster{}
 
 // Default implements webhook.Defaulter so a unnamedwatches will be registered for the type
@@ -67,7 +67,7 @@ func (r *DorisCluster) Default(ctx context.Context, obj runtime.Object) error {
 }
 
 // TODO(user): change verbs to "verbs=create;update;delete" if you want to enable deletion validation.
-//+kubebuilder:unnamedwatches:path=/validate-doris-selectdb-com-v1-doriscluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=doris.selectdb.com,resources=dorisclusters,verbs=create;update,versions=v1,name=vdoriscluster.kb.io,admissionReviewVersions=v1
+//+kubebuilder:unnamedwatches:path=/validate-doris-apache-org-v1-doriscluster,mutating=false,failurePolicy=fail,sideEffects=None,groups=doris.apache.org,resources=dorisclusters,verbs=create;update,versions=v1,name=vdoriscluster.kb.io,admissionReviewVersions=v1
 
 var _ webhook.CustomValidator = &DorisCluster{}
 

@@ -17,7 +17,7 @@
 
 # This yaml have dorisCluster CRD all fields. The yaml only for reference how to config, not for deploy on kubernetes.
 
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   name: {{ template "doriscluster.name" . }}

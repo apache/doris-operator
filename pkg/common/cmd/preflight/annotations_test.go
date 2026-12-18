@@ -37,7 +37,7 @@ import (
 func TestPreviewKeepsThePolicyAnnotationsThatTheApplyKeeps(t *testing.T) {
 	const heap, config = feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation
 	owns := func(manager string, operation metav1.ManagedFieldsOperationType, key string) metav1.ManagedFieldsEntry {
-		return metav1.ManagedFieldsEntry{Manager: manager, Operation: operation, APIVersion: "doris.selectdb.com/v1", FieldsType: "FieldsV1",
+		return metav1.ManagedFieldsEntry{Manager: manager, Operation: operation, APIVersion: "doris.apache.org/v1", FieldsType: "FieldsV1",
 			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{".":{},"f:` + key + `":{}}}}`)}}
 	}
 	operator := []metav1.ManagedFieldsEntry{owns("dorisoperator", metav1.ManagedFieldsOperationUpdate, heap), owns("dorisoperator", metav1.ManagedFieldsOperationUpdate, config)}
@@ -53,7 +53,7 @@ func TestPreviewKeepsThePolicyAnnotationsThatTheApplyKeeps(t *testing.T) {
 		{name: "Operator records", live: map[string]string{heap: feheap.Legacy, config: runtimeconfig.Legacy}, managed: operator,
 			want: map[string]string{heap: feheap.Legacy, config: runtimeconfig.Legacy}, kept: []string{heap + "=legacy", config + "=legacy"}},
 		{name: "kubectl apply set the value", live: map[string]string{heap: "bogus", config: runtimeconfig.Legacy,
-			corev1.LastAppliedConfigAnnotation: `{"apiVersion":"doris.selectdb.com/v1","kind":"DorisCluster","metadata":{"annotations":{"` + heap + `":"bogus"},"name":"demo","namespace":"test"}}`},
+			corev1.LastAppliedConfigAnnotation: `{"apiVersion":"doris.apache.org/v1","kind":"DorisCluster","metadata":{"annotations":{"` + heap + `":"bogus"},"name":"demo","namespace":"test"}}`},
 			managed: operator[1:], want: map[string]string{config: runtimeconfig.Legacy}, kept: []string{config + "=legacy"}},
 		{name: "server-side apply set the value", live: map[string]string{heap: "bogus"},
 			managed: []metav1.ManagedFieldsEntry{owns("kubectl", metav1.ManagedFieldsOperationApply, heap)}, want: map[string]string{}},
@@ -72,7 +72,7 @@ func TestPreviewKeepsThePolicyAnnotationsThatTheApplyKeeps(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()
-			yaml := "apiVersion: doris.selectdb.com/v1\nkind: DorisCluster\nmetadata:\n  name: demo\n  namespace: test\n"
+			yaml := "apiVersion: doris.apache.org/v1\nkind: DorisCluster\nmetadata:\n  name: demo\n  namespace: test\n"
 			if tc.manifest != "" {
 				yaml += "  annotations: {" + tc.manifest + "}\n"
 			}

@@ -17,7 +17,7 @@
 
 # this yaml describes how the nodes of BE are prepared before BE starts.
 # BE checks at startup that vm.max_map_count is at least 2000000 and that swap is off.
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:

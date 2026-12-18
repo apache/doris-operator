@@ -46,7 +46,7 @@ import (
 func startAPIServer(t *testing.T, edit func(file string, crd map[string]interface{})) (client.Client, *rest.Config) {
 	t.Helper()
 	dir := t.TempDir()
-	for _, file := range []string{"doris.selectdb.com_dorisclusters.yaml", "disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml"} {
+	for _, file := range []string{"doris.apache.org_dorisclusters.yaml", "disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml"} {
 		raw, err := os.Open(filepath.Join("..", "..", "..", "..", "config", "crd", "bases", file))
 		if err != nil {
 			t.Fatal(err)
@@ -101,7 +101,7 @@ func createNamespace(t *testing.T, api client.Client, name string, labels map[st
 // installed CRD does not declare instead of dropping them.
 func TestDryRunRejectsFieldsThatTheInstalledCRDDoesNotDeclare(t *testing.T) {
 	api, _ := startAPIServer(t, func(file string, crd map[string]interface{}) {
-		if file != "doris.selectdb.com_dorisclusters.yaml" {
+		if file != "doris.apache.org_dorisclusters.yaml" {
 			return
 		}
 		versions, _, _ := unstructured.NestedSlice(crd, "spec", "versions")
@@ -115,7 +115,7 @@ func TestDryRunRejectsFieldsThatTheInstalledCRDDoesNotDeclare(t *testing.T) {
 	})
 	createNamespace(t, api, "test", nil)
 	ctx := context.Background()
-	const cluster = `apiVersion: doris.selectdb.com/v1
+	const cluster = `apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:
@@ -240,7 +240,7 @@ func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
 	}
 	// A new cluster without an explicit identity: Pod Security rejects the
 	// identity probe of the image.
-	results, _ := render("apiVersion: doris.selectdb.com/v1\nkind: DorisCluster\nmetadata: {name: fresh, namespace: restricted}\nspec:\n  feSpec: {image: example/fe, replicas: 1}\n")
+	results, _ := render("apiVersion: doris.apache.org/v1\nkind: DorisCluster\nmetadata: {name: fresh, namespace: restricted}\nspec:\n  feSpec: {image: example/fe, replicas: 1}\n")
 	want := `the image identity probe violates Pod Security "restricted:latest" (runAsNonRoot != true), and so does the Operator's probe; ` +
 		"for a non-root image, set Pod-level runAsNonRoot: true or declare runAsUser and runAsGroup; a root image cannot run where Pod Security enforces restricted"
 	if len(results) != 1 || results[0].Status != blocked || results[0].Message != want {
@@ -263,7 +263,7 @@ func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
 	if err := api.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	results, _ = render(`apiVersion: doris.selectdb.com/v1
+	results, _ = render(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: restricted}
 spec:
@@ -279,7 +279,7 @@ spec:
 	}
 
 	// A new cluster whose representative Pod exceeds the quota.
-	results, components := render(`apiVersion: doris.selectdb.com/v1
+	results, components := render(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: sized, namespace: quota}
 spec:
@@ -347,7 +347,7 @@ spec:
 			t.Errorf("policy: %+v", removed)
 		}
 		// The representative Pod names the controller of the real Pods.
-		results, components := render(`apiVersion: doris.selectdb.com/v1
+		results, components := render(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: owned, namespace: owned}
 spec:

@@ -86,8 +86,8 @@ func TestDeleteSupersededProbesKeepsOtherPods(t *testing.T) {
 	ctx := context.Background()
 	owner, _, c := fixture(t, 10001)
 	owner.Generation = 3
-	mine := []metav1.OwnerReference{{APIVersion: "doris.selectdb.com/v1", Kind: "DorisCluster", Name: "doris", UID: owner.UID, Controller: ptr.To(true)}}
-	other := []metav1.OwnerReference{{APIVersion: "doris.selectdb.com/v1", Kind: "DorisCluster", Name: "other", UID: "other", Controller: ptr.To(true)}}
+	mine := []metav1.OwnerReference{{APIVersion: "doris.apache.org/v1", Kind: "DorisCluster", Name: "doris", UID: owner.UID, Controller: ptr.To(true)}}
+	other := []metav1.OwnerReference{{APIVersion: "doris.apache.org/v1", Kind: "DorisCluster", Name: "other", UID: "other", Controller: ptr.To(true)}}
 	for _, pod := range []*corev1.Pod{
 		{ObjectMeta: metav1.ObjectMeta{Name: probePrefix + "earlier", Annotations: map[string]string{probeGenerationAnnotation: "2"}, OwnerReferences: mine}},
 		{ObjectMeta: metav1.ObjectMeta{Name: probePrefix + "unknown", OwnerReferences: mine}},

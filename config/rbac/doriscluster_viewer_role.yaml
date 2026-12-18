@@ -29,7 +29,7 @@ metadata:
   name: doriscluster-viewer-role
 rules:
 - apiGroups:
-  - doris.selectdb.com
+  - doris.apache.org
   resources:
   - dorisclusters
   verbs:
@@ -37,7 +37,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - doris.selectdb.com
+  - doris.apache.org
   resources:
   - dorisclusters/status
   verbs:

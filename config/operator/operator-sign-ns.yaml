@@ -211,8 +211,12 @@ rules:
       - patch
       - update
       - watch
+  # Read legacy metadata only during the upgrade check.
+  - apiGroups: ["doris.selectdb.com"]
+    resources: ["dorisclusters"]
+    verbs: ["list"]
   - apiGroups:
-      - doris.selectdb.com
+      - doris.apache.org
     resources:
       - dorisclusters
     verbs:
@@ -248,13 +252,13 @@ rules:
       - update
       - watch
   - apiGroups:
-      - doris.selectdb.com
+      - doris.apache.org
     resources:
       - dorisclusters/finalizers
     verbs:
       - update
   - apiGroups:
-      - doris.selectdb.com
+      - doris.apache.org
     resources:
       - dorisclusters/status
     verbs:

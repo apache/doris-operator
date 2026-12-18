@@ -1,18 +1,18 @@
 <p>Packages:</p>
 <ul>
 <li>
-<a href="#doris.selectdb.com%2fv1">doris.selectdb.com/v1</a>
+<a href="#doris.apache.org%2fv1">doris.apache.org/v1</a>
 </li>
 </ul>
-<h2 id="doris.selectdb.com/v1">doris.selectdb.com/v1</h2>
+<h2 id="doris.apache.org/v1">doris.apache.org/v1</h2>
 <div>
 <p>Package v1 is the v1 version of the API.</p>
 </div>
 Resource Types:
 <ul><li>
-<a href="#doris.selectdb.com/v1.DorisCluster">DorisCluster</a>
+<a href="#doris.apache.org/v1.DorisCluster">DorisCluster</a>
 </li></ul>
-<h3 id="doris.selectdb.com/v1.DorisCluster">DorisCluster
+<h3 id="doris.apache.org/v1.DorisCluster">DorisCluster
 </h3>
 <div>
 <p>DorisCluster is the Schema for the dorisclusters API</p>
@@ -31,7 +31,7 @@ Resource Types:
 string</td>
 <td>
 <code>
-doris.selectdb.com/v1
+doris.apache.org/v1
 </code>
 </td>
 </tr>
@@ -60,7 +60,7 @@ Refer to the Kubernetes API documentation for the fields of the
 <td>
 <code>spec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.DorisClusterSpec">
+<a href="#doris.apache.org/v1.DorisClusterSpec">
 DorisClusterSpec
 </a>
 </em>
@@ -73,7 +73,7 @@ DorisClusterSpec
 <td>
 <code>feSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.FeSpec">
+<a href="#doris.apache.org/v1.FeSpec">
 FeSpec
 </a>
 </em>
@@ -86,7 +86,7 @@ FeSpec
 <td>
 <code>beSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BeSpec">
+<a href="#doris.apache.org/v1.BeSpec">
 BeSpec
 </a>
 </em>
@@ -99,7 +99,7 @@ BeSpec
 <td>
 <code>cnSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.CnSpec">
+<a href="#doris.apache.org/v1.CnSpec">
 CnSpec
 </a>
 </em>
@@ -112,7 +112,7 @@ CnSpec
 <td>
 <code>brokerSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BrokerSpec">
+<a href="#doris.apache.org/v1.BrokerSpec">
 BrokerSpec
 </a>
 </em>
@@ -125,7 +125,7 @@ BrokerSpec
 <td>
 <code>adminUser</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.AdminUser">
+<a href="#doris.apache.org/v1.AdminUser">
 AdminUser
 </a>
 </em>
@@ -165,7 +165,7 @@ Omit <code>authSecret</code> and <code>adminUser</code> when using this field.</
 <td>
 <code>status</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.DorisClusterStatus">
+<a href="#doris.apache.org/v1.DorisClusterStatus">
 DorisClusterStatus
 </a>
 </em>
@@ -175,10 +175,10 @@ DorisClusterStatus
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.AdminUser">AdminUser
+<h3 id="doris.apache.org/v1.AdminUser">AdminUser
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisClusterSpec">DorisClusterSpec</a>)
 </p>
 <div>
 <p>AdminUser describe administrator for manage components in specified cluster.</p>
@@ -215,10 +215,10 @@ string
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.AutoScalerVersion">AutoScalerVersion
+<h3 id="doris.apache.org/v1.AutoScalerVersion">AutoScalerVersion
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.AutoScalingPolicy">AutoScalingPolicy</a>, <a href="#doris.selectdb.com/v1.HorizontalScaler">HorizontalScaler</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.AutoScalingPolicy">AutoScalingPolicy</a>, <a href="#doris.apache.org/v1.HorizontalScaler">HorizontalScaler</a>)
 </p>
 <div>
 </div>
@@ -237,10 +237,10 @@ string
 </td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.AutoScalingPolicy">AutoScalingPolicy
+<h3 id="doris.apache.org/v1.AutoScalingPolicy">AutoScalingPolicy
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.CnSpec">CnSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.CnSpec">CnSpec</a>)
 </p>
 <div>
 <p>AutoScalingPolicy defines the auto scale</p>
@@ -257,7 +257,7 @@ string
 <td>
 <code>hpaPolicy</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HPAPolicy">
+<a href="#doris.apache.org/v1.HPAPolicy">
 HPAPolicy
 </a>
 </em>
@@ -270,7 +270,7 @@ HPAPolicy
 <td>
 <code>version</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.AutoScalerVersion">
+<a href="#doris.apache.org/v1.AutoScalerVersion">
 AutoScalerVersion
 </a>
 </em>
@@ -305,10 +305,10 @@ int32
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.BaseSpec">BaseSpec
+<h3 id="doris.apache.org/v1.BaseSpec">BaseSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.BeSpec">BeSpec</a>, <a href="#doris.selectdb.com/v1.BrokerSpec">BrokerSpec</a>, <a href="#doris.selectdb.com/v1.CnSpec">CnSpec</a>, <a href="#doris.selectdb.com/v1.FeSpec">FeSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.BeSpec">BeSpec</a>, <a href="#doris.apache.org/v1.BrokerSpec">BrokerSpec</a>, <a href="#doris.apache.org/v1.CnSpec">CnSpec</a>, <a href="#doris.apache.org/v1.FeSpec">FeSpec</a>)
 </p>
 <div>
 <p>BaseSpec describe the foundation spec of pod about doris components.</p>
@@ -369,7 +369,7 @@ string
 <td>
 <code>service</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ExportService">
+<a href="#doris.apache.org/v1.ExportService">
 ExportService
 </a>
 </em>
@@ -383,7 +383,7 @@ example: if you want to use <code>stream load</code> to load data into doris out
 <td>
 <code>feAddress</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.FeAddress">
+<a href="#doris.apache.org/v1.FeAddress">
 FeAddress
 </a>
 </em>
@@ -435,7 +435,7 @@ More info: <a href="https://kubernetes.io/docs/concepts/containers/images#specif
 <td>
 <code>configMapInfo</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ConfigMapInfo">
+<a href="#doris.apache.org/v1.ConfigMapInfo">
 ConfigMapInfo
 </a>
 </em>
@@ -546,7 +546,7 @@ file if specified. This is only valid for non-hostNetwork pods.</p>
 <td>
 <code>persistentVolumes</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.PersistentVolume">
+<a href="#doris.apache.org/v1.PersistentVolume">
 []PersistentVolume
 </a>
 </em>
@@ -558,7 +558,7 @@ file if specified. This is only valid for non-hostNetwork pods.</p>
 <td>
 <code>systemInitialization</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.SystemInitialization">
+<a href="#doris.apache.org/v1.SystemInitialization">
 SystemInitialization
 </a>
 </em>
@@ -597,10 +597,10 @@ Kubernetes core/v1.SecurityContext
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.BeSpec">BeSpec
+<h3 id="doris.apache.org/v1.BeSpec">BeSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisClusterSpec">DorisClusterSpec</a>)
 </p>
 <div>
 <p>BeSpec describes a template for creating copies of a be software service.</p>
@@ -617,7 +617,7 @@ Kubernetes core/v1.SecurityContext
 <td>
 <code>BaseSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BaseSpec">
+<a href="#doris.apache.org/v1.BaseSpec">
 BaseSpec
 </a>
 </em>
@@ -650,10 +650,10 @@ Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/a
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.BrokerSpec">BrokerSpec
+<h3 id="doris.apache.org/v1.BrokerSpec">BrokerSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisClusterSpec">DorisClusterSpec</a>)
 </p>
 <div>
 <p>BrokerSpec describes a template for creating copies of a broker software service, if deploy broker we recommend you add affinity for deploy with be pod.</p>
@@ -670,7 +670,7 @@ Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/a
 <td>
 <code>BaseSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BaseSpec">
+<a href="#doris.apache.org/v1.BaseSpec">
 BaseSpec
 </a>
 </em>
@@ -698,10 +698,10 @@ When the user custom affinity the switch does not take effect anymore.</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.CnSpec">CnSpec
+<h3 id="doris.apache.org/v1.CnSpec">CnSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisClusterSpec">DorisClusterSpec</a>)
 </p>
 <div>
 <p>CnSpec describes a template for creating copies of a cn software service. cn, the service for external table.</p>
@@ -718,7 +718,7 @@ When the user custom affinity the switch does not take effect anymore.</p>
 <td>
 <code>BaseSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BaseSpec">
+<a href="#doris.apache.org/v1.BaseSpec">
 BaseSpec
 </a>
 </em>
@@ -734,7 +734,7 @@ BaseSpec
 <td>
 <code>autoScalingPolicy</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.AutoScalingPolicy">
+<a href="#doris.apache.org/v1.AutoScalingPolicy">
 AutoScalingPolicy
 </a>
 </em>
@@ -749,10 +749,10 @@ AutoScalingPolicy
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.CnStatus">CnStatus
+<h3 id="doris.apache.org/v1.CnStatus">CnStatus
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterStatus">DorisClusterStatus</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisClusterStatus">DorisClusterStatus</a>)
 </p>
 <div>
 </div>
@@ -768,7 +768,7 @@ AutoScalingPolicy
 <td>
 <code>ComponentStatus</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ComponentStatus">
+<a href="#doris.apache.org/v1.ComponentStatus">
 ComponentStatus
 </a>
 </em>
@@ -783,7 +783,7 @@ ComponentStatus
 <td>
 <code>horizontalScaler</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HorizontalScaler">
+<a href="#doris.apache.org/v1.HorizontalScaler">
 HorizontalScaler
 </a>
 </em>
@@ -794,10 +794,10 @@ HorizontalScaler
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ComponentCondition">ComponentCondition
+<h3 id="doris.apache.org/v1.ComponentCondition">ComponentCondition
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ComponentStatus">ComponentStatus</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ComponentStatus">ComponentStatus</a>)
 </p>
 <div>
 </div>
@@ -823,7 +823,7 @@ string
 <td>
 <code>phase</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ComponentPhase">
+<a href="#doris.apache.org/v1.ComponentPhase">
 ComponentPhase
 </a>
 </em>
@@ -869,10 +869,10 @@ string
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ComponentPhase">ComponentPhase
+<h3 id="doris.apache.org/v1.ComponentPhase">ComponentPhase
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ComponentCondition">ComponentCondition</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ComponentCondition">ComponentCondition</a>)
 </p>
 <div>
 </div>
@@ -901,10 +901,10 @@ string
 <td></td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ComponentStatus">ComponentStatus
+<h3 id="doris.apache.org/v1.ComponentStatus">ComponentStatus
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.CnStatus">CnStatus</a>, <a href="#doris.selectdb.com/v1.DorisClusterStatus">DorisClusterStatus</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.CnStatus">CnStatus</a>, <a href="#doris.apache.org/v1.DorisClusterStatus">DorisClusterStatus</a>)
 </p>
 <div>
 </div>
@@ -965,7 +965,7 @@ the name of fe service exposed for user.</p>
 <td>
 <code>componentCondition</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ComponentCondition">
+<a href="#doris.apache.org/v1.ComponentCondition">
 ComponentCondition
 </a>
 </em>
@@ -975,7 +975,7 @@ ComponentCondition
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ComponentType">ComponentType
+<h3 id="doris.apache.org/v1.ComponentType">ComponentType
 (<code>string</code> alias)</h3>
 <div>
 </div>
@@ -996,10 +996,10 @@ ComponentCondition
 <td></td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ConfigMapInfo">ConfigMapInfo
+<h3 id="doris.apache.org/v1.ConfigMapInfo">ConfigMapInfo
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.BaseSpec">BaseSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.BaseSpec">BaseSpec</a>)
 </p>
 <div>
 <p>ConfigMapInfo specify configmap to mount for component.</p>
@@ -1044,7 +1044,7 @@ It is no longer effective. the configuration content will not take effect.</p>
 <td>
 <code>configMaps</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MountConfigMapInfo">
+<a href="#doris.apache.org/v1.MountConfigMapInfo">
 []MountConfigMapInfo
 </a>
 </em>
@@ -1057,10 +1057,10 @@ The mounting path of configmap cannot be repeated.</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ContainerResourceMetricSource">ContainerResourceMetricSource
+<h3 id="doris.apache.org/v1.ContainerResourceMetricSource">ContainerResourceMetricSource
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricSpec">MetricSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricSpec">MetricSpec</a>)
 </p>
 <div>
 <p>ContainerResourceMetricSource indicates how to scale on a resource metric known to
@@ -1096,7 +1096,7 @@ Kubernetes core/v1.ResourceName
 <td>
 <code>target</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricTarget">
+<a href="#doris.apache.org/v1.MetricTarget">
 MetricTarget
 </a>
 </em>
@@ -1118,10 +1118,10 @@ string
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.CrossVersionObjectReference">CrossVersionObjectReference
+<h3 id="doris.apache.org/v1.CrossVersionObjectReference">CrossVersionObjectReference
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ObjectMetricSource">ObjectMetricSource</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ObjectMetricSource">ObjectMetricSource</a>)
 </p>
 <div>
 <p>CrossVersionObjectReference contains enough information to let you identify the referred resource.</p>
@@ -1170,10 +1170,10 @@ string
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec
+<h3 id="doris.apache.org/v1.DorisClusterSpec">DorisClusterSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisCluster">DorisCluster</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisCluster">DorisCluster</a>)
 </p>
 <div>
 <p>DorisClusterSpec defines the desired state of DorisCluster</p>
@@ -1190,7 +1190,7 @@ string
 <td>
 <code>feSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.FeSpec">
+<a href="#doris.apache.org/v1.FeSpec">
 FeSpec
 </a>
 </em>
@@ -1203,7 +1203,7 @@ FeSpec
 <td>
 <code>beSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BeSpec">
+<a href="#doris.apache.org/v1.BeSpec">
 BeSpec
 </a>
 </em>
@@ -1216,7 +1216,7 @@ BeSpec
 <td>
 <code>cnSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.CnSpec">
+<a href="#doris.apache.org/v1.CnSpec">
 CnSpec
 </a>
 </em>
@@ -1229,7 +1229,7 @@ CnSpec
 <td>
 <code>brokerSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BrokerSpec">
+<a href="#doris.apache.org/v1.BrokerSpec">
 BrokerSpec
 </a>
 </em>
@@ -1242,7 +1242,7 @@ BrokerSpec
 <td>
 <code>adminUser</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.AdminUser">
+<a href="#doris.apache.org/v1.AdminUser">
 AdminUser
 </a>
 </em>
@@ -1277,10 +1277,10 @@ Omit <code>authSecret</code> and <code>adminUser</code> when using this field.</
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.DorisClusterStatus">DorisClusterStatus
+<h3 id="doris.apache.org/v1.DorisClusterStatus">DorisClusterStatus
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisCluster">DorisCluster</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisCluster">DorisCluster</a>)
 </p>
 <div>
 <p>DorisClusterStatus defines the observed state of DorisCluster</p>
@@ -1297,7 +1297,7 @@ Omit <code>authSecret</code> and <code>adminUser</code> when using this field.</
 <td>
 <code>feStatus</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ComponentStatus">
+<a href="#doris.apache.org/v1.ComponentStatus">
 ComponentStatus
 </a>
 </em>
@@ -1310,7 +1310,7 @@ ComponentStatus
 <td>
 <code>beStatus</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ComponentStatus">
+<a href="#doris.apache.org/v1.ComponentStatus">
 ComponentStatus
 </a>
 </em>
@@ -1323,7 +1323,7 @@ ComponentStatus
 <td>
 <code>cnStatus</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.CnStatus">
+<a href="#doris.apache.org/v1.CnStatus">
 CnStatus
 </a>
 </em>
@@ -1336,7 +1336,7 @@ CnStatus
 <td>
 <code>brokerStatus</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ComponentStatus">
+<a href="#doris.apache.org/v1.ComponentStatus">
 ComponentStatus
 </a>
 </em>
@@ -1347,10 +1347,10 @@ ComponentStatus
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.DorisServicePort">DorisServicePort
+<h3 id="doris.apache.org/v1.DorisServicePort">DorisServicePort
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ExportService">ExportService</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ExportService">ExportService</a>)
 </p>
 <div>
 <p>DorisServicePort for ServiceType=NodePort situation.</p>
@@ -1405,10 +1405,10 @@ More info: <a href="https://kubernetes.io/docs/concepts/services-networking/serv
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.Endpoints">Endpoints
+<h3 id="doris.apache.org/v1.Endpoints">Endpoints
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.FeAddress">FeAddress</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.FeAddress">FeAddress</a>)
 </p>
 <div>
 <p>Endpoints describe the address outside k8s.</p>
@@ -1445,10 +1445,10 @@ int
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ExportService">ExportService
+<h3 id="doris.apache.org/v1.ExportService">ExportService
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.BaseSpec">BaseSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.BaseSpec">BaseSpec</a>)
 </p>
 <div>
 <p>ExportService consisting of expose ports for user access to software service.</p>
@@ -1480,7 +1480,7 @@ More info: <a href="https://kubernetes.io/docs/concepts/services-networking/serv
 <td>
 <code>servicePorts</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.DorisServicePort">
+<a href="#doris.apache.org/v1.DorisServicePort">
 []DorisServicePort
 </a>
 </em>
@@ -1521,10 +1521,10 @@ This field may be removed in a future API version.</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ExternalMetricSource">ExternalMetricSource
+<h3 id="doris.apache.org/v1.ExternalMetricSource">ExternalMetricSource
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricSpec">MetricSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricSpec">MetricSpec</a>)
 </p>
 <div>
 <p>ExternalMetricSource indicates how to scale on a metric not associated with
@@ -1543,7 +1543,7 @@ messaging service, or QPS from loadbalancer running outside of cluster).</p>
 <td>
 <code>metric</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricIdentifier">
+<a href="#doris.apache.org/v1.MetricIdentifier">
 MetricIdentifier
 </a>
 </em>
@@ -1556,7 +1556,7 @@ MetricIdentifier
 <td>
 <code>target</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricTarget">
+<a href="#doris.apache.org/v1.MetricTarget">
 MetricTarget
 </a>
 </em>
@@ -1567,10 +1567,10 @@ MetricTarget
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.FeAddress">FeAddress
+<h3 id="doris.apache.org/v1.FeAddress">FeAddress
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.BaseSpec">BaseSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.BaseSpec">BaseSpec</a>)
 </p>
 <div>
 <p>FeAddress specify the fe address, please set it when you deploy fe outside k8s or deploy components use crd except fe, if not set .</p>
@@ -1598,7 +1598,7 @@ string
 <td>
 <code>endpoints</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.Endpoints">
+<a href="#doris.apache.org/v1.Endpoints">
 Endpoints
 </a>
 </em>
@@ -1609,10 +1609,10 @@ Endpoints
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.FeSpec">FeSpec
+<h3 id="doris.apache.org/v1.FeSpec">FeSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.DorisClusterSpec">DorisClusterSpec</a>)
 </p>
 <div>
 <p>FeSpec describes a template for creating copies of a fe software service.</p>
@@ -1654,7 +1654,7 @@ int32
 <td>
 <code>BaseSpec</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.BaseSpec">
+<a href="#doris.apache.org/v1.BaseSpec">
 BaseSpec
 </a>
 </em>
@@ -1668,10 +1668,10 @@ BaseSpec
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.HPAPolicy">HPAPolicy
+<h3 id="doris.apache.org/v1.HPAPolicy">HPAPolicy
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.AutoScalingPolicy">AutoScalingPolicy</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.AutoScalingPolicy">AutoScalingPolicy</a>)
 </p>
 <div>
 </div>
@@ -1687,7 +1687,7 @@ BaseSpec
 <td>
 <code>metrics</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricSpec">
+<a href="#doris.apache.org/v1.MetricSpec">
 []MetricSpec
 </a>
 </em>
@@ -1704,7 +1704,7 @@ the splice will have unsafe.Pointer convert, so be careful to edit the struct fi
 <td>
 <code>behavior</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HorizontalPodAutoscalerBehavior">
+<a href="#doris.apache.org/v1.HorizontalPodAutoscalerBehavior">
 HorizontalPodAutoscalerBehavior
 </a>
 </em>
@@ -1719,10 +1719,10 @@ the</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.HPAScalingPolicy">HPAScalingPolicy
+<h3 id="doris.apache.org/v1.HPAScalingPolicy">HPAScalingPolicy
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.HPAScalingRules">HPAScalingRules</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.HPAScalingRules">HPAScalingRules</a>)
 </p>
 <div>
 <p>HPAScalingPolicy is a single policy which must hold true for a specified past interval.</p>
@@ -1739,7 +1739,7 @@ the</p>
 <td>
 <code>type</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HPAScalingPolicyType">
+<a href="#doris.apache.org/v1.HPAScalingPolicyType">
 HPAScalingPolicyType
 </a>
 </em>
@@ -1774,10 +1774,10 @@ PeriodSeconds must be greater than zero and less than or equal to 1800 (30 min).
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.HPAScalingPolicyType">HPAScalingPolicyType
+<h3 id="doris.apache.org/v1.HPAScalingPolicyType">HPAScalingPolicyType
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.HPAScalingPolicy">HPAScalingPolicy</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.HPAScalingPolicy">HPAScalingPolicy</a>)
 </p>
 <div>
 <p>HPAScalingPolicyType is the type of the policy which could be used while making scaling decisions.</p>
@@ -1798,10 +1798,10 @@ the current number of pods.</p>
 </td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.HPAScalingRules">HPAScalingRules
+<h3 id="doris.apache.org/v1.HPAScalingRules">HPAScalingRules
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.HorizontalPodAutoscalerBehavior">HorizontalPodAutoscalerBehavior</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.HorizontalPodAutoscalerBehavior">HorizontalPodAutoscalerBehavior</a>)
 </p>
 <div>
 <p>HPAScalingRules configures the scaling behavior for one direction.
@@ -1840,7 +1840,7 @@ If not set, use the default values:
 <td>
 <code>selectPolicy</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ScalingPolicySelect">
+<a href="#doris.apache.org/v1.ScalingPolicySelect">
 ScalingPolicySelect
 </a>
 </em>
@@ -1855,7 +1855,7 @@ If not set, the default value MaxPolicySelect is used.</p>
 <td>
 <code>policies</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HPAScalingPolicy">
+<a href="#doris.apache.org/v1.HPAScalingPolicy">
 []HPAScalingPolicy
 </a>
 </em>
@@ -1868,10 +1868,10 @@ At least one policy must be specified, otherwise the HPAScalingRules will be dis
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.HorizontalPodAutoscalerBehavior">HorizontalPodAutoscalerBehavior
+<h3 id="doris.apache.org/v1.HorizontalPodAutoscalerBehavior">HorizontalPodAutoscalerBehavior
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.HPAPolicy">HPAPolicy</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.HPAPolicy">HPAPolicy</a>)
 </p>
 <div>
 <p>HorizontalPodAutoscalerBehavior configures the scaling behavior of the target
@@ -1889,7 +1889,7 @@ in both Up and Down directions (scaleUp and scaleDown fields respectively).</p>
 <td>
 <code>scaleUp</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HPAScalingRules">
+<a href="#doris.apache.org/v1.HPAScalingRules">
 HPAScalingRules
 </a>
 </em>
@@ -1907,7 +1907,7 @@ No stabilization is used.</p>
 <td>
 <code>scaleDown</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.HPAScalingRules">
+<a href="#doris.apache.org/v1.HPAScalingRules">
 HPAScalingRules
 </a>
 </em>
@@ -1922,10 +1922,10 @@ the last 300sec is used).</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.HorizontalScaler">HorizontalScaler
+<h3 id="doris.apache.org/v1.HorizontalScaler">HorizontalScaler
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.CnStatus">CnStatus</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.CnStatus">CnStatus</a>)
 </p>
 <div>
 </div>
@@ -1952,7 +1952,7 @@ string
 <td>
 <code>version</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.AutoScalerVersion">
+<a href="#doris.apache.org/v1.AutoScalerVersion">
 AutoScalerVersion
 </a>
 </em>
@@ -1963,10 +1963,10 @@ AutoScalerVersion
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.MetricIdentifier">MetricIdentifier
+<h3 id="doris.apache.org/v1.MetricIdentifier">MetricIdentifier
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ExternalMetricSource">ExternalMetricSource</a>, <a href="#doris.selectdb.com/v1.ObjectMetricSource">ObjectMetricSource</a>, <a href="#doris.selectdb.com/v1.PodsMetricSource">PodsMetricSource</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ExternalMetricSource">ExternalMetricSource</a>, <a href="#doris.apache.org/v1.ObjectMetricSource">ObjectMetricSource</a>, <a href="#doris.apache.org/v1.PodsMetricSource">PodsMetricSource</a>)
 </p>
 <div>
 <p>MetricIdentifier defines the name and optionally selector for a metric</p>
@@ -2008,10 +2008,10 @@ When unset, just the metricName will be used to gather metrics.</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.MetricSourceType">MetricSourceType
+<h3 id="doris.apache.org/v1.MetricSourceType">MetricSourceType
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricSpec">MetricSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricSpec">MetricSpec</a>)
 </p>
 <div>
 <p>MetricSourceType indicates the type of metric.</p>
@@ -2055,10 +2055,10 @@ to normal per-pod metrics (the &ldquo;pods&rdquo; source).</p>
 </td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.MetricSpec">MetricSpec
+<h3 id="doris.apache.org/v1.MetricSpec">MetricSpec
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.HPAPolicy">HPAPolicy</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.HPAPolicy">HPAPolicy</a>)
 </p>
 <div>
 <p>MetricSpec specifies how to scale based on a single metric
@@ -2076,7 +2076,7 @@ to normal per-pod metrics (the &ldquo;pods&rdquo; source).</p>
 <td>
 <code>type</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricSourceType">
+<a href="#doris.apache.org/v1.MetricSourceType">
 MetricSourceType
 </a>
 </em>
@@ -2092,7 +2092,7 @@ HPAContainerMetrics is enabled</p>
 <td>
 <code>object</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ObjectMetricSource">
+<a href="#doris.apache.org/v1.ObjectMetricSource">
 ObjectMetricSource
 </a>
 </em>
@@ -2107,7 +2107,7 @@ ObjectMetricSource
 <td>
 <code>pods</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.PodsMetricSource">
+<a href="#doris.apache.org/v1.PodsMetricSource">
 PodsMetricSource
 </a>
 </em>
@@ -2123,7 +2123,7 @@ averaged together before being compared to the target value.</p>
 <td>
 <code>resource</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ResourceMetricSource">
+<a href="#doris.apache.org/v1.ResourceMetricSource">
 ResourceMetricSource
 </a>
 </em>
@@ -2141,7 +2141,7 @@ to normal per-pod metrics using the &ldquo;pods&rdquo; source.</p>
 <td>
 <code>containerResource</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ContainerResourceMetricSource">
+<a href="#doris.apache.org/v1.ContainerResourceMetricSource">
 ContainerResourceMetricSource
 </a>
 </em>
@@ -2160,7 +2160,7 @@ This is an alpha feature and can be enabled by the HPAContainerMetrics feature f
 <td>
 <code>external</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.ExternalMetricSource">
+<a href="#doris.apache.org/v1.ExternalMetricSource">
 ExternalMetricSource
 </a>
 </em>
@@ -2176,10 +2176,10 @@ QPS from loadbalancer running outside of cluster).</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.MetricTarget">MetricTarget
+<h3 id="doris.apache.org/v1.MetricTarget">MetricTarget
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ContainerResourceMetricSource">ContainerResourceMetricSource</a>, <a href="#doris.selectdb.com/v1.ExternalMetricSource">ExternalMetricSource</a>, <a href="#doris.selectdb.com/v1.ObjectMetricSource">ObjectMetricSource</a>, <a href="#doris.selectdb.com/v1.PodsMetricSource">PodsMetricSource</a>, <a href="#doris.selectdb.com/v1.ResourceMetricSource">ResourceMetricSource</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ContainerResourceMetricSource">ContainerResourceMetricSource</a>, <a href="#doris.apache.org/v1.ExternalMetricSource">ExternalMetricSource</a>, <a href="#doris.apache.org/v1.ObjectMetricSource">ObjectMetricSource</a>, <a href="#doris.apache.org/v1.PodsMetricSource">PodsMetricSource</a>, <a href="#doris.apache.org/v1.ResourceMetricSource">ResourceMetricSource</a>)
 </p>
 <div>
 <p>MetricTarget defines the target value, average value, or average utilization of a specific metric</p>
@@ -2196,7 +2196,7 @@ QPS from loadbalancer running outside of cluster).</p>
 <td>
 <code>type</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricTargetType">
+<a href="#doris.apache.org/v1.MetricTargetType">
 MetricTargetType
 </a>
 </em>
@@ -2247,10 +2247,10 @@ Currently only valid for Resource metric source type</p>
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.MetricTargetType">MetricTargetType
+<h3 id="doris.apache.org/v1.MetricTargetType">MetricTargetType
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricTarget">MetricTarget</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricTarget">MetricTarget</a>)
 </p>
 <div>
 <p>MetricTargetType specifies the type of metric being targeted, and should be either
@@ -2274,10 +2274,10 @@ Currently only valid for Resource metric source type</p>
 </td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.MountConfigMapInfo">MountConfigMapInfo
+<h3 id="doris.apache.org/v1.MountConfigMapInfo">MountConfigMapInfo
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.ConfigMapInfo">ConfigMapInfo</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.ConfigMapInfo">ConfigMapInfo</a>)
 </p>
 <div>
 </div>
@@ -2314,10 +2314,10 @@ If MountConfigMapInfo belongs to the same ConfigMapInfo, their MountPath cannot 
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ObjectMetricSource">ObjectMetricSource
+<h3 id="doris.apache.org/v1.ObjectMetricSource">ObjectMetricSource
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricSpec">MetricSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricSpec">MetricSpec</a>)
 </p>
 <div>
 <p>ObjectMetricSource indicates how to scale on a metric describing a
@@ -2335,7 +2335,7 @@ kubernetes object (for example, hits-per-second on an Ingress object).</p>
 <td>
 <code>describedObject</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.CrossVersionObjectReference">
+<a href="#doris.apache.org/v1.CrossVersionObjectReference">
 CrossVersionObjectReference
 </a>
 </em>
@@ -2347,7 +2347,7 @@ CrossVersionObjectReference
 <td>
 <code>target</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricTarget">
+<a href="#doris.apache.org/v1.MetricTarget">
 MetricTarget
 </a>
 </em>
@@ -2360,7 +2360,7 @@ MetricTarget
 <td>
 <code>metric</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricIdentifier">
+<a href="#doris.apache.org/v1.MetricIdentifier">
 MetricIdentifier
 </a>
 </em>
@@ -2371,10 +2371,10 @@ MetricIdentifier
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.PVCProvisioner">PVCProvisioner
+<h3 id="doris.apache.org/v1.PVCProvisioner">PVCProvisioner
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.PersistentVolume">PersistentVolume</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.PersistentVolume">PersistentVolume</a>)
 </p>
 <div>
 <p>PVCProvisioner defines PVC provisioner</p>
@@ -2394,10 +2394,10 @@ MetricIdentifier
 <td></td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.PersistentVolume">PersistentVolume
+<h3 id="doris.apache.org/v1.PersistentVolume">PersistentVolume
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.BaseSpec">BaseSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.BaseSpec">BaseSpec</a>)
 </p>
 <div>
 <p>PersistentVolume defines volume information and container mount information.</p>
@@ -2461,7 +2461,7 @@ It only takes effect in the first configuration and cannot be added or modified 
 <td>
 <code>provisioner</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.PVCProvisioner">
+<a href="#doris.apache.org/v1.PVCProvisioner">
 PVCProvisioner
 </a>
 </em>
@@ -2472,10 +2472,10 @@ PVCProvisioner
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.PodsMetricSource">PodsMetricSource
+<h3 id="doris.apache.org/v1.PodsMetricSource">PodsMetricSource
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricSpec">MetricSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricSpec">MetricSpec</a>)
 </p>
 <div>
 <p>PodsMetricSource indicates how to scale on a metric describing each pod in
@@ -2495,7 +2495,7 @@ value.</p>
 <td>
 <code>metric</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricIdentifier">
+<a href="#doris.apache.org/v1.MetricIdentifier">
 MetricIdentifier
 </a>
 </em>
@@ -2508,7 +2508,7 @@ MetricIdentifier
 <td>
 <code>target</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricTarget">
+<a href="#doris.apache.org/v1.MetricTarget">
 MetricTarget
 </a>
 </em>
@@ -2519,10 +2519,10 @@ MetricTarget
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ResourceMetricSource">ResourceMetricSource
+<h3 id="doris.apache.org/v1.ResourceMetricSource">ResourceMetricSource
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.MetricSpec">MetricSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.MetricSpec">MetricSpec</a>)
 </p>
 <div>
 <p>ResourceMetricSource indicates how to scale on a resource metric known to
@@ -2558,7 +2558,7 @@ Kubernetes core/v1.ResourceName
 <td>
 <code>target</code><br/>
 <em>
-<a href="#doris.selectdb.com/v1.MetricTarget">
+<a href="#doris.apache.org/v1.MetricTarget">
 MetricTarget
 </a>
 </em>
@@ -2569,10 +2569,10 @@ MetricTarget
 </tr>
 </tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ScalingPolicySelect">ScalingPolicySelect
+<h3 id="doris.apache.org/v1.ScalingPolicySelect">ScalingPolicySelect
 (<code>string</code> alias)</h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.HPAScalingRules">HPAScalingRules</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.HPAScalingRules">HPAScalingRules</a>)
 </p>
 <div>
 <p>ScalingPolicySelect is used to specify which policy should be used while scaling in a certain direction</p>
@@ -2595,7 +2595,7 @@ MetricTarget
 </td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.ServiceRole">ServiceRole
+<h3 id="doris.apache.org/v1.ServiceRole">ServiceRole
 (<code>string</code> alias)</h3>
 <div>
 </div>
@@ -2612,10 +2612,10 @@ MetricTarget
 <td></td>
 </tr></tbody>
 </table>
-<h3 id="doris.selectdb.com/v1.SystemInitialization">SystemInitialization
+<h3 id="doris.apache.org/v1.SystemInitialization">SystemInitialization
 </h3>
 <p>
-(<em>Appears on:</em><a href="#doris.selectdb.com/v1.BaseSpec">BaseSpec</a>)
+(<em>Appears on:</em><a href="#doris.apache.org/v1.BaseSpec">BaseSpec</a>)
 </p>
 <div>
 </div>

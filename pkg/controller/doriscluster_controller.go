@@ -43,6 +43,7 @@ import (
 	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/apimigration"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -98,9 +99,10 @@ var (
 	_ Controller = &DorisClusterReconciler{}
 )
 
-//+kubebuilder:rbac:groups=doris.selectdb.com,resources=dorisclusters,verbs=get;list;watch;create;update;patch;delete
-//+kubebuilder:rbac:groups=doris.selectdb.com,resources=dorisclusters/status,verbs=get;update;patch
-//+kubebuilder:rbac:groups=doris.selectdb.com,resources=dorisclusters/finalizers,verbs=update
+//+kubebuilder:rbac:groups=doris.selectdb.com,resources=dorisclusters,verbs=list
+//+kubebuilder:rbac:groups=doris.apache.org,resources=dorisclusters,verbs=get;list;watch;create;update;patch;delete
+//+kubebuilder:rbac:groups=doris.apache.org,resources=dorisclusters/status,verbs=get;update;patch
+//+kubebuilder:rbac:groups=doris.apache.org,resources=dorisclusters/finalizers,verbs=update
 //+kubebuilder:rbac:groups=core,resources=pods,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=apps,resources=statefulsets/status,verbs=get
@@ -135,6 +137,10 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return requeueIfError(err)
 	}
 
+	// Never reconcile an incomplete or rolled-back handoff.
+	if state := edcr.Annotations[apimigration.State]; state != "" && state != apimigration.Complete {
+		return ctrl.Result{}, nil
+	}
 	dcr := edcr.DeepCopy()
 
 	if !dcr.DeletionTimestamp.IsZero() {

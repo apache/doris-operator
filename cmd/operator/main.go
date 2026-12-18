@@ -39,6 +39,7 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/cmd/operator/conf"
+	"github.com/apache/doris-operator/pkg/common/apimigration"
 	"github.com/apache/doris-operator/pkg/common/utils/certificate"
 	"github.com/apache/doris-operator/pkg/controller"
 	"github.com/apache/doris-operator/pkg/controller/unnamedwatches"
@@ -164,6 +165,11 @@ func main() {
 			setupLog.Error(err, "cannot start Doris Operator")
 			os.Exit(1)
 		}
+	}
+
+	if err := apimigration.CheckReady(ctx, api, f.Namespace); err != nil {
+		setupLog.Error(err, "cannot start Doris Operator")
+		os.Exit(1)
 	}
 
 	options := conf.NewControllerOptions(envs)
