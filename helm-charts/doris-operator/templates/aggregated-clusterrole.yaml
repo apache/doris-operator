@@ -33,7 +33,7 @@ rules:
   - list
   - watch
 - apiGroups:
-  - doris.selectdb.com
+  - doris.apache.org
   resources:
   - dorisclusters
   - dorisclusters/status
@@ -60,7 +60,7 @@ rules:
   - patch
   - deletecollection
 - apiGroups:
-  - doris.selectdb.com
+  - doris.apache.org
   resources:
   - dorisclusters
   verbs:

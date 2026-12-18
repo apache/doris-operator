@@ -15,7 +15,7 @@
 # specific language governing permissions and limitations
 # under the License.
 
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:

@@ -4,9 +4,9 @@ kind: CustomResourceDefinition
 metadata:
   annotations:
     controller-gen.kubebuilder.io/version: v0.16.4
-  name: dorisclusters.doris.selectdb.com
+  name: dorisclusters.doris.apache.org
 spec:
-  group: doris.selectdb.com
+  group: doris.apache.org
   names:
     kind: DorisCluster
     listKind: DorisClusterList

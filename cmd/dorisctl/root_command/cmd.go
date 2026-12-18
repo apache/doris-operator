@@ -20,6 +20,7 @@ import (
 	"io"
 
 	"github.com/apache/doris-operator/pkg/common/cmd/get"
+	"github.com/apache/doris-operator/pkg/common/cmd/migrateapi"
 	"github.com/apache/doris-operator/pkg/common/cmd/preflight"
 	"github.com/apache/doris-operator/pkg/common/cmd/templates"
 	cmdutil "github.com/apache/doris-operator/pkg/common/cmd/util"
@@ -52,6 +53,7 @@ func NewDorisctlCommand(out io.Writer) (*cobra.Command, error) {
 			Commands: []*cobra.Command{
 				get.NewCmdGet("dorisctl", &dc, out),
 				preflight.NewCommand(),
+				migrateapi.NewCommand(),
 			},
 		},
 	}

@@ -45,7 +45,7 @@ func TestAPIReasonNamesTimeoutsCancellationAndMissingCRDs(t *testing.T) {
 		{&url.Error{Op: "Get", URL: "https://api.example/api/v1/pods", Err: context.DeadlineExceeded}, "timed out"},
 		{fmt.Errorf("client rate limiter Wait returned an error: %w", context.DeadlineExceeded), "timed out"},
 		{context.Canceled, "canceled"},
-		{&meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "doris.selectdb.com", Kind: "DorisCluster"}, SearchedVersions: []string{"v1"}},
+		{&meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "doris.apache.org", Kind: "DorisCluster"}, SearchedVersions: []string{"v1"}},
 			"the API server does not serve this kind; install the matching Doris CRDs"},
 		{apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "p", errors.New("sensitive admission detail")), "Forbidden"},
 		{errors.New("dial tcp 127.0.0.1:6443: connection refused"), "transport or client error"},

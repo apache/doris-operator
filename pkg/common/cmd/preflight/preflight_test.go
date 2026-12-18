@@ -35,7 +35,7 @@ import (
 )
 
 func TestPreflightInitialRootPasswordConflict(t *testing.T) {
-	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: example, namespace: doris}
 spec:
@@ -72,7 +72,7 @@ func TestPreflightRenderIntegratedAndDisaggregatedInit(t *testing.T) {
 		name, yaml     string
 		wantComponents int
 	}{
-		{"integrated", `apiVersion: doris.selectdb.com/v1
+		{"integrated", `apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   name: integrated
@@ -236,7 +236,7 @@ func TestPreflightBENofile(t *testing.T) {
 // skipDefaultSystemInit sets SKIP_CHECK_ULIMIT=true, and the BE then starts
 // without checking the node, so a node below the requirements is advice.
 func TestPreflightNodeSettingsWithSkippedStartupChecks(t *testing.T) {
-	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:
@@ -360,7 +360,7 @@ func TestPreflightHelperNodeCgroup(t *testing.T) {
 
 func TestPreflightReportsWorkloadGroupHelperForNonRootCN(t *testing.T) {
 	ctx := context.Background()
-	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:
@@ -405,7 +405,7 @@ spec:
 func TestPreflightAdvisesWhenSystemInitializationRunsAsNonRoot(t *testing.T) {
 	ctx := context.Background()
 	for _, uid := range []string{"0", "10001"} {
-		m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+		m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:
@@ -455,7 +455,7 @@ spec:
 func TestPreflightBEShutdownSettings(t *testing.T) {
 	ctx := context.Background()
 	for _, manifest := range []string{
-		`apiVersion: doris.selectdb.com/v1
+		`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:
@@ -537,7 +537,7 @@ func TestManagementCSIConsumers(t *testing.T) {
 		name, manifest string
 		count          int
 	}{
-		{"integrated", `apiVersion: doris.selectdb.com/v1
+		{"integrated", `apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: warehouse, namespace: analytics}
 spec:

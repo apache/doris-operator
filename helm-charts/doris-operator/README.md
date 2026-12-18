@@ -46,6 +46,11 @@ This helm chart have resources about RBAC , deployment ...etc for doris-operator
   
 ### Controller selection and upgrades
 
+Before switching from `doris.selectdb.com/v1`, follow the
+[DorisCluster migration guide](../../doc/operation/doriscluster-api-migration.md).
+A normal Helm upgrade does not transfer existing resources to another API group.
+
+
 The chart enables both cluster controllers by default. For an Operator that only manages
 `DorisCluster`, use `--set dorisOperator.startDisaggregatedOperator=false`. This setting
 leaves existing CRDs in place. Check that no disaggregated clusters depend on this

@@ -52,7 +52,7 @@ func TestApplyServiceReturnsReadFailure(t *testing.T) {
 
 }
 func TestApplyDorisClusterReturnsConflict(t *testing.T) {
-	conflict := apierrors.NewConflict(schema.GroupResource{Group: "doris.selectdb.com", Resource: "dorisclusters"}, "doris", errors.New("injected conflict"))
+	conflict := apierrors.NewConflict(schema.GroupResource{Group: "doris.apache.org", Resource: "dorisclusters"}, "doris", errors.New("injected conflict"))
 	c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Patch: func(context.Context, client.WithWatch, client.Object, client.Patch, ...client.PatchOption) error {
 		return conflict
 	}}).Build()

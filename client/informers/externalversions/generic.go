@@ -57,7 +57,7 @@ func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource
 	case v1.SchemeGroupVersion.WithResource("dorisdisaggregatedclusters"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Disaggregated().V1().DorisDisaggregatedClusters().Informer()}, nil
 
-		// Group=doris.selectdb.com, Version=v1
+		// Group=doris.apache.org, Version=v1
 	case dorisv1.SchemeGroupVersion.WithResource("dorisclusters"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Doris().V1().DorisClusters().Informer()}, nil
 

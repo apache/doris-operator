@@ -4,7 +4,7 @@ The scaling of Doris on K8S should update the replicas field of DorisCluster res
 The Doris have installed into default namespace.
 Using the command `kubectl -n {namespace} get doriscluter` for getting the name of the deployed DorisCluster resource.
 ```shell
-kubectl -n default get doriscluster
+kubectl -n default get dorisclusters.doris.apache.org
 NAME                  FESTATUS    BESTATUS    CNSTATUS   BROKERSTATUS
 doriscluster-sample   available   available
 ```
@@ -25,7 +25,7 @@ doriscluster-sample-fe-0   1/1     Running   0              10d
 ```
 **modify fe replicas**
 ```shell
-kubectl -n default patch doriscluster doriscluster-sample --type merge --patch '{"spec":{"feSpec":{"replicas":3}}}'
+kubectl -n default patch dorisclusters.doris.apache.org doriscluster-sample --type merge --patch '{"spec":{"feSpec":{"replicas":3}}}'
 ```
 **check result**
 ```shell
@@ -43,7 +43,7 @@ doriscluster-sample-be-0   1/1     Running   0             3d2h
 ```
 **modify be replicas**
 ```shell
- kubectl -n default patch doriscluster doriscluster-sample --type merge --patch '{"spec":{"beSpec":{"replicas":3}}}'
+ kubectl -n default patch dorisclusters.doris.apache.org doriscluster-sample --type merge --patch '{"spec":{"beSpec":{"replicas":3}}}'
 ```
 **check result**
 ```shell

@@ -105,7 +105,7 @@ func TestOperatorValidationWebhook(t *testing.T) {
 				t.Fatal("expected an externally managed certificate mounted at WEBHOOK_CERT_DIR")
 			}
 			for i, hook := range hooks {
-				wantPath := []string{"/validate-doris-selectdb-com-v1-doriscluster", "/validate-disaggregated-cluster-doris-com-v1-dorisdisaggregatedcluster"}[i]
+				wantPath := []string{"/validate-doris-apache-org-v1-doriscluster", "/validate-disaggregated-cluster-doris-com-v1-dorisdisaggregatedcluster"}[i]
 				ref := hook.ClientConfig.Service
 				if ref == nil || service == nil || ref.Name != service.Name || ref.Namespace != service.Namespace ||
 					ref.Path == nil || *ref.Path != wantPath || string(hook.ClientConfig.CABundle) != "test-ca" {

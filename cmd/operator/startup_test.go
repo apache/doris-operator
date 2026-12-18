@@ -42,7 +42,7 @@ func TestEnabledClusterAPIs(t *testing.T) {
 	}
 	env := &envtest.Environment{
 		UseExistingCluster:    ptr.To(false),
-		CRDDirectoryPaths:     []string{crd("doris.apache.com_dorisclusters.yaml")},
+		CRDDirectoryPaths:     []string{crd("doris.apache.org_dorisclusters.yaml")},
 		ErrorIfCRDPathMissing: true,
 	}
 	cfg, err := env.Start()
@@ -109,7 +109,7 @@ func TestClusterAPIProbe(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			var lists atomic.Int32
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path != "/apis/doris.selectdb.com/v1/namespaces/test/dorisclusters" {
+				if r.URL.Path != "/apis/doris.apache.org/v1/namespaces/test/dorisclusters" {
 					t.Errorf("unexpected resource or scope %s", r.URL.Path)
 				}
 				w.Header().Set("Content-Type", "application/json")

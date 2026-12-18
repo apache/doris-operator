@@ -15,7 +15,7 @@ $ kubectl -n {namespace} get service
 ```
 During use, please replace {namespace} with the namespace specified during deployment. Take our default sample deployed Doris cluster as an example:
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -65,7 +65,7 @@ service:
 ```
 Taking the default configuration as a modification blueprint for example, we use `LoadBalancer` as the access mode of FE and BE on the cloud platform. The deployment configuration is as follows:
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -113,7 +113,7 @@ mysql -h ac48284932b044251bfac389b453118f-1412731848.us-east-1.elb.amazonaws.com
 ### NodePort Mode
 In a private network environment, to access internal services outside K8s, it is recommended to use the `NodePort` mode of K8s. Use the default configuration as a blueprint to configure the `NodePort` access mode in the private network as follows:
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:
@@ -170,7 +170,7 @@ $ mysql -h 10.16.10.8 -P 31545 -uroot
 In addition, you can specify the nodePort you need according to your own platform needs.
 The Kubernetes master will allocate a port from the given configuration range (general default: 30000-32767) and each Node will proxy to the Service from that port (the same port on each Node). Like the example above, a random port will be automatically generated if not specified.
 ```yaml
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:

@@ -17,7 +17,7 @@
 
 # This yaml describe using `storageclass` to provide persistentVolume for fe and be.
 # This yaml use default `storageclass` on kubernetes. when use specific storageclass please update then field of storageClassName.
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   labels:

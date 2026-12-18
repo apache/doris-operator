@@ -107,7 +107,7 @@ Service endpoints and certificate trust.
 
 ```sh
 kubectl create --dry-run=server -n doris -f - <<'YAML'
-apiVersion: doris.selectdb.com/v1
+apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata:
   generateName: check-validation-

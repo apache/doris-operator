@@ -31,7 +31,7 @@ type DorisV1Interface interface {
 	DorisClustersGetter
 }
 
-// DorisV1Client is used to interact with features provided by the doris.selectdb.com group.
+// DorisV1Client is used to interact with features provided by the doris.apache.org group.
 type DorisV1Client struct {
 	restClient rest.Interface
 }

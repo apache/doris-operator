@@ -370,7 +370,7 @@ func TestDisposableClaimsStayWithinTheirLimit(t *testing.T) {
 // keeps their order although the probes of the last component finish first.
 func TestComponentChecksRunInParallelAndKeepTheirOrder(t *testing.T) {
 	fastPolls(t)
-	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.selectdb.com/v1
+	m, err := decodeManifest(strings.NewReader(`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: test}
 spec:

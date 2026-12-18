@@ -43,7 +43,7 @@ func TestPreflightPodExtensions(t *testing.T) {
 		name, manifest string
 		count          int
 	}{
-		{"integrated", `apiVersion: doris.selectdb.com/v1
+		{"integrated", `apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: test, namespace: doris}
 spec:
@@ -124,7 +124,7 @@ func TestDefaultInitResourcesInAdmissionPod(t *testing.T) {
       limits: {memory: 128Mi}
 `
 	for _, manifest := range []string{
-		`apiVersion: doris.selectdb.com/v1
+		`apiVersion: doris.apache.org/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: doris}
 spec:

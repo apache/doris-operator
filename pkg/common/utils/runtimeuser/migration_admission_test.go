@@ -291,7 +291,7 @@ func TestMigrationCheckPodUsesTheFirstOrdinal(t *testing.T) {
 		t.Fatalf("pod %+v, template volumes %+v", pod.ObjectMeta, st.Spec.Template.Spec.Volumes)
 	}
 	// Before the StatefulSet exists, the cluster controls the Pod.
-	if ref := metav1.GetControllerOf(pod); ref == nil || ref.Kind != "DorisCluster" || ref.APIVersion != "doris.selectdb.com/v1" ||
+	if ref := metav1.GetControllerOf(pod); ref == nil || ref.Kind != "DorisCluster" || ref.APIVersion != "doris.apache.org/v1" ||
 		ref.Name != owner.Name || ref.UID != owner.UID || ref.BlockOwnerDeletion != nil {
 		t.Fatalf("owner references: %+v", pod.OwnerReferences)
 	}

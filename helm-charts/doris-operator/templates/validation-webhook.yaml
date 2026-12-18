@@ -46,9 +46,9 @@ webhooks:
       service:
         name: doris-operator-service
         namespace: {{ .Release.Namespace }}
-        path: /validate-doris-selectdb-com-v1-doriscluster
+        path: /validate-doris-apache-org-v1-doriscluster
     rules:
-      - apiGroups: [doris.selectdb.com]
+      - apiGroups: [doris.apache.org]
         apiVersions: [v1]
         operations: [CREATE, UPDATE]
         resources: [dorisclusters]
