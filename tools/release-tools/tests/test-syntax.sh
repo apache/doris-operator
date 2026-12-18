@@ -24,11 +24,9 @@ for script in "${TOOLS_ROOT}"/0*.sh "${TOOLS_ROOT}"/tests/run.sh "${TOOLS_ROOT}"
   [[ -x "$script" ]] || fail "script is not executable: $script"
 done
 
-bash -n \
-  "${TOOLS_ROOT}"/release.env \
-  "${TOOLS_ROOT}"/0*.sh \
-  "${TOOLS_ROOT}"/lib/*.sh \
-  "${TOOLS_ROOT}"/tests/*.sh
+for script in "${TOOLS_ROOT}"/release.env "${TOOLS_ROOT}"/0*.sh "${TOOLS_ROOT}"/lib/*.sh "${TOOLS_ROOT}"/tests/*.sh; do
+  bash -n "$script"
+done
 
 readme="${TOOLS_ROOT}/README.md"
 for text in \
@@ -36,6 +34,8 @@ for text in \
   './02-package-sign-upload.sh' \
   './03-vote-mail.sh' \
   './04-release-complete.sh' \
+  './05-publish-images.sh' \
+  './06-package-charts.sh' \
   '--mail-only' \
   '--github-only' \
   '--verify-tag' \
@@ -52,6 +52,6 @@ for text in \
   assert_file_contains "$readme" "$text"
 done
 
-assert_file_not_contains "$readme" 'initial `26.0.0` dev directory'
+assert_file_not_contains "$readme" "initial \`26.0.0\` dev directory"
 
 pass

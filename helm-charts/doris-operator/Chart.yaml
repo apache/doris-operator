@@ -20,7 +20,7 @@ name: doris-operator
 description: > 
   Doris Operator for creating, configuring and managing Doris clusters (dcr) and Doris disaggregated clusters (ddc).
 
-icon: https://charts.selectdb.com/images/doris.jpg
+icon: https://doris.apache.org/images/doris-logo-512.png
 
 # A chart can be either an 'application' or a 'library' chart.
 #
@@ -33,8 +33,8 @@ icon: https://charts.selectdb.com/images/doris.jpg
 type: application
 
 maintainers:
-  - name: Dechao Hu
-    email: hudechao@selectdb.com
+  - name: Apache Doris
+    email: dev@doris.apache.org
 
 # This is the chart version. This version number should be incremented each time you make changes
 # to the chart and its templates, including the app version.

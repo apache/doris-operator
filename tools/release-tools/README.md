@@ -19,17 +19,27 @@ under the License.
 
 # Doris Operator release tools
 
-These scripts package, sign, and publish Apache Doris Operator source releases.
-They publish source artifacts only, turn the released Git tag into a GitHub
-release, and generate vote and announcement email drafts. They do not create
-Git tags or send email.
+All publishing steps are manual. Pushing a tag starts no release jobs.
+Steps 01–04 handle source archives, source signatures and checksums, SVN,
+GitHub releases and email drafts. Step 05 builds and pushes container images
+on request. Step 06 prepares local Helm packages and the website index.
+PR Checks still run on pull requests and pushes to master.
 
 ## Prerequisites
 
-Install `git`, `gpg`, `svn`, `svnmucc`, `sha512sum`, `curl`, `gzip`, and `gh`.
+For source releases install `git`, `gpg`, `svn`, `svnmucc`, `sha512sum`, `curl`, `gzip`, and `gh`.
 The selected Git tag must already exist locally and on the remote configured by
 `GIT_REMOTE`. `gh` must be authenticated for `GITHUB_REPO` (`gh auth login`, or
-export `GH_TOKEN`); it is used only by step 4.
+export `GH_TOKEN`). Only step 04 uses it.
+
+The default remote is `https://github.com/apache/doris-operator.git`.
+Use `DORIS_RELEASE_REMOTE` to specify a local name for that upstream if needed.
+Steps 01–04 read the configured version or the `DORIS_RELEASE_TAG` override.
+Steps 05 and 06 always take an explicit tag as the first argument. They compare
+the local and upstream tag commits and use a temporary export of that commit.
+The checked-out branch and any uncommitted changes stay out of the build.
+Use a final numeric tag such as `26.0.1`. Older tags retain their original
+Dockerfiles and chart metadata.
 
 Edit `release.env` before each release. In particular, verify:
 
@@ -171,6 +181,84 @@ To regenerate only the announcement drafts:
 `--github-only` skips packaging, GPG, checksums, SVN, and the mail drafts.
 `--mail-only` skips Git, packaging, GPG, checksums, SVN, and GitHub.
 
+### 5. Publish the Operator and debug images
+
+Use a Docker Buildx builder configured for Linux amd64 and arm64. Log in to
+Docker Hub with an account authorized to push to `apache/doris`. Confirm who
+owns each tag and check for an existing image before pushing. A second push
+can overwrite a published tag. Use the preview to verify the source commit.
+
+```bash
+# Set TAG to the approved release tag in your shell.
+./05-publish-images.sh "$TAG"                # Preview only
+./05-publish-images.sh "$TAG" --push         # Confirm and publish versioned images
+```
+
+For a release that should also advance both moving tags, use
+`./05-publish-images.sh "$TAG" --push --latest` **instead of** the second command.
+The versioned tags are `apache/doris:operator-<tag>` and `apache/doris:debug-<tag>`.
+The optional moving tags are `operator-latest` and `debug-latest`. The shared
+`apache/doris:latest` tag is never used. The script runs the builds sequentially.
+If the second build fails, inspect the registry before retrying. Check each
+manifest with `docker buildx imagetools inspect` and record its digest.
+Describe the images as convenience builds and link to the approved source
+in the release notes and Docker Hub description.
+
+### 6. Prepare local Helm packages and the website index
+
+Install Helm, Git, tar and sha512sum. Supply the public HTTPS directory in
+which the release manager plans to put the archives. Use stable, anonymous
+download URLs without credentials or expiring query strings. The website
+URL that users pass to `helm repo add` can be on a different host.
+
+```bash
+# Set TAG, the public package directory and a current website checkout.
+BASE="https://downloads.example.org/doris-operator/$TAG"
+WEBSITE=/path/to/doris-website
+INDEX="$WEBSITE/static/charts/index.yaml"
+
+# Choose ONE command. Only use --initial when creating a new repository.
+./06-package-charts.sh "$TAG" --url "$BASE" --initial --sign
+./06-package-charts.sh "$TAG" --url "$BASE" --merge "$INDEX" --sign
+```
+
+The example domain and website path are placeholders. Use the latest approved
+website index for updates. The historical `index.yaml` at the root of the
+Operator repository is stale. Do not merge it or a third-party repository
+wholesale. Merging preserves older URLs, so keep old archives reachable or
+verify their digests and update the URLs separately when moving storage.
+
+Output defaults to `bin/release/<tag>/helm/` under the Operator checkout.
+Use `--output-dir DIR` to select a new directory. The script refuses to
+overwrite existing output. It lints, packages and renders `doris`,
+`doris-operator`, `doris-disaggregated` and `doris-foundationdb`. Each wrapper
+chart uses the release version. Database and bundled dependency versions
+remain unchanged. The packaged Operator defaults to `apache/doris:operator-<tag>`.
+The checked-in development values are left intact.
+
+Each package has a SHA-512 sidecar. Use `--sign` with the configured GPG
+fingerprint to produce and verify detached `.asc` files. Omit it for a local
+rehearsal. Helm's own provenance files use a different format. Keep the exact
+reviewed archives and matching index together, since repackaging can change
+timestamps and digests.
+
+1. Review the package contents, licenses and bundled third-party dependencies.
+   Include any official release packages in the applicable vote, signing and
+   [ASF distribution process](https://infra.apache.org/release-distribution).
+   The source SVN scripts only upload the source archive and its sidecars.
+2. After approval, upload the archives and sidecars manually to the chosen
+   host. Check all four URLs against the local checksums from a clean client.
+   A successful HTTP status alone can conceal an HTML error page.
+3. Review the index diff against the current website branch. If another release
+   landed, merge the latest index with the **same** archives using
+   `helm repo index "$OUTPUT" --url "$BASE" --merge "$INDEX"`.
+   Submit only the reviewed index to the website, for example at
+   `static/charts/index.yaml`. Neither script writes to the website checkout.
+4. Once deployed, run `helm repo add doris "$DORIS_HELM_REPO"`,
+   `helm repo update doris`, and `helm pull doris/doris-operator --version "$TAG"`.
+   Test a previous version too. If validation fails, restore the previous website
+   index and retain all files referenced by it.
+
 ## Safety boundaries
 
 - No script creates, updates, or pushes a Git tag; the GitHub release is
@@ -187,9 +275,9 @@ To regenerate only the announcement drafts:
 
 ## Tests
 
-The suite uses temporary Git repositories and fake GPG/SVN commands. It does
-not modify a real keyring, remote Git repository, SVN repository, or mail
-system.
+The suite requires Helm. It uses temporary Git repositories, real Helm packaging
+and fake Docker, GPG, GitHub and SVN commands. It does not publish artifacts,
+modify a real keyring or send messages.
 
 ```bash
 ./tests/run.sh
