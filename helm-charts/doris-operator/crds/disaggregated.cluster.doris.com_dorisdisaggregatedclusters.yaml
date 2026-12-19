@@ -3864,9 +3864,14 @@ spec:
                       format: int32
                       type: integer
                     logNotStore:
-                      description: if config true, the log will mount a pvc to store
-                        logs. the pvc size is definitely 200Gi, as the log recycling
-                        system will regular recycling.
+                      description: |-
+                        LogNotStore, when true, skips the claim that the log directory would
+                        get from persistentVolume or from a persistentVolumes entry without
+                        mountPaths. Logs are then lost when the container restarts. An entry
+                        that lists the log directory in mountPaths still applies. A log claim
+                        requests the storage in its persistentVolumeClaimSpec; there is no
+                        fixed size. Without persistentVolume and persistentVolumes, logs use
+                        an emptyDir volume.
                       type: boolean
                     nodeSelector:
                       additionalProperties:
@@ -3885,9 +3890,9 @@ spec:
                             It only takes effect in the first configuration and cannot be added or modified later.
                           type: object
                         logNotStore:
-                          description: if config true, the log will mount a pvc to
-                            store logs. the pvc size is definitely 200Gi, as the log
-                            recycling system will regular recycling.
+                          description: |-
+                            LogNotStore has the same effect as logNotStore in the component spec.
+                            Set it there instead.
                           type: boolean
                         mountPaths:
                           description: |-
@@ -4117,9 +4122,9 @@ spec:
                               It only takes effect in the first configuration and cannot be added or modified later.
                             type: object
                           logNotStore:
-                            description: if config true, the log will mount a pvc
-                              to store logs. the pvc size is definitely 200Gi, as
-                              the log recycling system will regular recycling.
+                            description: |-
+                              LogNotStore has the same effect as logNotStore in the component spec.
+                              Set it there instead.
                             type: boolean
                           mountPaths:
                             description: |-
@@ -7922,9 +7927,14 @@ spec:
                     format: int32
                     type: integer
                   logNotStore:
-                    description: if config true, the log will mount a pvc to store
-                      logs. the pvc size is definitely 200Gi, as the log recycling
-                      system will regular recycling.
+                    description: |-
+                      LogNotStore, when true, skips the claim that the log directory would
+                      get from persistentVolume or from a persistentVolumes entry without
+                      mountPaths. Logs are then lost when the container restarts. An entry
+                      that lists the log directory in mountPaths still applies. A log claim
+                      requests the storage in its persistentVolumeClaimSpec; there is no
+                      fixed size. Without persistentVolume and persistentVolumes, logs use
+                      an emptyDir volume.
                     type: boolean
                   nodeSelector:
                     additionalProperties:
@@ -7943,9 +7953,9 @@ spec:
                           It only takes effect in the first configuration and cannot be added or modified later.
                         type: object
                       logNotStore:
-                        description: if config true, the log will mount a pvc to store
-                          logs. the pvc size is definitely 200Gi, as the log recycling
-                          system will regular recycling.
+                        description: |-
+                          LogNotStore has the same effect as logNotStore in the component spec.
+                          Set it there instead.
                         type: boolean
                       mountPaths:
                         description: |-
@@ -8171,9 +8181,9 @@ spec:
                             It only takes effect in the first configuration and cannot be added or modified later.
                           type: object
                         logNotStore:
-                          description: if config true, the log will mount a pvc to
-                            store logs. the pvc size is definitely 200Gi, as the log
-                            recycling system will regular recycling.
+                          description: |-
+                            LogNotStore has the same effect as logNotStore in the component spec.
+                            Set it there instead.
                           type: boolean
                         mountPaths:
                           description: |-
@@ -11981,9 +11991,14 @@ spec:
                     format: int32
                     type: integer
                   logNotStore:
-                    description: if config true, the log will mount a pvc to store
-                      logs. the pvc size is definitely 200Gi, as the log recycling
-                      system will regular recycling.
+                    description: |-
+                      LogNotStore, when true, skips the claim that the log directory would
+                      get from persistentVolume or from a persistentVolumes entry without
+                      mountPaths. Logs are then lost when the container restarts. An entry
+                      that lists the log directory in mountPaths still applies. A log claim
+                      requests the storage in its persistentVolumeClaimSpec; there is no
+                      fixed size. Without persistentVolume and persistentVolumes, logs use
+                      an emptyDir volume.
                     type: boolean
                   nodeSelector:
                     additionalProperties:
@@ -12002,9 +12017,9 @@ spec:
                           It only takes effect in the first configuration and cannot be added or modified later.
                         type: object
                       logNotStore:
-                        description: if config true, the log will mount a pvc to store
-                          logs. the pvc size is definitely 200Gi, as the log recycling
-                          system will regular recycling.
+                        description: |-
+                          LogNotStore has the same effect as logNotStore in the component spec.
+                          Set it there instead.
                         type: boolean
                       mountPaths:
                         description: |-
@@ -12230,9 +12245,9 @@ spec:
                             It only takes effect in the first configuration and cannot be added or modified later.
                           type: object
                         logNotStore:
-                          description: if config true, the log will mount a pvc to
-                            store logs. the pvc size is definitely 200Gi, as the log
-                            recycling system will regular recycling.
+                          description: |-
+                            LogNotStore has the same effect as logNotStore in the component spec.
+                            Set it there instead.
                           type: boolean
                         mountPaths:
                           description: |-
