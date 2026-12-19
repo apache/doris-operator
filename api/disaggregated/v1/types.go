@@ -236,7 +236,13 @@ type CommonSpec struct {
 	//+deprecated please use persistentVolumes
 	PersistentVolume *PersistentVolume `json:"persistentVolume,omitempty"`
 
-	//if config true, the log will mount a pvc to store logs. the pvc size is definitely 200Gi, as the log recycling system will regular recycling.
+	// LogNotStore, when true, skips the claim that the log directory would
+	// get from persistentVolume or from a persistentVolumes entry without
+	// mountPaths. Logs are then lost when the container restarts. An entry
+	// that lists the log directory in mountPaths still applies. A log claim
+	// requests the storage in its persistentVolumeClaimSpec; there is no
+	// fixed size. Without persistentVolume and persistentVolumes, logs use
+	// an emptyDir volume.
 	LogNotStore bool `json:"logNotStore,omitempty"`
 
 	//volume template for mountPath
@@ -312,7 +318,8 @@ type PersistentVolume struct {
 	// if mountPaths have duplicated path in cache_file_path, operator will only create one pvc.
 	MountPaths []string `json:"mountPaths,omitempty"`
 
-	//if config true, the log will mount a pvc to store logs. the pvc size is definitely 200Gi, as the log recycling system will regular recycling.
+	// LogNotStore has the same effect as logNotStore in the component spec.
+	// Set it there instead.
 	//+deprecated
 	LogNotStore bool `json:"logNotStore,omitempty"`
 
