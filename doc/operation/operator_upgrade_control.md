@@ -28,3 +28,5 @@ their `--namespace` watch scopes do not overlap:
 
 Overlapping watch scopes with different leader election IDs are unsafe because
 both operators can reconcile the same resources.
+
+For the lease timing, see [Operator leader election](operator_leader_election.md).

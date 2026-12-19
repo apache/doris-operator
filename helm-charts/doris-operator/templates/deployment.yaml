@@ -81,6 +81,17 @@ spec:
             - /dorisoperator
           args:
             - --leader-elect
+            {{- with .Values.dorisOperator.leaderElection }}
+            {{- if .leaseDuration }}
+            - {{ printf "--leader-election-lease-duration=%v" .leaseDuration | quote }}
+            {{- end }}
+            {{- if .renewDeadline }}
+            - {{ printf "--leader-election-renew-deadline=%v" .renewDeadline | quote }}
+            {{- end }}
+            {{- if .retryPeriod }}
+            - {{ printf "--leader-election-retry-period=%v" .retryPeriod | quote }}
+            {{- end }}
+            {{- end }}
           image: {{ .Values.dorisOperator.image.repository }}:{{ .Values.dorisOperator.image.tag }}
           imagePullPolicy: {{ include "operator.image.pullPolicy" . }}
           name: dorisoperator
@@ -154,7 +165,8 @@ spec:
         {{- end }}
       {{- end }}
       serviceAccountName: {{ template  "operator.serviceAccountName" . }}
-      terminationGracePeriodSeconds: 10
+      # Covers the manager's 30s graceful shutdown and the leader lease release after it.
+      terminationGracePeriodSeconds: 40
       {{- if .Values.dorisOperator.nodeSelector }}
       nodeSelector:
         {{- toYaml .Values.dorisOperator.nodeSelector | nindent 8 }}

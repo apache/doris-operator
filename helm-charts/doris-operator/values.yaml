@@ -33,6 +33,13 @@ dorisOperator:
   #   operatorSecretProviderClass: warehouse-login
   # Set to false only when this Operator does not manage DorisDisaggregatedCluster resources.
   startDisaggregatedOperator: true
+  # Leader lease timing, passed as the --leader-election-* flags. An empty value keeps the
+  # Operator default: leaseDuration 90s, renewDeadline 50s, retryPeriod 5s. Values are Go
+  # durations such as "2m". See doc/operation/operator_leader_election.md before changing them.
+  leaderElection:
+    leaseDuration: ""
+    renewDeadline: ""
+    retryPeriod: ""
   # the namespace of doris operator deployed, is not provided be set in values.yaml, please use the helm command specify, example "helm install -n doris"
   image:
     repository: apache/doris

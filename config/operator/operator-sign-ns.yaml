@@ -387,4 +387,5 @@ spec:
               cpu: "1"
               memory: 2Gi
       serviceAccountName: doris-operator
-      terminationGracePeriodSeconds: 10
+      # Covers the manager's 30s graceful shutdown and the leader lease release after it.
+      terminationGracePeriodSeconds: 40
