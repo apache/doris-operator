@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	"os"
 	"time"
 
@@ -70,10 +71,11 @@ var (
 // +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
 type DisaggregatedClusterReconciler struct {
 	client.Client
-	Recorder record.EventRecorder
-	Scheme   *runtime.Scheme
-	Scs      map[string]sc.DisaggregatedSubController
-	held     heldStates
+	Recorder   record.EventRecorder
+	Scheme     *runtime.Scheme
+	Scs        map[string]sc.DisaggregatedSubController
+	held       heldStates
+	elasticity *scaling.Engine
 }
 
 func (dc *DisaggregatedClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
@@ -104,7 +106,17 @@ func (dc *DisaggregatedClusterReconciler) Init(mgr ctrl.Manager, options *Option
 }
 
 func (dc *DisaggregatedClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	for _, sub := range dc.Scs {
+		if executor, ok := sub.(scaling.Executor); ok {
+			var err error
+			dc.elasticity, err = scaling.New(mgr, executor, dc.Recorder)
+			if err != nil {
+				return err
+			}
+		}
+	}
 	builder := dc.resourceBuilder(ctrl.NewControllerManagedBy(mgr))
+	builder = dc.elasticity.Watch(builder, true)
 	builder = dc.watchPodBuilder(builder)
 	builder = dc.watchFDBConfigMapBuilder(builder)
 	return builder.Complete(dc)
@@ -252,7 +264,23 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		return dc.stop(ctx, &ddc, []componentResult{{err: runtimeConfigError(err)}})
 	}
 
+	active, err := dc.elasticity.Sync(ctx, &ddc)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
 	hv := hash.HashObject(ddc.Spec)
+	// Use effective counts for reconciliation, upgrade gates, PVCs and status.
+	// Restore the user values before any ordinary parent update.
+	declared := map[string]*int32{}
+	if active {
+		for i := range ddc.Spec.ComputeGroups {
+			g := &ddc.Spec.ComputeGroups[i]
+			if s := scaling.Find(ddc.Status.Elasticity, "cg/"+g.UniqueId); s != nil && s.CommittedReplicas > 0 {
+				declared[g.UniqueId] = g.Replicas
+				g.Replicas = scaling.Effective(ddc.Status.Elasticity, s.Key, g.Replicas)
+			}
+		}
+	}
 
 	var res ctrl.Result
 	var msg string
@@ -289,6 +317,12 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 	}
 
 	dc.reorganizeStatus(&ddc, reconciled)
+	for i := range ddc.Spec.ComputeGroups {
+		g := &ddc.Spec.ComputeGroups[i]
+		if replicas, ok := declared[g.UniqueId]; ok {
+			g.Replicas = replicas
+		}
+	}
 	disRes, disErr := dc.updateObjectORStatus(ctx, &ddc, hv)
 	if disErr != nil {
 		msg = msg + disErr.Error()
@@ -304,6 +338,9 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		return res, errors.New(msg)
 	}
 	res = requeueSoonest(res, heldRequeue)
+	if active {
+		res = requeueSoonest(res, scaling.Poll)
+	}
 	// A namespace-scoped cache cannot watch external ConfigMaps. Revisit
 	// cross-namespace FDB references even while healthy so connection changes
 	// propagate without requiring list/watch permissions outside our scope.
@@ -477,6 +514,9 @@ func (dc *DisaggregatedClusterReconciler) updateObjectORStatus(ctx context.Conte
 	if preHv != postHv {
 		var eddc dv1.DorisDisaggregatedCluster
 		if err := dc.Get(ctx, types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.Name}, &eddc); err == nil || !apierrors.IsNotFound(err) {
+			if eddc.UID != ddc.UID || eddc.Generation != ddc.Generation {
+				return ctrl.Result{Requeue: true}, nil
+			}
 			if eddc.ResourceVersion != "" {
 				ddc.ResourceVersion = eddc.ResourceVersion
 			}
@@ -555,7 +595,9 @@ func (dc *DisaggregatedClusterReconciler) updateDorisDisaggregatedClusterStatus(
 		if eddc.UID != ddc.UID || eddc.Generation != ddc.Generation {
 			return nil
 		}
+		elasticity := eddc.Status.Elasticity
 		ddc.Status.DeepCopyInto(&eddc.Status)
+		eddc.Status.Elasticity = elasticity
 		return dc.Status().Update(ctx, &eddc)
 	}); err != nil {
 		klog.Errorf("updateDorisDisaggregatedClusterStatus update status failed err: %s", err.Error())

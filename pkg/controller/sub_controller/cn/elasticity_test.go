@@ -1,0 +1,200 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package cn
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/jmoiron/sqlx"
+	"strings"
+	"testing"
+
+	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/mysql"
+	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
+	app "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+func TestCNMembershipExcludesOrdinaryBE(t *testing.T) {
+	p := &scaling.Pool{Status: &api.PoolStatus{Key: "cn"}, STS: &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-cn"}, Spec: app.StatefulSetSpec{ServiceName: "d-cn-internal", Replicas: ptr.To(int32(1))}}, Pods: map[string]*core.Pod{"d-cn-0": {ObjectMeta: metav1.ObjectMeta{Name: "d-cn-0", Namespace: "ns"}}}}
+	valid := mysql.Backend{BackendID: "10", Host: "d-cn-0.d-cn-internal.ns.svc.cluster.local", NodeRole: "computation", Alive: true, HeartbeatPort: 9050, LastHeartbeat: ptr.To("2026-12-17 01:00:00"), Status: `{"isQueryDisabled":false,"isLoadDisabled":false,"currentFragmentNum":0}`}
+	be := valid
+	be.BackendID = "9"
+	be.Host = "d-be-0.d-be-internal.ns.svc.cluster.local"
+	view, err := readView(p, []*mysql.Backend{&be, &valid}, false)
+	if err != nil || view.last != &valid {
+		t.Fatal(view, err)
+	}
+	for _, change := range []func(*mysql.Backend){
+		func(b *mysql.Backend) { b.NodeRole = "mix" },
+		func(b *mysql.Backend) { b.NodeRole = "" },
+		func(b *mysql.Backend) { b.TabletNum = 1 },
+		func(b *mysql.Backend) { b.Host = "d-cn-0.d-cn-internal.other.svc.cluster.local" },
+		func(b *mysql.Backend) { b.Alive = false },
+		func(b *mysql.Backend) { b.Status = "{}" },
+		func(b *mysql.Backend) { b.SystemDecommissioned = true },
+	} {
+		bad := valid
+		change(&bad)
+		if _, err := readView(p, []*mysql.Backend{&be, &bad}, false); err == nil {
+			t.Fatalf("unsafe CN accepted: %+v", bad)
+		}
+	}
+	p.Status.Action = &api.Action{BackendID: "10", Endpoint: scaling.Endpoint(&valid), RetainedHash: view.retained}
+	if _, err := readView(p, []*mysql.Backend{&be}, true); err != nil {
+		t.Fatal(err)
+	}
+	be.BackendID = "99"
+	if _, err := readView(p, []*mysql.Backend{&be}, true); err == nil {
+		t.Fatal("ordinary BE replacement went unnoticed")
+	}
+}
+
+func TestShrinkCheckSurvivesEndOfInspection(t *testing.T) {
+	raw, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}
+	mock.ExpectQuery("ADMIN SHOW FRONTEND CONFIG LIKE 'drop_backend_after_decommission'").WillReturnRows(sqlmock.NewRows([]string{"Value"}).AddRow("false"))
+	mock.ExpectClose()
+	check := shrinkCheck(context.Background(), &scaling.Pool{}, db)
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := check(); err == nil || !strings.Contains(err.Error(), "drop_backend_after_decommission=true") {
+		t.Fatalf("missing preflight result: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A saved Disabling or Restoring stage must not depend on its first
+// statement. It can fail, for example without NODE privilege, or never run.
+func TestSchedulingChangeIsSentAgainUntilAnFEShowsIt(t *testing.T) {
+	ctx := context.Background()
+	s := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{scheme.AddToScheme, v1.AddToScheme} {
+		if err := add(s); err != nil {
+			t.Fatal(err)
+		}
+	}
+	owner := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "ns", UID: "cluster"}}
+	st := &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-cn", Namespace: "ns", UID: "workload"}, Spec: app.StatefulSetSpec{Replicas: ptr.To(int32(2))}}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "d-cn-1", Namespace: "ns", UID: "pod"}}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(owner, st, pod).Build()
+	// Guard compares resource versions with this snapshot.
+	for _, o := range []client.Object{owner, st, pod} {
+		if err := c.Get(ctx, client.ObjectKeyFromObject(o), o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	view := func(disabled bool) cnView {
+		return cnView{last: &mysql.Backend{BackendID: "10", Status: fmt.Sprintf(`{"isQueryDisabled":%t,"isLoadDisabled":%t,"currentFragmentNum":0}`, disabled, disabled)}}
+	}
+	// The master view comes first.
+	none, all, masterOnly := []cnView{view(false), view(false)}, []cnView{view(true), view(true)}, []cnView{view(true), view(false)}
+	modify := func(disabled bool) string {
+		return fmt.Sprintf(`ALTER SYSTEM MODIFY BACKEND "10" SET ("disable_query"="%t","disable_load"="%t")`, disabled, disabled)
+	}
+	const config = "ADMIN SHOW FRONTEND CONFIG LIKE 'drop_backend_after_decommission'"
+	denied := errors.New("Error 1227 (42000): errCode = 2, detailMessage = Access denied; you need (at least one of) the NODE privilege(s) for this operation")
+	for _, tc := range []struct {
+		name     string
+		stage    string
+		approved bool
+		views    []cnView
+		sql      func(sqlmock.Sqlmock)
+		err      string
+		next     string
+		saves    int
+	}{
+		{name: "failed disable is sent again", stage: "Disabling", approved: true, views: none, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectQuery(config).WillReturnRows(sqlmock.NewRows([]string{"Value"}).AddRow("true"))
+			m.ExpectExec(modify(true)).WillReturnError(denied)
+		}, err: "NODE privilege", next: "Disabling"},
+		{name: "disable succeeds after the privilege returns", stage: "Disabling", approved: true, views: none, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectQuery(config).WillReturnRows(sqlmock.NewRows([]string{"Value"}).AddRow("true"))
+			m.ExpectExec(modify(true)).WillReturnResult(sqlmock.NewResult(0, 0))
+		}, next: "Disabling"},
+		{name: "prerequisite is checked before sending again", stage: "Disabling", approved: true, views: none, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectQuery(config).WillReturnRows(sqlmock.NewRows([]string{"Value"}).AddRow("false"))
+		}, err: "drop_backend_after_decommission=true", next: "Disabling"},
+		{name: "partial disable waits for the other FEs", stage: "Disabling", approved: true, views: masterOnly, err: "waiting for disabled CN scheduling on all FEs", next: "Disabling"},
+		{name: "Paused cancels a disable that never took effect", stage: "Disabling", views: none, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectExec(modify(false)).WillReturnError(denied)
+		}, err: "NODE privilege", next: "Restoring", saves: 1},
+		{name: "Paused cancels a partial disable", stage: "Disabling", views: masterOnly, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectExec(modify(false)).WillReturnResult(sqlmock.NewResult(0, 0))
+		}, next: "Restoring", saves: 1},
+		{name: "failed restore is sent again", stage: "Restoring", views: all, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectExec(modify(false)).WillReturnError(denied)
+		}, err: "NODE privilege", next: "Restoring"},
+		{name: "partial restore waits for the other FEs", stage: "Restoring", views: []cnView{view(false), view(true)}, next: "Restoring"},
+		{name: "restore on every FE cancels", stage: "Restoring", views: none},
+		{name: "a later change by someone else is not overridden", stage: "WaitingForDrain", approved: true, views: none, err: "CN scheduling flags changed", next: "WaitingForDrain"},
+		{name: "Paused restores after the disable", stage: "WaitingForDrain", views: all, sql: func(m sqlmock.Sqlmock) {
+			m.ExpectExec(modify(false)).WillReturnResult(sqlmock.NewResult(0, 0))
+		}, next: "Restoring", saves: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer raw.Close()
+			if tc.sql != nil {
+				tc.sql(mock)
+			}
+			saves := 0
+			p := &scaling.Pool{Client: c, Owner: owner.DeepCopy(), STS: st.DeepCopy(), Pods: map[string]*core.Pod{pod.Name: pod.DeepCopy()},
+				Status: &api.PoolStatus{Key: "cn", Phase: tc.stage, Action: &api.Action{ID: "a", From: 2, To: 1, Ordinal: 1, Stage: tc.stage, BackendID: "10"}},
+				Save:   func(context.Context) error { saves++; return nil }}
+			err = advance(ctx, p, &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}, tc.views, tc.approved)
+			if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
+				t.Fatalf("error %v, want %q", err, tc.err)
+			}
+			if err := mock.ExpectationsWereMet(); err != nil {
+				t.Fatal(err)
+			}
+			if saves != tc.saves {
+				t.Fatalf("%d saves, want %d", saves, tc.saves)
+			}
+			if tc.next == "" {
+				if p.Status.Action != nil || p.Status.Phase != "Cancelled" {
+					t.Fatalf("not cancelled: %+v", p.Status)
+				}
+				return
+			}
+			if p.Status.Action == nil || p.Status.Action.Stage != tc.next || p.Status.Phase != tc.next {
+				t.Fatalf("stage %+v, want %s", p.Status, tc.next)
+			}
+		})
+	}
+}

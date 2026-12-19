@@ -25,6 +25,7 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"slices"
 	"time"
 
 	"github.com/go-sql-driver/mysql"
@@ -180,6 +181,34 @@ func (db *DB) ShowBackends() ([]*Backend, error) {
 	var bes []*Backend
 	err := db.USelect(&bes, "show backends")
 	return bes, err
+}
+
+// ShowScaleBackends rejects unsupported FE schemas. In particular, a missing
+// TabletNum column must never be decoded as proof that a CN holds no tablets.
+func (db *DB) ShowScaleBackends() ([]*Backend, error) {
+	rows, err := db.DB.Unsafe().Queryx("SHOW BACKENDS")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, err
+	}
+	for _, key := range []string{"BackendId", "Host", "HeartbeatPort", "LastHeartbeat", "Alive", "SystemDecommissioned", "TabletNum", "Status", "NodeRole"} {
+		if !slices.Contains(columns, key) {
+			return nil, fmt.Errorf("SHOW BACKENDS is missing %s", key)
+		}
+	}
+	var backends []*Backend
+	for rows.Next() {
+		var be Backend
+		if err := rows.StructScan(&be); err != nil {
+			return nil, err
+		}
+		backends = append(backends, &be)
+	}
+	return backends, rows.Err()
 }
 
 func (db *DB) DecommissionBE(nodes []*Backend) error {

@@ -19,8 +19,9 @@
 package externalversions
 
 import (
-	"fmt"
+	fmt "fmt"
 
+	v1alpha1 "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	v1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	schema "k8s.io/apimachinery/pkg/runtime/schema"
@@ -53,7 +54,11 @@ func (f *genericInformer) Lister() cache.GenericLister {
 // TODO extend this to unknown resources with a client pool
 func (f *sharedInformerFactory) ForResource(resource schema.GroupVersionResource) (GenericInformer, error) {
 	switch resource {
-	// Group=disaggregated.cluster.doris.com, Version=v1
+	// Group=autoscaling, Version=v1alpha1
+	case v1alpha1.SchemeGroupVersion.WithResource("dorisscaletargets"):
+		return &genericInformer{resource: resource.GroupResource(), informer: f.Autoscaling().V1alpha1().DorisScaleTargets().Informer()}, nil
+
+		// Group=disaggregated.cluster.doris.com, Version=v1
 	case v1.SchemeGroupVersion.WithResource("dorisdisaggregatedclusters"):
 		return &genericInformer{resource: resource.GroupResource(), informer: f.Disaggregated().V1().DorisDisaggregatedClusters().Informer()}, nil
 

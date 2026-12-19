@@ -442,6 +442,8 @@ beSpec:
   serviceAccount: ""
 
 cnSpec:
+  # Optional elasticity policy. Disable autoScalingPolicy first. See doc/operation/elasticity.md.
+  # elasticity: {mode: Observe, minReplicas: 1, maxReplicas: 3, metrics: [...]}
   # User init containers run after the Operator's initialization steps.
   # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
   initContainers: []

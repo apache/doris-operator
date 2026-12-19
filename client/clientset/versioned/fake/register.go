@@ -19,6 +19,7 @@
 package fake
 
 import (
+	autoscalingv1alpha1 "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	disaggregatedv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -32,6 +33,7 @@ var scheme = runtime.NewScheme()
 var codecs = serializer.NewCodecFactory(scheme)
 
 var localSchemeBuilder = runtime.SchemeBuilder{
+	autoscalingv1alpha1.AddToScheme,
 	disaggregatedv1.AddToScheme,
 	dorisv1.AddToScheme,
 }

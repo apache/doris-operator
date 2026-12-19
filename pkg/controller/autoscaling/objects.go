@@ -1,0 +1,394 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package autoscaling
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+
+	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	app "k8s.io/api/apps/v1"
+	v2 "k8s.io/api/autoscaling/v2"
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+)
+
+const (
+	Marker           = "autoscaling.doris.apache.org/managed-pool"
+	policyAnnotation = "autoscaling.doris.apache.org/policy"
+	targetUID        = "autoscaling.doris.apache.org/target-uid"
+	decommission     = "doris.disaggregated.cluster/decommission-action"
+	graceful         = "doris.disaggregated.cluster/graceful-action"
+)
+
+func Digest(value any) string {
+	data, _ := json.Marshal(value)
+	return fmt.Sprintf("%x", sha256.Sum256(data))
+}
+
+func (p *Pool) identity() string { return string(p.Owner.GetUID()) + "/" + p.Status.Key }
+func (p *Pool) childKey() client.ObjectKey {
+	return client.ObjectKey{Namespace: p.Owner.GetNamespace(), Name: "doris-scale-" + Digest(p.identity())[:24]}
+}
+
+func (p *Pool) metadata() metav1.ObjectMeta {
+	k := p.childKey()
+	var kind schema.GroupVersionKind
+	switch p.Owner.(type) {
+	case *v1.DorisCluster:
+		kind = v1.GroupVersion.WithKind("DorisCluster")
+	case *dv1.DorisDisaggregatedCluster:
+		kind = dv1.GroupVersion.WithKind("DorisDisaggregatedCluster")
+	}
+	return metav1.ObjectMeta{Name: k.Name, Namespace: k.Namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(p.Owner, kind)}, Annotations: map[string]string{Marker: p.identity()}}
+}
+
+func (p *Pool) owned(o client.Object) bool {
+	return metav1.IsControlledBy(o, p.Owner) && o.GetAnnotations()[Marker] == p.identity()
+}
+
+// Remove the HPA first. Wait for actual absence before reinitializing a
+// target or handing control back. Never adopt or delete an object by name.
+func (p *Pool) remove(ctx context.Context, includeTarget bool) (bool, error) {
+	objs := []client.Object{&v2.HorizontalPodAutoscaler{}}
+	if includeTarget {
+		objs = append(objs, &api.DorisScaleTarget{})
+	}
+	for _, obj := range objs {
+		err := p.Client.Get(ctx, p.childKey(), obj)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return false, err
+		}
+		if !p.owned(obj) {
+			return false, errors.New("foreign HPA or scale target")
+		}
+		if !obj.GetDeletionTimestamp().IsZero() {
+			return false, nil
+		}
+		uid, rv := obj.GetUID(), obj.GetResourceVersion()
+		return false, client.IgnoreNotFound(p.Client.Delete(ctx, obj, client.Preconditions{UID: &uid, ResourceVersion: &rv}))
+	}
+	p.Status.HPAName = ""
+	if includeTarget {
+		p.Status.TargetName = ""
+	}
+	return true, nil
+}
+
+func (p *Pool) readPods(ctx context.Context) error {
+	st := p.STS
+	if st.Spec.Replicas == nil || *st.Spec.Replicas < 1 || st.Spec.Ordinals != nil && st.Spec.Ordinals.Start != 0 || !st.DeletionTimestamp.IsZero() {
+		return errors.New("pool requires a live zero-based StatefulSet")
+	}
+	if err := k8s.ValidateResourceOwner(p.Owner, st); err != nil {
+		return err
+	}
+	sel, err := metav1.LabelSelectorAsSelector(st.Spec.Selector)
+	if err != nil || sel.Empty() || st.Spec.Selector == nil || !sel.Matches(labels.Set(st.Spec.Template.Labels)) {
+		return errors.New("invalid workload selector")
+	}
+	if p.Group != nil {
+		if st.Spec.Template.Labels[dv1.DorisDisaggregatedComputeGroupUniqueId] != p.Group.UniqueId {
+			return errors.New("compute group label mismatch")
+		}
+	} else if st.Spec.Template.Labels[v1.ComponentLabelKey] != "cn" {
+		return errors.New("not a CN workload")
+	}
+	var pods core.PodList
+	if err := p.Client.List(ctx, &pods, client.InNamespace(st.Namespace)); err != nil {
+		return err
+	}
+	p.Selector = sel
+	p.Pods = map[string]*core.Pod{}
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		matches := sel.Matches(labels.Set(pod.Labels))
+		if matches != metav1.IsControlledBy(pod, st) {
+			return errors.New("selector does not exclusively cover this StatefulSet")
+		}
+		if matches {
+			p.Pods[pod.Name] = pod
+		}
+	}
+	if len(p.Pods) == 0 {
+		return errors.New("empty pod selection")
+	}
+	return nil
+}
+
+func (p *Pool) Pod(ordinal int32) *core.Pod { return p.Pods[p.STS.Name+"-"+strconv.Itoa(int(ordinal))] }
+
+func (p *Pool) stable() bool {
+	st := p.STS
+	n := *st.Spec.Replicas
+	if st.Status.ObservedGeneration < st.Generation || st.Status.ReadyReplicas != n || st.Status.UpdatedReplicas != n || st.Status.Replicas != n || len(p.Pods) != int(n) || st.Status.CurrentRevision != st.Status.UpdateRevision || st.Annotations[graceful] != "" {
+		return false
+	}
+	for i := int32(0); i < n; i++ {
+		pod := p.Pod(i)
+		if pod == nil || !pod.DeletionTimestamp.IsZero() || p.ContainerID(pod) == "" {
+			return false
+		}
+	}
+	return true
+}
+
+func (p *Pool) ContainerID(pod *core.Pod) string {
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == mainContainer(p.Status.Key) && c.Ready && c.State.Running != nil {
+			return c.ContainerID
+		}
+	}
+	return ""
+}
+
+func (p *Pool) checkSources(ctx context.Context) error {
+	for _, m := range p.Policy.Metrics {
+		if m.Object != nil {
+			var service core.Service
+			if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.STS.Namespace, Name: m.Object.DescribedObject.Name}, &service); err != nil {
+				return err
+			}
+			if len(service.Spec.Selector) == 0 || k8s.ValidateResourceOwner(p.Owner, &service) != nil {
+				return errors.New("foreign metric Service")
+			}
+			var selected core.PodList
+			if err := p.Client.List(ctx, &selected, client.InNamespace(service.Namespace), client.MatchingLabels(service.Spec.Selector)); err != nil {
+				return err
+			}
+			if len(selected.Items) != len(p.Pods) {
+				return errors.New("metric Service does not cover this pool")
+			}
+			for _, pod := range selected.Items {
+				if p.Pods[pod.Name] == nil {
+					return errors.New("metric Service crosses pools")
+				}
+			}
+		}
+		var name core.ResourceName
+		if m.Resource != nil && m.Resource.Target.Type == v2.UtilizationMetricType {
+			name = m.Resource.Name
+		}
+		if m.ContainerResource != nil && m.ContainerResource.Target.Type == v2.UtilizationMetricType {
+			name = m.ContainerResource.Name
+		}
+		if name == "" {
+			continue
+		}
+		for _, pod := range p.Pods {
+			for _, c := range pod.Spec.Containers {
+				if m.ContainerResource != nil && c.Name != m.ContainerResource.Container {
+					continue
+				}
+				if q := c.Resources.Requests[name]; q.Sign() <= 0 {
+					return fmt.Errorf("%s requires a %s request", c.Name, name)
+				}
+			}
+		}
+	}
+	return nil
+}
+
+func (p *Pool) syncTarget(ctx context.Context) (bool, error) {
+	var list v2.HorizontalPodAutoscalerList
+	if err := p.Client.List(ctx, &list, client.InNamespace(p.STS.Namespace)); err != nil {
+		return false, err
+	}
+	key := p.childKey()
+	var h *v2.HorizontalPodAutoscaler
+	for i := range list.Items {
+		other := &list.Items[i]
+		ref := other.Spec.ScaleTargetRef
+		if other.Name == key.Name {
+			if !p.owned(other) {
+				return false, errors.New("foreign HPA")
+			}
+			h = other
+		} else if ref.Kind == "StatefulSet" && ref.Name == p.STS.Name || ref.Kind == "DorisScaleTarget" && ref.Name == key.Name {
+			return false, errors.New("another HPA targets this pool")
+		} else if ref.Kind == "DorisScaleTarget" && ref.APIVersion == api.GroupVersion.String() {
+			var t api.DorisScaleTarget
+			err := p.Client.Get(ctx, client.ObjectKey{Name: ref.Name, Namespace: key.Namespace}, &t)
+			if err != nil && !apierrors.IsNotFound(err) {
+				return false, err
+			}
+			if t.Status.Selector != "" {
+				sel, err := labels.Parse(t.Status.Selector)
+				if err != nil {
+					return false, err
+				}
+				for _, pod := range p.Pods {
+					if sel.Matches(labels.Set(pod.Labels)) {
+						return false, errors.New("overlapping HPA selector")
+					}
+				}
+			}
+		}
+	}
+	var t api.DorisScaleTarget
+	err := p.Client.Get(ctx, key, &t)
+	if apierrors.IsNotFound(err) {
+		if h != nil {
+			return p.remove(ctx, false)
+		}
+		p.Status.HPAName = ""
+		t = api.DorisScaleTarget{ObjectMeta: p.metadata(), Spec: api.TargetSpec{Replicas: *p.STS.Spec.Replicas}}
+		if err := p.Client.Create(ctx, &t); err != nil {
+			return false, err
+		}
+		p.Status.SampleAfter = p.timestamp()
+	} else if err != nil {
+		return false, err
+	}
+	if !p.owned(&t) || !t.DeletionTimestamp.IsZero() {
+		return false, errors.New("foreign or terminating scale target")
+	}
+	p.Status.TargetName = t.Name
+	observed := api.TargetStatus{Replicas: p.STS.Status.Replicas, Selector: p.Selector.String()}
+	if t.Status != observed {
+		t.Status = observed
+		if err := p.Client.Status().Update(ctx, &t); err != nil {
+			return false, err
+		}
+	}
+	p.Status.RecommendedReplicas = t.Spec.Replicas
+	policy := p.Policy.DeepCopy()
+	spec := v2.HorizontalPodAutoscalerSpec{ScaleTargetRef: v2.CrossVersionObjectReference{Kind: "DorisScaleTarget", APIVersion: api.GroupVersion.String(), Name: t.Name}, MinReplicas: &policy.MinReplicas, MaxReplicas: policy.MaxReplicas, Metrics: policy.Metrics, Behavior: policy.Behavior}
+	hash := Digest(spec)
+	if h == nil {
+		if p.Status.HPAName != "" {
+			// Lost HPA history. Discard any recommendation left by that writer.
+			return p.remove(ctx, true)
+		}
+		h = &v2.HorizontalPodAutoscaler{ObjectMeta: p.metadata(), Spec: spec}
+		h.Annotations[policyAnnotation] = hash
+		h.Annotations[targetUID] = string(t.UID)
+		if err := p.Client.Create(ctx, h); err != nil {
+			return false, err
+		}
+		p.Status.HPAName = h.Name
+		p.Status.SampleAfter = p.timestamp()
+		return false, nil
+	}
+	if h.Annotations[targetUID] != string(t.UID) || !h.DeletionTimestamp.IsZero() {
+		return p.remove(ctx, false)
+	}
+	p.Status.HPAName = h.Name
+	if h.Annotations[policyAnnotation] != hash || !equality.Semantic.DeepDerivative(spec, h.Spec) || len(h.Spec.Metrics) != len(spec.Metrics) {
+		h.Spec = spec
+		h.Annotations[policyAnnotation] = hash
+		p.Status.SampleAfter = p.timestamp()
+		return false, p.Client.Update(ctx, h)
+	}
+	// HPA versions may omit observedGeneration. Reject a known stale generation.
+	if ptr.Deref(h.Status.ObservedGeneration, h.Generation) != h.Generation || h.Status.DesiredReplicas != t.Spec.Replicas || t.Spec.Replicas < policy.MinReplicas || t.Spec.Replicas > policy.MaxReplicas {
+		return false, nil
+	}
+	active, able := false, false
+	for _, cond := range h.Status.Conditions {
+		if cond.Type == v2.ScalingActive {
+			active = cond.Status == core.ConditionTrue
+		}
+		if cond.Type == v2.AbleToScale {
+			able = cond.Status == core.ConditionTrue
+		}
+	}
+	return active && able, nil
+}
+
+func (p *Pool) mark(ctx context.Context, enable bool) error {
+	before := p.STS.DeepCopy()
+	if enable {
+		if p.STS.Annotations == nil {
+			p.STS.Annotations = map[string]string{}
+		}
+		p.STS.Annotations[Marker] = p.identity()
+	} else {
+		delete(p.STS.Annotations, Marker)
+	}
+	return p.Client.Patch(ctx, p.STS, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+func (p *Pool) Guard(ctx context.Context) error {
+	if p.Status.Action == nil || p.Pod(p.Status.Action.Ordinal) == nil {
+		return errors.New("missing action or pod")
+	}
+	for _, obj := range []client.Object{p.Owner, p.STS, p.Pod(p.Status.Action.Ordinal)} {
+		latest := obj.DeepCopyObject().(client.Object)
+		if err := p.Client.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
+			return err
+		}
+		if latest.GetUID() != obj.GetUID() || latest.GetResourceVersion() != obj.GetResourceVersion() || !latest.GetDeletionTimestamp().IsZero() {
+			return errors.New("pool snapshot changed, retrying")
+		}
+	}
+	return nil
+}
+
+func Matches(st *app.StatefulSet, parent client.Object, key string) bool {
+	return st.Annotations[Marker] == string(parent.GetUID())+"/"+key
+}
+
+// ReconcileCount is the only automatic scale-up path. Never send a lower
+// count through normal apply, graceful deletion or manual SQL. In-flight
+// actions also hold back template changes to this workload.
+func ReconcileCount(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, desired, existing *app.StatefulSet, key string, status *api.Status) (bool, error) {
+	pool := Find(status, key)
+	if pool == nil || pool.CommittedReplicas == 0 {
+		if existing.Annotations[Marker] != "" {
+			return true, nil
+		}
+		return false, nil
+	}
+	if !Matches(existing, owner, key) || pool.WorkloadUID != existing.UID || existing.Spec.Replicas == nil || *existing.Spec.Replicas != pool.CommittedReplicas || pool.Phase == "Blocked" {
+		return true, nil
+	}
+	a := pool.Action
+	if a == nil {
+		return desired.Spec.Replicas == nil || *desired.Spec.Replicas != pool.CommittedReplicas, nil
+	}
+	if a.Stage != "Adding" || a.From != pool.CommittedReplicas || a.To != a.From+1 || desired.Spec.Replicas == nil || *desired.Spec.Replicas != a.To {
+		return true, nil
+	}
+	live := owner.DeepCopyObject().(client.Object)
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {
+		return true, err
+	}
+	if live.GetUID() != owner.GetUID() || live.GetResourceVersion() != owner.GetResourceVersion() || !live.GetDeletionTimestamp().IsZero() {
+		return true, errors.New("parent changed before scale-up")
+	}
+	before := existing.DeepCopy()
+	existing.Spec.Replicas = ptr.To(a.To)
+	return true, c.Patch(ctx, existing, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}

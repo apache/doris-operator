@@ -18,6 +18,7 @@
 package v1
 
 import (
+	scaling "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -224,6 +225,8 @@ type Endpoints struct {
 
 // CnSpec describes a template for creating copies of a cn software service. cn, the service for external table.
 type CnSpec struct {
+	Elasticity *scaling.Policy `json:"elasticity,omitempty"`
+
 	// VolumePermissionMigration controls the handling of previous PVC permissions.
 	// +optional
 	VolumePermissionMigration *VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
@@ -536,6 +539,8 @@ type DorisServicePort struct {
 
 // DorisClusterStatus defines the observed state of DorisCluster
 type DorisClusterStatus struct {
+	Elasticity *scaling.Status `json:"elasticity,omitempty"`
+
 	//describe fe cluster status, record running, creating and failed pods.
 	FEStatus *ComponentStatus `json:"feStatus,omitempty"`
 

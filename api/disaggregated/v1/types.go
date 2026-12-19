@@ -18,6 +18,7 @@
 package v1
 
 import (
+	scaling "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -128,6 +129,8 @@ type FeSpec struct {
 
 // ComputeGroup describe the specification that a group of compute node.
 type ComputeGroup struct {
+	Elasticity *scaling.Policy `json:"elasticity,omitempty"`
+
 	// VolumePermissionMigration controls the handling of previous PVC permissions.
 	// +optional
 	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`
@@ -385,6 +388,8 @@ type PortMap struct {
 }
 
 type DorisDisaggregatedClusterStatus struct {
+	Elasticity *scaling.Status `json:"elasticity,omitempty"`
+
 	//describe the metaservice status now.
 	MetaServiceStatus MetaServiceStatus `json:"metaServiceStatus,omitempty"`
 

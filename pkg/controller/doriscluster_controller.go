@@ -38,6 +38,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	"maps"
 	"slices"
 	"strings"
@@ -86,10 +87,11 @@ var (
 // DorisClusterReconciler reconciles a DorisCluster object
 type DorisClusterReconciler struct {
 	client.Client
-	Recorder record.EventRecorder
-	Scheme   *runtime.Scheme
-	Scs      map[string]sub_controller.SubController
-	held     heldStates
+	Recorder   record.EventRecorder
+	Scheme     *runtime.Scheme
+	Scs        map[string]sub_controller.SubController
+	held       heldStates
+	elasticity *scaling.Engine
 }
 
 var (
@@ -156,6 +158,13 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.stop(ctx, dcr, []componentResult{{err: runtimeConfigError(err)}})
 	}
 
+	active, err := r.elasticity.Sync(ctx, dcr)
+	if err != nil {
+		return ctrl.Result{}, err
+	}
+	if cn := dcr.Spec.CnSpec; cn != nil {
+		cn.Replicas = scaling.Effective(dcr.Status.Elasticity, "cn", cn.Replicas)
+	}
 	//subControllers reconcile for create or update sub resource.
 	// The sub-controllers run in a fixed order. A component that waits, is
 	// blocked or fails does not stop the others: the Reconciled condition
@@ -235,6 +244,9 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// A status write and the next check are independent. Held components
 	// already have a retry delay, which can grow for configuration errors.
 	result := ctrl.Result{RequeueAfter: heldRequeue}
+	if active {
+		result = requeueSoonest(result, scaling.Poll)
+	}
 	if upgradePending {
 		result = requeueSoonest(result, sub_controller.UpgradeRequeueAfter)
 	}
@@ -325,7 +337,9 @@ func (r *DorisClusterReconciler) revertDorisClusterSomeFields(ctx context.Contex
 		return nil
 	}
 	if *before.Replicas != *after.Replicas {
-		return k8s.ApplyDorisCluster(ctx, r.Client, updatedDcr)
+		reverted := getDcr.DeepCopy()
+		reverted.Spec.FeSpec.Replicas = after.Replicas
+		return k8s.ApplyDorisCluster(ctx, r.Client, reverted)
 	}
 
 	return nil
@@ -358,7 +372,11 @@ func (r *DorisClusterReconciler) updateDorisClusterStatus(ctx context.Context, d
 		if err := r.Client.Get(ctx, client.ObjectKeyFromObject(dcr), &latest); err != nil {
 			return err
 		}
+		if latest.UID != dcr.UID || latest.Generation != dcr.Generation {
+			return nil
+		}
 		desired := dcr.Status.DeepCopy()
+		desired.Elasticity = latest.Status.Elasticity
 		keepTransitionTimes(desired, &latest.Status)
 		if sameDorisClusterStatus(desired, &latest.Status) {
 			return nil
@@ -444,7 +462,15 @@ func (r *DorisClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	if err := mgr.GetFieldIndexer().IndexField(context.Background(), &dorisv1.DorisCluster{}, coreConfigMapIndex, coreConfigMapIndexKeys); err != nil {
 		return err
 	}
+	if executor, ok := r.Scs[cnControllerName].(scaling.Executor); ok {
+		var err error
+		r.elasticity, err = scaling.New(mgr, executor, r.Recorder)
+		if err != nil {
+			return err
+		}
+	}
 	builder := r.resourceBuilder(ctrl.NewControllerManagedBy(mgr))
+	builder = r.elasticity.Watch(builder, false)
 	builder = r.watchPodBuilder(builder)
 	builder = r.watchFEEndpointsBuilder(builder)
 	builder = r.watchConfigMapBuilder(builder)
@@ -479,6 +505,7 @@ func (r *DorisClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
 	be := be.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(beControllerName)))
 	subcs[beControllerName] = be
 	cn := cn.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(cnControllerName)))
+	cn.Reader = mgr.GetAPIReader()
 	subcs[cnControllerName] = cn
 	brk := bk.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(brokerControllerName)))
 	subcs[brokerControllerName] = brk
