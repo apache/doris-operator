@@ -82,6 +82,10 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return err
 	}
 
+	if err := bk.CheckHostType(ctx, dcr, v1.Component_Broker); err != nil {
+		return err
+	}
+
 	st, err := bk.RenderStatefulSet(ctx, dcr, config)
 	if err != nil {
 		return err

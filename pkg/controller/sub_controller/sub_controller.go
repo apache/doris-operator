@@ -59,6 +59,8 @@ type SubController interface {
 type SubDefaultController struct {
 	K8sclient   client.Client
 	K8srecorder record.EventRecorder
+	// ShowFrontends replaces SHOW FRONTENDS on the FE Service in tests.
+	ShowFrontends func(context.Context, *dorisv1.DorisCluster) ([]*mysql.Frontend, error)
 }
 
 func (d *SubDefaultController) CheckRestartTimeAndInject(dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) bool {

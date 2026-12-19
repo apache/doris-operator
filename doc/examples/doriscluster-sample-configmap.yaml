@@ -37,6 +37,7 @@ spec:
       memory: 16Gi
     configMapInfo:
       # use kubectl create configmap fe-configmap --from-file=fe.conf
+      # fe.conf must set enable_fqdn_mode = true.
       configMapName: fe-configmap
       resolveKey: fe.conf
   beSpec:

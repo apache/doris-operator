@@ -100,6 +100,10 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return err
 	}
 
+	if err := be.CheckHostType(ctx, dcr, v1.Component_BE); err != nil {
+		return err
+	}
+
 	if err = be.prepareStatefulsetApply(dcr, oldStatus); err != nil {
 		return err
 	}

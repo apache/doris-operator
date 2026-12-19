@@ -101,22 +101,10 @@ func (fc *Controller) safeScaleDown(cluster *v1.DorisCluster, ost *appv1.Statefu
 	return
 }
 
-func managementCredentials(ctx context.Context, c client.Client, cluster *v1.DorisCluster) (string, string, error) {
-	if cluster.Spec.AuthSecretProviderClass != "" {
-		return resource.ReadManagementCSI(cluster)
-	}
-	secret, err := k8s.GetManagementSecret(ctx, c, cluster.Namespace, cluster.Spec.AuthSecret)
-	if err != nil {
-		return "", "", err
-	}
-	user, password := v1.GetClusterSecret(cluster, secret)
-	return user, password, nil
-}
-
 // dropObserverBySqlClient handles doris'SQL(drop frontend) through the MySQL client when dealing with scale in observer
 // targetDCR is new dcr
 func (fc *Controller) dropObserverBySqlClient(ctx context.Context, k8sclient client.Client, targetDCR *v1.DorisCluster) error {
-	adminUserName, password, err := managementCredentials(ctx, k8sclient, targetDCR)
+	adminUserName, password, err := sc.ManagementCredentials(ctx, k8sclient, targetDCR)
 	if err != nil {
 		return err
 	}
@@ -178,7 +166,7 @@ func (fc *Controller) dropObserverBySqlClient(ctx context.Context, k8sclient cli
 			klog.Errorf("DropObserverFromSqlClient failed, buildSeqNumberToFrontend err:%s", err.Error())
 			return nil
 		}
-	} else { // use ip
+	} else { // use ip, which is deprecated; only clusters that already run in IP mode get here
 		podMap := make(map[string]string) // key is pod ip, value is pod name
 		pods, err := k8s.GetPods(ctx, k8sclient, targetDCR.Namespace, v1.GetPodLabels(targetDCR, v1.Component_FE))
 		if err != nil {
