@@ -29,4 +29,17 @@ their `--namespace` watch scopes do not overlap:
 Overlapping watch scopes with different leader election IDs are unsafe because
 both operators can reconcile the same resources.
 
-For the lease timing, see [Operator leader election](operator_leader_election.md).
+This also applies when you change the ID of a running operator. During the rolling
+update, the new Pod takes the new lease at once, while the old Pod keeps leading
+under the old lease until it stops. For several seconds, both reconcile the same
+clusters. Stop the operator before you change its ID:
+
+```shell
+kubectl -n <namespace> scale deployment doris-operator --replicas=0
+kubectl -n <namespace> wait --for=delete pod -l control-plane=doris-operator --timeout=60s
+# Change --leader-election-id in the Deployment, then start the operator again.
+kubectl -n <namespace> scale deployment doris-operator --replicas=1
+```
+
+For the lease timing, and for removing or reinstalling the operator, see
+[Operator leader election](operator_leader_election.md).

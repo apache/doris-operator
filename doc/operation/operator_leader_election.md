@@ -29,7 +29,8 @@ With the defaults:
   5 to 11 seconds.
 - When the Operator exits without releasing the lease, because it crashed or lost
   the lease, the next Operator process waits up to `leaseDuration` before it
-  reconciles.
+  reconciles. `helm uninstall` has the same effect, see
+  [Removing or reinstalling the Operator](#removing-or-reinstalling-the-operator).
 
 Earlier releases used controller-runtime's defaults of 15s, 10s and 2s and did not
 release the lease. An API server that stopped answering for about 10 seconds made
@@ -71,21 +72,58 @@ args:
 
 A longer `leaseDuration` also delays recovery after a crash by the same amount.
 
+## Removing or reinstalling the Operator
+
+`helm uninstall` deletes the Operator's ServiceAccount and RBAC together with its
+Deployment but keeps the namespace, so the Lease stays. By the time the stopping Pod
+tries to release the lease, it has lost its permissions, so the release fails. Its
+log shows one of these lines:
+
+```
+Failed to release lock: Unauthorized
+Failed to release lock: leases.coordination.k8s.io "e1370669.selectdb.com" is forbidden: ...
+```
+
+An Operator installed again with the same `--leader-election-id` then waits a full
+`leaseDuration` (90 seconds by default) after it starts before it reconciles, however
+long ago the old Pod stopped. The same applies to any removal that deletes the
+ServiceAccount or its RBAC but keeps the namespace.
+
+To avoid the wait, stop the Operator first. It then releases the lease while its
+ServiceAccount still exists:
+
+```shell
+kubectl -n <namespace> scale deployment doris-operator --replicas=0
+kubectl -n <namespace> wait --for=delete pod -l control-plane=doris-operator --timeout=60s
+helm uninstall <release> -n <namespace>
+```
+
+If the lease has already been left behind, delete it before you install the
+Operator again. Do this only while no Operator Pod is running. The Lease has the
+name set by `--leader-election-id`:
+
+```shell
+kubectl -n <namespace> delete lease e1370669.selectdb.com
+```
+
 ## Restarts with "leader election lost"
 
 If the Operator Pod restarted and its previous log
-(`kubectl logs -n <namespace> <pod> --previous`) ends like this:
+(`kubectl logs -n <namespace> <pod> --previous`) contains lines like these:
 
 ```
 error retrieving resource lock <namespace>/e1370669.selectdb.com: ... context deadline exceeded
-failed to renew lease <namespace>/e1370669.selectdb.com: timed out waiting for the condition
+failed to renew lease <namespace>/e1370669.selectdb.com: context deadline exceeded
+Failed to release lock: ... context deadline exceeded
 problem running manager	{"error": "leader election lost"}
 ```
 
 then the leader could not reach the Kubernetes API server for longer than
-`renewDeadline`. Exiting is deliberate: it ensures that two Operator Pods never
-reconcile the same cluster. The Doris clusters keep running. Reconciliation pauses
-until the Pod restarts and takes the lease again.
+`renewDeadline`. The `Failed to release lock` line appears only if the API server
+still did not answer when the Operator tried to release the lease. Exiting is
+deliberate: it ensures that two Operator Pods never reconcile the same cluster. The
+Doris clusters keep running. Reconciliation pauses until the Pod restarts and takes
+the lease again.
 
 - Check API server and etcd health, and the network path between the Operator's
   node and the API server, at the time of the restart.
