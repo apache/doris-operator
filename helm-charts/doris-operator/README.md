@@ -42,6 +42,12 @@ the Operator checks that it can list and watch each enabled cluster resource in 
 configured scope. If an API is missing, check the installed CRDs. If access is denied,
 check the Operator ServiceAccount's role and binding.
 
+### Leader lease timing
+
+`dorisOperator.leaderElection` sets how long the Operator keeps its leader lease while
+the Kubernetes API server does not answer, before it exits and restarts. The defaults
+ride out about 45 seconds. See [Operator leader election](../../doc/operation/operator_leader_election.md).
+
 ### Optional admission validation
 
 The default installation needs no webhook or certificate. To opt in, set

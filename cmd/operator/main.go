@@ -108,6 +108,14 @@ func main() {
 	printVersionInfos(f.PrintVar)
 
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&f.Opts)))
+	if err := f.ValidateLeaderElection(); err != nil {
+		setupLog.Error(err, "invalid leader election flags")
+		os.Exit(1)
+	}
+	if f.EnableLeaderElection {
+		setupLog.Info("leader election enabled", "id", f.LeaderElectionID, "leaseDuration", f.LeaseDuration.String(),
+			"renewDeadline", f.RenewDeadline.String(), "retryPeriod", f.RetryPeriod.String())
+	}
 	webhookServer := webhook.NewServer(webhook.Options{
 		Port:    9443,
 		CertDir: envs.WebhookCertDir,
@@ -128,23 +136,20 @@ func main() {
 		},
 		WebhookServer:    webhookServer,
 		LeaderElection:   f.EnableLeaderElection,
-		LeaderElectionID: "e1370669.selectdb.com",
+		LeaderElectionID: f.LeaderElectionID,
+		LeaseDuration:    &f.LeaseDuration,
+		RenewDeadline:    &f.RenewDeadline,
+		RetryPeriod:      &f.RetryPeriod,
+		// Release the lease when the operator stops, so the next Pod of a rollout takes it
+		// within RetryPeriod instead of waiting for LeaseDuration. controller-runtime releases
+		// it only after the controllers have stopped, and main exits as soon as mgr.Start
+		// returns. The default lease timing also covers the release that client-go attempts
+		// after a failed renewal, see conf.DefaultLeaseDuration.
+		LeaderElectionReleaseOnCancel: true,
 		//if one reconcile failed, others will not be affected.
 		Controller: controllerconfig.Controller{
 			RecoverPanic: pointer.Bool(true),
 		},
-
-		// LeaderElectionReleaseOnCancel defines if the leader should step down voluntarily
-		// when the Manager ends. This requires the binary to immediately end when the
-		// Manager is stopped, otherwise, this setting is unsafe. Setting this significantly
-		// speeds up voluntary leader transitions as the new leader don't have to wait
-		// LeaseDuration time first.
-		//
-		// In the default scaffold provided, the program ends immediately after
-		// the manager stops, so would be fine to enable this option. However,
-		// if you are doing or is intended to do any operation such as perform cleanups
-		// after the manager stops then its usage might be unsafe.
-		// LeaderElectionReleaseOnCancel: true,
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")

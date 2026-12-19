@@ -111,4 +111,5 @@ spec:
             cpu: 10m
             memory: 64Mi
       serviceAccountName: controller-manager
-      terminationGracePeriodSeconds: 10
+      # Covers the manager's 30s graceful shutdown and the leader lease release after it.
+      terminationGracePeriodSeconds: 40
