@@ -225,17 +225,26 @@ func shrinkCheck(ctx context.Context, p *scaling.Pool, db *mysql.DB) func() erro
 
 // Both flags must initially be false (CheckBackend). Do not take over an
 // existing maintenance disable, or try to undo a partial third-party change.
+// Save the stage before sending its statement.
 func changeScheduling(ctx context.Context, p *scaling.Pool, db *mysql.DB, disabled bool) error {
-	id, err := strconv.ParseUint(p.Status.Action.BackendID, 10, 64)
-	if err != nil {
-		return err
-	}
 	if disabled {
 		p.Stage("Disabling")
 	} else {
 		p.Stage("Restoring")
 	}
 	if err := p.Save(ctx); err != nil {
+		return err
+	}
+	return sendScheduling(ctx, p, db, disabled)
+}
+
+// sendScheduling sends the statement of the saved stage. A failed guard or
+// statement, or an Operator restart, can leave the stage saved without the
+// change on any FE. The stage then sends the statement again, which is
+// idempotent. A failure stays in the status until a later send succeeds.
+func sendScheduling(ctx context.Context, p *scaling.Pool, db *mysql.DB, disabled bool) error {
+	id, err := strconv.ParseUint(p.Status.Action.BackendID, 10, 64)
+	if err != nil {
 		return err
 	}
 	if err := p.Guard(ctx); err != nil {
@@ -254,6 +263,12 @@ func (cn *Controller) Advance(ctx context.Context, p *scaling.Pool, approved boo
 		return err
 	}
 	defer db.Close()
+	return advance(ctx, p, db, views, approved)
+}
+
+// advance takes the master view first, as observe returns it.
+func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView, approved bool) error {
+	a := p.Status.Action
 	last := views[0].last
 	absent, disabled, enabled := true, true, true
 	for _, view := range views {
@@ -298,14 +313,33 @@ func (cn *Controller) Advance(ctx context.Context, p *scaling.Pool, approved boo
 		if enabled {
 			p.Status.Action = nil
 			p.Status.Phase = "Cancelled"
+			return nil
+		}
+		// No FE shows the restore yet.
+		if disabled {
+			return sendScheduling(ctx, p, db, false)
 		}
 		return nil
 	case "Disabling", "WaitingForDrain":
-		if !disabled {
-			return errors.New("waiting for disabled CN scheduling on all FEs")
-		}
+		// Decide before waiting for the flags. Otherwise Paused cannot
+		// cancel a disable that never takes effect.
 		if !approved {
 			return changeScheduling(ctx, p, db, false)
+		}
+		if enabled && a.Stage == "Disabling" {
+			// No FE shows the disable yet. Check the prerequisite again.
+			if err := automaticDrop(db); err != nil {
+				return err
+			}
+			return sendScheduling(ctx, p, db, true)
+		}
+		if enabled {
+			// Every FE showed the disable before. Do not override the
+			// change: Paused restores the flags and cancels.
+			return errors.New("CN scheduling flags changed")
+		}
+		if !disabled {
+			return errors.New("waiting for disabled CN scheduling on all FEs")
 		}
 		p.Stage("WaitingForDrain")
 		if err := automaticDrop(db); err != nil {

@@ -135,10 +135,13 @@ Set `scaleIn.enabled` to true only after these checks. Automatic compute
 group removal always uses MS decommission and all registered FE views,
 including when `enableDecommission` is false. CN requires automatic backend
 removal after decommission and waits for scheduling to stop before
-submission. Allow access to FE SQL, MS management HTTP for compute groups,
-BE HTTP metrics and BRPC bvars. Investigate uncertain submissions using
-the persisted action, FE audit log and MS state. Never clear an action or
-force-delete its Pod to bypass a wait.
+submission. Stopping and restoring CN scheduling needs NODE privilege. The
+Operator shows a failed statement in the pool status and sends it again.
+To cancel before submission, set the mode to `Paused`. The Operator then
+restores scheduling. Allow access to FE SQL, MS management HTTP for
+compute groups, BE HTTP metrics and BRPC bvars. Investigate uncertain
+submissions using the persisted action, FE audit log and MS state. Never
+clear an action or force-delete its Pod to bypass a wait.
 
 Compute groups follow the Doris balance policy. `warmup.mode` defaults
 to `FollowDoris`. Neither this mode nor `Disabled` sends extra warmup SQL.
