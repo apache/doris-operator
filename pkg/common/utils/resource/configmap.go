@@ -92,6 +92,12 @@ var defMap = map[string]int32{
 }
 
 // GetStartMode return fe host type, fqdn(host) or ip, from 'fe.conf' enable_fqdn_mode
+//
+// A fe.conf from a ConfigMap that does not set enable_fqdn_mode = true means
+// IP mode, as in released FE images, which use such a file as is. Keep this
+// default: clusters created that way run in IP mode, and the readiness probe
+// depends on the result, so a change would restart their FE Pods. The
+// Operator now rejects that configuration for new clusters.
 func GetStartMode(config map[string]interface{}) string {
 	// not use configmap
 	if len(config) == 0 {

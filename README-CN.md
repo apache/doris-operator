@@ -53,7 +53,7 @@ kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 ```
 
 >[!WARNING]
->1. 当定制化 FE 启动配置时，请设置 `enable_fqdn_mode=true`。请参考[官方文档](https://doris.apache.org/zh-CN/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)了解更详细的使用介绍。
+>1. 通过 ConfigMap 提供 `fe.conf` 时，必须设置 `enable_fqdn_mode = true`。Kubernetes 部署只支持 FQDN 模式：新集群的 `fe.conf` 没有这一项，或者 BE、CN、Broker 设置了环境变量 `HOST_TYPE=IP` 时，Operator 会拒绝部署。请参考[官方文档](https://doris.apache.org/zh-CN/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)了解更详细的使用介绍；已经运行在 IP 模式下的集群，见 [FQDN 模式](doc/operation/fqdn_mode.md)。
 
 从当前分支安装时，默认无需准入 Webhook。使用独立 YAML 升级后，请检查旧版遗留的 Webhook 注册对象。
 参见 [Operator 权限、升级清理和可选校验](doc/operation/operator_rbac.md)。

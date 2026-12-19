@@ -34,8 +34,16 @@ func Test_GetStartMode(t *testing.T) {
 		{},
 		{
 			"enable_fqdn_mode": "IP",
+		},
+		// A fe.conf from a ConfigMap without the key started FE in IP mode;
+		// clusters created that way keep their readiness probe.
+		{
+			"http_port": "8030",
+		},
+		{
+			"enable_fqdn_mode": "false",
 		}}
-	ress := []string{"FQDN", "FQDN", "IP"}
+	ress := []string{"FQDN", "FQDN", "IP", "IP", "IP"}
 
 	for i, test := range tests {
 		t.Run("test"+strconv.Itoa(i), func(t *testing.T) {

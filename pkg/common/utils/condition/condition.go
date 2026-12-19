@@ -75,6 +75,10 @@ const (
 	ReasonWaitFERollout = "WaitFERollout"
 	// ReasonFERolloutBlocked requires operator intervention before replacing another FE.
 	ReasonFERolloutBlocked = "FERolloutBlocked"
+	// ReasonFQDNModeRequired means that the configuration of a component
+	// would make its nodes identify themselves by Pod IP (IP mode) in a
+	// cluster that must run in FQDN mode.
+	ReasonFQDNModeRequired = "FQDNModeRequired"
 	// ReasonReconcileFailed covers the other errors. Its message gives only
 	// the error category; the Operator log has the error.
 	ReasonReconcileFailed = "ReconcileFailed"

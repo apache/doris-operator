@@ -86,6 +86,8 @@ type Backend struct {
 // BuildSeqNumberToFrontendMap
 // input ipMap key is podIP,value is fe.podName(from 'kubectl get pods -owide')
 // return frontendMap key is fe pod index ,value is frontend
+// A frontend that matches no Pod, such as one registered with the old IP of a
+// recreated Pod in IP mode, is left out.
 func BuildSeqNumberToFrontendMap(frontends []*Frontend, ipMap map[string]string, podTemplateName string) (map[int]*Frontend, error) {
 	frontendMap := make(map[int]*Frontend)
 	for _, fe := range frontends {
@@ -99,7 +101,12 @@ func BuildSeqNumberToFrontendMap(frontends []*Frontend, ipMap map[string]string,
 			// podSignName like: doriscluster-sample-fe-0
 			podSignName = ipMap[fe.Host]
 		}
-		split := strings.Split(strings.Split(strings.Split(podSignName, podTemplateName)[1], ".")[0], "-")
+		_, podSuffix, found := strings.Cut(podSignName, podTemplateName)
+		if !found {
+			klog.Warningf("buildSeqNumberToFrontend skips frontend %s, which matches no pod of %s", fe.Host, podTemplateName)
+			continue
+		}
+		split := strings.Split(strings.Split(podSuffix, ".")[0], "-")
 		num, err := strconv.Atoi(split[len(split)-1])
 		if err != nil {
 			klog.Errorf("buildSeqNumberToFrontend can not split pod name,pod name: %s,err:%s", podSignName, err.Error())
