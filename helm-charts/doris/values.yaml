@@ -104,11 +104,14 @@ feSpec:
   # Its 'value' is the text content of the corresponding file (it should be relatively long, actually).
   configMap: {}
     # 'fe.conf' is the startup config file of fe, and the name must be 'fe.conf'.
+    # It must set 'enable_fqdn_mode = true': Kubernetes deployments support only FQDN mode,
+    # and the Operator rejects a new cluster whose fe.conf leaves it out.
     # fe.conf: |
     #   http_port = 8030
     #   rpc_port = 9020
     #   query_port = 9030
     #   edit_log_port = 9010
+    #   enable_fqdn_mode = true
     # Other config files can also be specified here
     # hdfs-site.xml: |
     #   <?xml version="1.0" encoding="UTF-8"?>

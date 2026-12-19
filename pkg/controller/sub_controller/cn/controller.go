@@ -109,6 +109,9 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 			svc.Name, svc.Namespace, dcr.Name, err.Error())
 		return err
 	}
+	if err := cn.CheckHostType(ctx, dcr, dorisv1.Component_CN); err != nil {
+		return err
+	}
 	// cn rolling restart, same checks as be: phase is Available and the restart time is useful.
 	if oldStatus.ComponentCondition.Phase == dorisv1.Available && cn.CheckRestartTimeAndInject(dcr, dorisv1.Component_CN) {
 		dcr.Status.CnStatus.ComponentCondition.Phase = dorisv1.Restarting

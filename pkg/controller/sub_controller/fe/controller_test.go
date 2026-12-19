@@ -21,6 +21,7 @@ import (
 	"testing"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
@@ -189,5 +190,28 @@ func Test_ClearResources_NoFEStatus(t *testing.T) {
 	}
 	if !cleared {
 		t.Error("Test_ClearResources_NoFEStatus expected resources to be cleared")
+	}
+}
+
+// A new cluster whose fe.conf would start FE in IP mode gets its Services, but
+// no FE StatefulSet, until the fe.conf sets enable_fqdn_mode = true.
+func TestSyncRejectsIPModeForNewCluster(t *testing.T) {
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fe-conf", Namespace: "default"},
+		Data: map[string]string{"fe.conf": "http_port = 8030\n"}}
+	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "cluster"}, Spec: v1.DorisClusterSpec{
+		FeSpec: &v1.FeSpec{BaseSpec: v1.BaseSpec{Image: "fe:new", Replicas: resource.GetInt32Pointer(1),
+			ConfigMapInfo: v1.ConfigMapInfo{ConfigMapName: "fe-conf", ResolveKey: "fe.conf"}}},
+	}}
+	fc, c := newFeController(t, cm)
+	err := fc.Sync(context.Background(), cluster)
+	if held, ok := condition.From(err); !ok || held.Reason != condition.ReasonFQDNModeRequired {
+		t.Fatalf("expected a FQDNModeRequired block, got %v", err)
+	}
+	err = c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-fe"}, &appv1.StatefulSet{})
+	if !apierrors.IsNotFound(err) {
+		t.Fatalf("created the FE StatefulSet of a rejected cluster: %v", err)
+	}
+	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: v1.GenerateExternalServiceName(cluster, v1.Component_FE)}, &corev1.Service{}); err != nil {
+		t.Fatalf("FE Service missing: %v", err)
 	}
 }

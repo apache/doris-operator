@@ -53,7 +53,7 @@ kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 ```
 
 >[!WARNING]
->When custom the FE startup configuration, please set  `enable_fqdn_mode=true`. Please refer to [the official doc](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster) for how to use.
+>When you provide `fe.conf` in a ConfigMap, it must set `enable_fqdn_mode = true`. Kubernetes deployments support only FQDN mode, and the Operator rejects a new cluster whose `fe.conf` leaves it out, or whose BE, CN or Broker sets the environment variable `HOST_TYPE=IP`. Please refer to [the official doc](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster) for how to use, and to [FQDN mode](doc/operation/fqdn_mode.md) for clusters that already run in IP mode.
 
 For installations from this branch, see [Operator permissions and optional validation](doc/operation/operator_rbac.md).
 When upgrading standalone YAML, check for old webhook registrations left behind by `kubectl apply`.

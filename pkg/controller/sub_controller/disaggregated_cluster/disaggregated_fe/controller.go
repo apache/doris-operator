@@ -104,6 +104,13 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	if err != nil {
 		return err
 	}
+	if resource.IsDisaggregatedFEIPMode(confMap) {
+		if err := dfc.CheckDisaggregatedFEAddressMode(ctx, ddc, dfc.feConfigMapName(ctx, ddc), confMap, st, func() ([]*mysql.Frontend, error) {
+			return dfc.readFrontends(ctx, ddc, confMap)
+		}); err != nil {
+			return err
+		}
+	}
 	sc.CheckSystemInitialization(dfc.K8srecorder, ddc, st, false)
 	//initial fe status on start. in resource process step, may be use the status record the process.
 	dfc.initialFEStatus(ddc)
@@ -426,13 +433,13 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 	var frontendMap map[int]*mysql.Frontend // frontendMap key is fe pod index ,value is frontend
 	stsName := cluster.GetFEStatefulsetName()
 
-	if resource.GetStartMode(confMap) == resource.START_MODEL_FQDN { // use host
+	if !resource.IsDisaggregatedFEIPMode(confMap) { // use host
 		frontendMap, err = mysql.BuildSeqNumberToFrontendMap(allObserves, nil, stsName)
 		if err != nil {
 			klog.Errorf("dropFEFromSQLClient failed, buildSeqNumberToFrontend err:%s", err.Error())
 			return nil
 		}
-	} else { // use ip
+	} else { // use ip, which is deprecated; only clusters that already run in IP mode get here
 		podMap := make(map[string]string) // key is pod ip, value is pod name
 		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.newFEPodsSelector(cluster.Name))
 		if err != nil {
@@ -453,6 +460,20 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 	observes := mysql.FindNeedDeletedObservers(frontendMap, needRemovedAmount)
 	// drop node and return
 	return masterDBClient.DropObserver(observes)
+}
+
+// feConfigMapName returns the ConfigMap whose fe.conf the FE uses.
+func (dfc *DisaggregatedFEController) feConfigMapName(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) string {
+	for _, cm := range ddc.Spec.FeSpec.ConfigMaps {
+		kcm, err := k8s.GetConfigMap(ctx, dfc.K8sclient, ddc.Namespace, cm.Name)
+		if err != nil {
+			continue
+		}
+		if _, ok := kcm.Data[resource.FE_RESOLVEKEY]; ok {
+			return cm.Name
+		}
+	}
+	return ""
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.

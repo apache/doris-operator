@@ -94,6 +94,9 @@ var (
 	// CNNodeRoleNotComputation warns that the CN of a DorisCluster registers
 	// as a mixed node, which can store tablets.
 	CNNodeRoleNotComputation EventReason = "CNNodeRoleNotComputation"
+	// IPModeDeprecated warns that a component of a cluster that already runs
+	// in IP mode keeps identifying its nodes by Pod IP.
+	IPModeDeprecated EventReason = "IPModeDeprecated"
 )
 
 type Event struct {

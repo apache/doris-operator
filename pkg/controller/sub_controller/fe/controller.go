@@ -130,6 +130,10 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 		return err
 	}
 
+	if err := fc.CheckFEAddressMode(ctx, cluster, config); err != nil {
+		return err
+	}
+
 	// Keep Service repair active while an FE image change waits for BE.
 	if err := sub_controller.CheckFrontendUpgrade(ctx, fc.K8sclient, cluster); err != nil {
 		if sub_controller.IsBackendUpgradePending(err) {
