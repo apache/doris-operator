@@ -100,6 +100,22 @@ func TestOperatorSeccompProfile(t *testing.T) {
 	}
 }
 
+// kubectl logs and exec use the container that this annotation names, and warn when it names none.
+func TestOperatorDefaultContainer(t *testing.T) {
+	out := renderTemplate(t, "doris-operator", "templates/deployment.yaml", "")
+	var deployment appsv1.Deployment
+	if err := yaml.UnmarshalStrict(out, &deployment); err != nil {
+		t.Fatal(err)
+	}
+	name := deployment.Spec.Template.Annotations["kubectl.kubernetes.io/default-container"]
+	for _, container := range deployment.Spec.Template.Spec.Containers {
+		if container.Name == name {
+			return
+		}
+	}
+	t.Fatalf("kubectl.kubernetes.io/default-container %q is not a container of the operator Pod", name)
+}
+
 func checkScheduling(t *testing.T, name string, got dv1.CommonSpec, expected string) {
 	t.Helper()
 	var want dv1.CommonSpec
