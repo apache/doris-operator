@@ -39,7 +39,7 @@ spec:
   template:
     metadata:
       annotations:
-        kubectl.kubernetes.io/default-container: {{ template "kube-doris.name" . }}-operator
+        kubectl.kubernetes.io/default-container: dorisoperator
       labels:
         control-plane: {{ template "kube-doris.name" . }}-operator
         app.kubernetes.io/name: deployment
