@@ -114,6 +114,15 @@ type Pool struct {
 	declared              int32
 	legacy, healthy       bool
 	workload              string
+	// parent is the reason and message of the parent's Reconciled=False
+	// condition. The pool quotes it while it waits for the cluster controller.
+	// parentWaiting marks a normal wait of the cluster controller.
+	parent        string
+	parentWaiting bool
+	// upPending marks a pool that is cooling down or waiting for fresh samples
+	// while its recommendation is still above the live count. Other pools'
+	// scale-ins wait behind it.
+	upPending bool
 }
 
 func (p *Pool) timestamp() *metav1.Time {
@@ -182,8 +191,13 @@ func pools(owner client.Object) (**api.Status, map[string]*Pool) {
 	if _, ok := owner.(*dv1.DorisDisaggregatedCluster); ok {
 		healthy = healthy && meta.IsStatusConditionTrue(conditions, condition.RolloutComplete)
 	}
+	parent, parentWaiting := "", false
+	if reconciled != nil && reconciled.Status == metav1.ConditionFalse {
+		parent, parentWaiting = reconciled.Reason+": "+reconciled.Message, parentWaits[reconciled.Reason]
+	}
 	for key, p := range all {
 		p.healthy = healthy
+		p.parent, p.parentWaiting = parent, parentWaiting
 		if p.Policy == nil && Find(*status, key) == nil {
 			delete(all, key)
 		}
@@ -251,22 +265,23 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		p := all[key]
 		p.Status, p.Owner, p.Client, p.engine, p.now, p.Save = s, owner, e.Client, e, now, save
 	}
-	var winner *Pool
-	var plan *api.Action
+	ordered := make([]*Pool, 0, len(keys))
+	plans := map[*Pool]*api.Action{}
 	for _, key := range keys {
 		p := all[key]
+		ordered = append(ordered, p)
 		a, err := p.reconcile(ctx)
 		if err != nil {
-			reason := "SafetyCheckFailed"
-			if meta.IsNoMatchError(err) || apierrors.IsForbidden(err) {
-				reason = "Unsupported"
-			}
-			p.Block(reason, err)
+			p.fail(err)
 		}
 		if a == nil {
-			if a := p.Status.Action; a != nil && p.now.Sub(a.LastProgress.Time) > 15*time.Minute && p.Status.Reason == "" {
+			if a := p.Status.Action; a != nil && p.Status.Phase != "Blocked" && p.now.Sub(a.LastProgress.Time) > 15*time.Minute {
+				last := ""
+				if p.Status.Reason != "" {
+					last = fmt.Sprintf(" Last wait: %s: %s.", p.Status.Reason, p.Status.Message)
+				}
 				p.Status.Reason = "ProgressDeadlineExceeded"
-				p.Status.Message = "No stage change for 15 minutes. Check scheduling, registration, and database progress."
+				p.Status.Message = "No stage change for 15 minutes." + last + " Check scheduling, registration, and database progress."
 			}
 			p.Status.WaitingSince = nil
 			continue
@@ -274,12 +289,10 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		if p.Status.WaitingSince == nil {
 			p.Status.WaitingSince = p.timestamp()
 		}
-		if !busy && (winner == nil || a.To > a.From && plan.To < plan.From || (a.To > a.From) == (plan.To > plan.From) && p.Status.WaitingSince.Before(winner.Status.WaitingSince)) {
-			winner, plan = p, a
-		}
+		plans[p] = a
 	}
-	if winner != nil {
-		winner.Status.Action = plan
+	if winner := arbitrate(busy, ordered, plans); winner != nil {
+		winner.Status.Action = plans[winner]
 		winner.Status.WaitingSince = nil
 		winner.Stage("Planned")
 	}
@@ -300,13 +313,110 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		old := Find(previous, s.Key)
 		if e.recorder != nil && (old == nil || old.Phase != s.Phase || old.Reason != s.Reason) {
 			kind := core.EventTypeNormal
-			if s.Phase == "Blocked" {
+			if s.Phase == "Blocked" || s.Reason == "ProgressDeadlineExceeded" {
 				kind = core.EventTypeWarning
 			}
-			e.recorder.Eventf(owner, kind, "Elasticity"+s.Phase, "%s %s %s", s.Key, s.Reason, s.Message)
+			e.recorder.Eventf(owner, kind, "Elasticity"+s.Phase, "%s", eventMessage(&s))
 		}
 	}
 	return true, nil
+}
+
+// eventMessage names the step or the cooldown, so that the parent's event
+// recorder, which drops an identical event for ten minutes, keeps the events
+// of every step.
+func eventMessage(s *api.PoolStatus) string {
+	parts := []string{s.Key}
+	if a := s.Action; a != nil {
+		parts = append(parts, fmt.Sprintf("step %d->%d", a.From, a.To))
+		if !a.StartedAt.IsZero() {
+			parts = append(parts, "started "+a.StartedAt.UTC().Format(time.RFC3339))
+		}
+	} else if s.Phase == "CoolingDown" && s.NextActionAt != nil {
+		parts = append(parts, "until "+s.NextActionAt.UTC().Format(time.RFC3339))
+	}
+	for _, part := range []string{s.Reason, s.Message} {
+		if part != "" {
+			parts = append(parts, part)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
+const targetCRD = "dorisscaletargets.autoscaling.doris.apache.org"
+
+// parentWaits are the Reconciled reasons of the cluster controller's normal
+// waits (condition.Wait). Any other False reason needs a change to the cluster.
+var parentWaits = map[string]bool{
+	condition.ReasonImageIdentityPending: true,
+	condition.ReasonWaitFEAvailable:      true,
+	condition.ReasonWaitBackendUpgrade:   true,
+	condition.ReasonWaitFERollout:        true,
+}
+
+// fail reports a failed check. An expected wait keeps the phase and only
+// records the reason. Anything else blocks the pool.
+func (p *Pool) fail(err error) {
+	if w, ok := waiting(err); ok {
+		p.wait(w)
+		return
+	}
+	var b *blockErr
+	if errors.As(err, &b) {
+		p.Block(b.reason, b.err)
+		return
+	}
+	reason := "SafetyCheckFailed"
+	if meta.IsNoMatchError(err) || apierrors.IsForbidden(err) {
+		reason = "Unsupported"
+		if meta.IsNoMatchError(err) && strings.Contains(err.Error(), "DorisScaleTarget") {
+			err = fmt.Errorf("the DorisScaleTarget API is not installed: apply the CRD %s of this Operator release (helm upgrade does not install CRDs). The pool continues once the CRD exists; restart the Operator afterwards so that it also watches the new objects (%w)", targetCRD, err)
+		}
+	}
+	p.Block(reason, err)
+}
+
+// arbitrate approves at most one plan per parent. Nothing starts while a pool
+// of the parent has an action. A scale-out goes before a scale-in. A pool that
+// cools down or waits for fresh samples while its recommendation is still
+// above its live count also keeps the scale-ins of other pools waiting, so a
+// step that just finished does not hand the next turn to a queued scale-in.
+// Among the rest, the pool that has waited longest goes first. pools must be
+// sorted by key.
+func arbitrate(busy bool, pools []*Pool, plans map[*Pool]*api.Action) *Pool {
+	up := ""
+	for _, p := range pools {
+		if a := plans[p]; up == "" && (p.upPending || a != nil && a.To > a.From) {
+			up = p.Status.Key
+		}
+	}
+	var winner *Pool
+	for _, p := range pools {
+		a := plans[p]
+		if a == nil {
+			continue
+		}
+		if busy {
+			p.Status.Reason, p.Status.Message = "Queued", "waiting for the step in progress in this cluster"
+			continue
+		}
+		if a.To < a.From && up != "" && up != p.Status.Key {
+			p.Status.Reason, p.Status.Message = "Queued", fmt.Sprintf("a scale-out of %s goes first", up)
+			continue
+		}
+		if winner == nil {
+			winner = p
+			continue
+		}
+		w := plans[winner]
+		if a.To > a.From && w.To < w.From || (a.To > a.From) == (w.To > w.From) && p.Status.WaitingSince.Before(winner.Status.WaitingSince) {
+			winner.Status.Reason, winner.Status.Message = "Queued", fmt.Sprintf("%s goes first", p.Status.Key)
+			winner = p
+			continue
+		}
+		p.Status.Reason, p.Status.Message = "Queued", fmt.Sprintf("%s goes first", winner.Status.Key)
+	}
+	return winner
 }
 
 func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
@@ -326,8 +436,21 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	}
 	st := &app.StatefulSet{}
 	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.Owner.GetNamespace(), Name: p.workload}, st); err != nil {
-		if apierrors.IsNotFound(err) && !managed && policy == nil {
-			return nil, p.release(ctx)
+		if apierrors.IsNotFound(err) && !managed {
+			if policy == nil {
+				return nil, p.release(ctx)
+			}
+			// A new group or CN component: the cluster controller has not
+			// created the workload yet. Quote its block if it has one.
+			if p.parent != "" && !p.parentWaiting {
+				p.Block("WorkloadNotCreated", fmt.Errorf("StatefulSet %s does not exist and the cluster is not reconciled: %s", p.workload, p.parent))
+				return nil, nil
+			}
+			wait := fmt.Errorf("waiting for StatefulSet %s to be created", p.workload)
+			if p.parent != "" {
+				wait = fmt.Errorf("%w; the cluster controller waits: %s", wait, p.parent)
+			}
+			return nil, Wait("WaitingForWorkload", wait)
 		}
 		return nil, err
 	}
@@ -381,7 +504,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 				return nil, err
 			}
 			if !p.stable() {
-				return nil, errors.New("waiting for stable workload before release")
+				return nil, Wait("WaitingForPods", errors.New("waiting for stable workload before release"))
 			}
 		}
 		return nil, p.release(ctx)
@@ -402,7 +525,19 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	}
 	if desired == api.Paused {
 		if !managed {
-			return nil, errors.New("Paused requires an existing takeover")
+			// Nothing was taken over, so there is nothing to pause. Paused
+			// keeps the pool unmanaged: no target, no HPA, no step.
+			done, err := p.remove(ctx, true)
+			if err != nil {
+				return nil, err
+			}
+			s.Mode, s.ReleaseReady, s.RecommendedReplicas, s.LastSample = api.Paused, false, 0, nil
+			s.Phase, s.Reason = "Pausing", "NotManaged"
+			if done {
+				s.Phase = api.Paused
+			}
+			s.Message = "the pool was never taken over; the Operator does not manage it while Paused"
+			return nil, nil
 		}
 		s.Mode = api.Paused
 		s.ReleaseReady = false
@@ -442,16 +577,25 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	}
 	if !p.stable() {
 		s.Phase = "WaitingForPods"
-		if s.HPAName != "" {
-			_, err := p.syncTarget(ctx)
-			return nil, err
+		if p.parent != "" {
+			s.Message = "waiting for the cluster controller: " + p.parent
 		}
-		return nil, nil
+		var err error
+		if s.HPAName != "" {
+			_, err = p.syncTarget(ctx)
+		}
+		// A rollout or restart changes what the members serve. The next
+		// step needs samples taken after the workload has settled.
+		if settle := metav1.NewTime(p.now.Add(2 * Poll).UTC().Truncate(time.Second)); s.SampleAfter == nil || s.SampleAfter.Before(&settle) {
+			s.SampleAfter = &settle
+		}
+		return nil, err
 	}
 	if !managed && (n != p.declared || n < policy.MinReplicas || n > policy.MaxReplicas) {
 		return nil, errors.New("initial live replicas must match declared replicas and policy bounds")
 	}
 	if err := p.engine.executor.Inspect(ctx, p); err != nil {
+		p.refreshRecommendation(ctx)
 		return nil, err
 	}
 	if err := Validate(policy, s.Key, p.Owner.GetName(), s.ComputeGroupID); err != nil {
@@ -487,12 +631,16 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		s.Reason = "WaitingForHPA"
 		return nil, nil
 	}
+	to := step(policy, n, s.RecommendedReplicas)
 	if s.NextActionAt != nil && p.now.Before(s.NextActionAt.Time) {
 		s.Phase = "CoolingDown"
+		p.upPending = to > n
 		return nil, nil
 	}
-	to := step(policy, n, s.RecommendedReplicas)
 	if to == n {
+		if n > policy.MaxReplicas && !scaleInAllowed(policy) {
+			s.Message = fmt.Sprintf("%d replicas exceed maxReplicas %d, but scale-in is disabled, so the pool stays at %d", n, policy.MaxReplicas, n)
+		}
 		return nil, nil
 	}
 	if !p.healthy {
@@ -500,6 +648,14 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		return nil, nil
 	}
 	if err := p.verifyMetrics(ctx, to); err != nil {
+		if w, ok := waiting(err); ok {
+			s.Reason, s.Message = w.reason, w.err.Error()
+			p.upPending = to > n
+			return nil, nil
+		}
+		if to < n && n > policy.MaxReplicas {
+			err = fmt.Errorf("%w; %d replicas exceed maxReplicas %d, and a member is removed only when fresh demand fits %d replicas", err, n, policy.MaxReplicas, to)
+		}
 		p.Block("WaitingForMetrics", err)
 		return nil, nil
 	}
@@ -574,15 +730,29 @@ func (p *Pool) resume(ctx context.Context) error {
 	}
 	if !p.stable() {
 		s.Reason = "WaitingForPods"
+		if p.parent != "" {
+			s.Message = "waiting for the cluster controller: " + p.parent
+		}
 		return nil
 	}
 	if *p.STS.Spec.Replicas == a.From {
 		if a.To > a.From {
+			// The cluster controller applies the new count.
+			s.Reason = "WaitingForWorkload"
+			if p.parent != "" {
+				s.Message = "waiting for the cluster controller: " + p.parent
+			}
 			return nil
 		}
 		pod := p.Pod(a.Ordinal)
 		if pod == nil || pod.UID != a.PodUID || p.ContainerID(pod) != a.ContainerID {
-			return errors.New("retiring pod identity changed")
+			now := "no ready Pod"
+			if pod != nil {
+				now = fmt.Sprintf("UID %s, container %s", pod.UID, shortID(p.ContainerID(pod)))
+			}
+			return fmt.Errorf("retiring Pod %s-%d changed during step %d->%d (stage %s): recorded UID %s, container %s; now %s. "+
+				"The Operator sends no further SQL for this step. A DBA must check backend %s (%s) in SHOW BACKENDS and the MS node list before anything continues",
+				p.STS.Name, a.Ordinal, a.From, a.To, a.Stage, a.PodUID, shortID(a.ContainerID), now, a.BackendID, a.Endpoint)
 		}
 		return p.engine.executor.Advance(ctx, p, approved)
 	}

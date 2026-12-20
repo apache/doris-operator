@@ -17231,6 +17231,13 @@ spec:
                             lastProgress:
                               format: date-time
                               type: string
+                            loadRequests:
+                              description: |-
+                                LoadRequests is the Stream Load request total of the retiring backend
+                                at the last idle check. A change shows a load that started and ended
+                                between two checks.
+                              format: int64
+                              type: integer
                             ordinal:
                               format: int32
                               type: integer
@@ -17256,6 +17263,12 @@ spec:
                             to:
                               format: int32
                               type: integer
+                            trafficAt:
+                              description: |-
+                                TrafficAt records when work reappeared on the retiring backend after
+                                it had been idle. The drain then needs a longer quiet window.
+                              format: date-time
+                              type: string
                             warmup:
                               properties:
                                 mode:
@@ -30688,6 +30701,13 @@ spec:
                             lastProgress:
                               format: date-time
                               type: string
+                            loadRequests:
+                              description: |-
+                                LoadRequests is the Stream Load request total of the retiring backend
+                                at the last idle check. A change shows a load that started and ended
+                                between two checks.
+                              format: int64
+                              type: integer
                             ordinal:
                               format: int32
                               type: integer
@@ -30713,6 +30733,12 @@ spec:
                             to:
                               format: int32
                               type: integer
+                            trafficAt:
+                              description: |-
+                                TrafficAt records when work reappeared on the retiring backend after
+                                it had been idle. The drain then needs a longer quiet window.
+                              format: date-time
+                              type: string
                             warmup:
                               properties:
                                 mode:

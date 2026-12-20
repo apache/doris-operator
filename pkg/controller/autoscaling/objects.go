@@ -142,6 +142,10 @@ func (p *Pool) readPods(ctx context.Context) error {
 		}
 	}
 	if len(p.Pods) == 0 {
+		if st.Status.ReadyReplicas < *st.Spec.Replicas || st.Status.CurrentRevision != st.Status.UpdateRevision {
+			// A one-member pool has no Pod for a moment during a rollout.
+			return Wait("WaitingForPods", fmt.Errorf("no Pod of StatefulSet %s exists yet", st.Name))
+		}
 		return errors.New("empty pod selection")
 	}
 	return nil
@@ -325,6 +329,19 @@ func (p *Pool) syncTarget(ctx context.Context) (bool, error) {
 		}
 	}
 	return active && able, nil
+}
+
+// refreshRecommendation shows the latest HPA recommendation when a check fails
+// before syncTarget runs, so a blocked pool does not display a stale one. It
+// changes no object.
+func (p *Pool) refreshRecommendation(ctx context.Context) {
+	if p.Status.TargetName == "" {
+		return
+	}
+	var t api.DorisScaleTarget
+	if err := p.Client.Get(ctx, p.childKey(), &t); err == nil && p.owned(&t) && t.DeletionTimestamp.IsZero() {
+		p.Status.RecommendedReplicas = t.Spec.Replicas
+	}
 }
 
 func (p *Pool) mark(ctx context.Context, enable bool) error {

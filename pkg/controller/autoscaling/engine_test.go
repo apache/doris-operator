@@ -275,11 +275,11 @@ func TestSelectorIsolation(t *testing.T) {
 
 func TestDrainRequiresEveryCounter(t *testing.T) {
 	for _, bad := range []string{"", "wal_total_count : 0", "wal_total_count: 0", "wal_total_count: 0\nfragment_executing_count: 1", "fragment_executing_count: 0\nwal_total_count: NaN"} {
-		if readCounters(strings.NewReader(bad), true, "wal_total_count", "fragment_executing_count") == nil {
+		if _, err := readCounters(strings.NewReader(bad), true, "wal_total_count", "fragment_executing_count"); err == nil {
 			t.Error(bad)
 		}
 	}
-	if err := readCounters(strings.NewReader("fragment_executing_count : 0\r\nwal_total_count : 0\r\n"), true, "wal_total_count", "fragment_executing_count"); err != nil {
+	if _, err := readCounters(strings.NewReader("fragment_executing_count : 0\r\nwal_total_count : 0\r\n"), true, "wal_total_count", "fragment_executing_count"); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -366,7 +366,7 @@ func TestIdentityAndWarmup(t *testing.T) {
 func TestBEProbeRequestsBRPCConsoleOutput(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/metrics" {
-			fmt.Fprint(w, "doris_be_streaming_load_current_processing 0\ndoris_be_load_channel_count 0\n")
+			fmt.Fprint(w, "doris_be_streaming_load_current_processing 0\ndoris_be_load_channel_count 0\ndoris_be_streaming_load_requests_total 7\n")
 			return
 		}
 		if r.URL.Query().Get("console") != "1" {
@@ -386,8 +386,8 @@ func TestBEProbeRequestsBRPCConsoleOutput(t *testing.T) {
 	}
 	pod := &core.Pod{Status: core.PodStatus{PodIP: host}}
 	be := &mysql.Backend{Status: `{"currentFragmentNum":0,"isLoadDisabled":false,"isQueryDisabled":false}`, HttpPort: port, BrpcPort: port}
-	if err := checkDrain(context.Background(), pod, be, true); err != nil {
-		t.Fatal(err)
+	if loads, err := checkDrain(context.Background(), pod, be, true); err != nil || loads != 7 {
+		t.Fatal(loads, err)
 	}
 }
 

@@ -62,7 +62,11 @@ func readView(p *scaling.Pool, backends []*mysql.Backend, retiring bool) (cnView
 			seen[be.BackendID] = true
 		}
 		if !target && member == nil {
-			return view, fmt.Errorf("CN %d is not registered", i)
+			err := fmt.Errorf("CN %d (Pod %s-%d) is not registered in FE", i, p.STS.Name, i)
+			if p.Joining(i) {
+				return view, scaling.Wait("WaitingForRegistration", err)
+			}
+			return view, err
 		}
 		if i == n-1 {
 			view.last = member
@@ -75,15 +79,27 @@ func readView(p *scaling.Pool, backends []*mysql.Backend, retiring bool) (cnView
 		if seen[be.BackendID] {
 			continue
 		}
-		if !be.Alive || be.SystemDecommissioned || be.BackendID == "" || retiring && be.BackendID == p.Status.Action.BackendID {
-			return view, errors.New("unexpected or unhealthy retained backend")
+		if retiring && be.BackendID == p.Status.Action.BackendID {
+			a := p.Status.Action
+			return view, fmt.Errorf("retiring CN %d (BackendId %s, recorded at %s) now appears at %s, outside its Pod. "+
+				"The Operator sends no further SQL for this step. A DBA must check the backend before anything continues", a.Ordinal, be.BackendID, a.Endpoint, scaling.Endpoint(be))
+		}
+		if !be.Alive || be.SystemDecommissioned || be.BackendID == "" {
+			if !be.SystemDecommissioned && be.BackendID != "" && (be.LastHeartbeat == nil || *be.LastHeartbeat == "") {
+				// It never sent a heartbeat: still registering, for example
+				// the regular BE of a cluster that is being created.
+				return view, scaling.Wait("WaitingForRegistration", fmt.Errorf("backend outside this CN pool is still registering: %s", scaling.Describe(be)))
+			}
+			return view, fmt.Errorf("backend outside this CN pool is not healthy: %s. If it is a leftover of a CN that was removed by hand, a DBA can drop it with ALTER SYSTEM DROPP BACKEND after checking; otherwise repair it. The pool takes no step until then",
+				scaling.Describe(be))
 		}
 		retained = append(retained, be.BackendID+":"+scaling.Endpoint(be))
 	}
 	sort.Strings(retained)
 	view.retained = scaling.Digest(retained)
-	if retiring && view.retained != p.Status.Action.RetainedHash {
-		return view, errors.New("retained CN or BE membership changed")
+	if a := p.Status.Action; retiring && view.retained != a.RetainedHash {
+		return view, fmt.Errorf("the retained CN or BE members changed during step %d->%d (stage %s): a BackendId, endpoint, Pod UID or container differs from the recorded set. "+
+			"The Operator sends no further SQL for this step. A DBA must check SHOW BACKENDS and Pod restarts before anything continues", a.From, a.To, a.Stage)
 	}
 	return view, nil
 }
@@ -339,7 +355,7 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView,
 			return errors.New("CN scheduling flags changed")
 		}
 		if !disabled {
-			return errors.New("waiting for disabled CN scheduling on all FEs")
+			return scaling.Wait("WaitingForFESync", errors.New("waiting for disabled CN scheduling on all FEs"))
 		}
 		p.Stage("WaitingForDrain")
 		if err := automaticDrop(db); err != nil {
