@@ -1,9 +1,14 @@
 # Experimental pool autoscaling
 
 Install the CRDs in `config/crd/bases/crds.yaml` with server-side apply and
-update the Operator role before upgrading the Operator. No existing pool
-opts in on upgrade. Keep the target CRD installed until every managed pool
-has been released.
+update the Operator role before upgrading the Operator. `helm upgrade` does
+not update CRDs. With the old CRDs the API server drops the `elasticity`
+field, and no pool is created. Without the
+`dorisscaletargets.autoscaling.doris.apache.org` CRD a pool reports
+`Unsupported` and names that CRD; it continues once the CRD exists. Restart
+the Operator afterwards so that it also watches the new objects. No existing
+pool opts in on upgrade. Keep the target CRD installed until every managed
+pool has been released.
 
 A policy belongs in `spec.computeGroups[].elasticity` on a
 DorisDisaggregatedCluster or `spec.cnSpec.elasticity` on a DorisCluster.
@@ -53,7 +58,27 @@ Change to `Auto` to transfer control at the current stable count. Each
 action changes one replica. Leave the declared count alone during Auto.
 The cooldown starts after the action finishes and defaults to 15 minutes
 for compute groups and 5 minutes for CN. A new action requires fresh
-metric samples. One action can run per parent.
+metric samples, also after a rollout or restart of the pool. One action can
+run per parent. A scale-out goes first: while one pool cools down or waits
+for fresh samples with a recommendation above its count, the scale-ins of
+other pools show `reason: Queued`.
+
+`maxReplicas` limits scale-out. If you lower it below the live count, the
+pool removes members only while scale-in is enabled and fresh demand fits
+the smaller count. The status says when a pool stays above `maxReplicas`.
+This differs from a plain HPA, which shrinks a workload at once.
+
+`phase: Blocked` and Warning events mean that the Operator needs attention.
+Expected waits keep their phase and show the reason: `WaitingForWorkload`,
+`WaitingForPods`, `WaitingForRegistration` for a member that became Ready
+less than five minutes ago, `WaitingForMetrics`, `WaitingForPerformance`,
+`WaitingForDrain` and `WaitingForFESync`. A step without progress for 15
+minutes reports `ProgressDeadlineExceeded` with a Warning. When the cluster
+controller is blocked, for example by a quota or an invalid group, the pool
+quotes its `Reconciled` condition.
+
+`Paused` on a pool that was never taken over keeps it unmanaged:
+`phase: Paused`, `reason: NotManaged`, with no target and no HPA.
 
 The Operator rechecks resource metrics through metrics.k8s.io. For custom
 and external metrics grant the Operator read access separately to the
@@ -129,7 +154,18 @@ Confirm spare capacity, failure domains and query completion independently.
 The Operator checks registration, advancing heartbeats, fragments, load
 channels, Stream Load and WAL. It cannot follow a complete client request
 across distributed query stages or prove that an external router drained.
-Keep scale-in off if these conditions cannot be verified.
+Keep scale-in off if these conditions cannot be verified. If work comes
+back to a retiring backend after it was idle, FE no longer schedules that
+backend, so a client may be writing to it directly. This includes a Stream
+Load that starts and ends between two checks: the Operator compares the
+backend's `streaming_load_requests_total`. The pool then reports
+`DirectTrafficSuspected` and continues only after five minutes without any
+work. Stop such clients. Detection is only a safety net: it sees work
+that arrives while the Operator watches the drain.
+
+A decommission that someone submits by hand cannot be cancelled on a
+compute group: Doris in shared-storage mode rejects `CANCEL DECOMMISSION`.
+The Operator never takes over, widens or cancels it.
 
 Set `scaleIn.enabled` to true only after these checks. Automatic compute
 group removal always uses MS decommission and all registered FE views,
@@ -140,8 +176,13 @@ Operator shows a failed statement in the pool status and sends it again.
 To cancel before submission, set the mode to `Paused`. The Operator then
 restores scheduling. Allow access to FE SQL, MS management HTTP for
 compute groups, BE HTTP metrics and BRPC bvars. Investigate uncertain
-submissions using the persisted action, FE audit log and MS state. Never
-clear an action or force-delete its Pod to bypass a wait.
+submissions using the persisted action, FE audit log and MS state. If a
+compute group DECOMMISSION was recorded but neither MS nor FE shows it, for
+example because the Operator stopped in between, the pool reports
+`SubmissionUnknown` and names the statement. The Operator never sends it
+again: if the FE audit log does not contain it, submit it once by hand and
+the step continues. Never clear an action or force-delete its Pod to
+bypass a wait.
 
 Compute groups follow the Doris balance policy. `warmup.mode` defaults
 to `FollowDoris`. Neither this mode nor `Disabled` sends extra warmup SQL.
@@ -151,12 +192,22 @@ on each table. Specify up to 32 entries in `warmup.tables`, each with
 use. Expansion runs one job at a time and waits for its recorded JobId.
 The Operator observes tablet counts over three minutes. Verify the
 rebalancer and data placement separately, especially for colocated tables.
+The Operator never submits a job twice. If the job is cancelled, fails or
+disappears, or if a submission has no recorded JobId, the pool reports
+`WarmupFailed` or `SubmissionUnknown`. Set the mode to `Paused` to end the
+step at its new count without the remaining warmup. An event records this,
+and you can then release the pool or return to `Auto`.
 
 Optional `warmup.verifyPerformance` requires a trusted external metric
 `doris_compute_group_performance_verified` selected by cluster and
-compute_group_id. Publish 1 only for a complete successful window per
-your P95, error and remote-read budgets. Omit the series on missing data.
-This check gates further actions. It does not roll back a completed step.
+compute_group_id. Grant the Operator `list` on it like the other external
+metrics. Publish 1 only for a complete successful window per your P95,
+error and remote-read budgets. Omit the series on missing data. A missing
+or old window is a wait (`WaitingForPerformance`), including a metrics API
+that answers 404 because no series of the metric exists. A value other
+than 1 or another metrics API error, such as a missing permission, blocks
+the pool with `WarmupUnverified`. This check gates further actions. It does not roll
+back a completed step.
 
 ## Release before removing a group or downgrading
 
@@ -170,3 +221,11 @@ This check gates further actions. It does not roll back a completed step.
 An early removal can produce `ReleaseBlocked`. Restore the same pool key
 and policy, then follow the release steps. Resolve any unexpected changes
 of Pod, backend or workload identity before continuing.
+
+A retirement stops for good when its member changes during the step: a new
+Pod UID, a restarted container, a new BackendId or endpoint, or a change of
+a retained member. The message names the ordinal and Pod and shows the
+recorded and the current values. The Operator sends no further SQL for this
+step. Check the backend in `SHOW BACKENDS`, the MS node list for compute
+groups, and the Pod's restarts before you decide how to finish the
+retirement by hand.

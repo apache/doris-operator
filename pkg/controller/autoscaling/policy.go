@@ -199,18 +199,20 @@ func validateMetric(m v2.MetricSpec, key, cluster, groupID string) error {
 	return fmt.Errorf("invalid metric target type or value")
 }
 
+func enabled(rule *v2.HPAScalingRules) bool {
+	return rule == nil || ptr.Deref(rule.SelectPolicy, v2.MaxChangePolicySelect) != v2.DisabledPolicySelect
+}
+
+// scaleInAllowed reports whether the policy lets the Operator remove members.
+func scaleInAllowed(p *api.Policy) bool {
+	return p.ScaleIn.Enabled && (p.Behavior == nil || enabled(p.Behavior.ScaleDown))
+}
+
 func step(p *api.Policy, n, r int32) int32 {
-	var up, down *v2.HPAScalingRules
-	if p.Behavior != nil {
-		up, down = p.Behavior.ScaleUp, p.Behavior.ScaleDown
-	}
-	enabled := func(rule *v2.HPAScalingRules) bool {
-		return rule == nil || ptr.Deref(rule.SelectPolicy, v2.MaxChangePolicySelect) != v2.DisabledPolicySelect
-	}
-	if r > n && n < p.MaxReplicas && enabled(up) {
+	if r > n && n < p.MaxReplicas && (p.Behavior == nil || enabled(p.Behavior.ScaleUp)) {
 		return n + 1
 	}
-	if r < n && n > p.MinReplicas && p.ScaleIn.Enabled && enabled(down) {
+	if r < n && n > p.MinReplicas && scaleInAllowed(p) {
 		return n - 1
 	}
 	return n

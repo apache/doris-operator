@@ -166,4 +166,11 @@ type Action struct {
 	JobID         string          `json:"jobId,omitempty"`
 	BalanceHash   string          `json:"balanceHash,omitempty"`
 	StableSince   *metav1.Time    `json:"stableSince,omitempty"`
+	// TrafficAt records when work reappeared on the retiring backend after
+	// it had been idle. The drain then needs a longer quiet window.
+	TrafficAt *metav1.Time `json:"trafficAt,omitempty"`
+	// LoadRequests is the Stream Load request total of the retiring backend
+	// at the last idle check. A change shows a load that started and ended
+	// between two checks.
+	LoadRequests *int64 `json:"loadRequests,omitempty"`
 }

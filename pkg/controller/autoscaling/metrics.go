@@ -33,6 +33,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
+// errNoSamples is a metrics API answer without any series.
+var errNoSamples = errors.New("no metric samples")
+
 // A recommendation can survive its samples. Independently read the metrics
 // API before each step. No stabilization, rates or recommendations live here.
 type metricReader struct {
@@ -61,6 +64,10 @@ func (r metricReader) read(ctx context.Context, path string, q url.Values) ([]sa
 		return nil, err
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		// An adapter does not list a metric while it has no series at all.
+		return nil, fmt.Errorf("%w (metrics API %s: %s)", errNoSamples, path, resp.Status)
+	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("metrics API %s: %s", path, resp.Status)
 	}
@@ -71,7 +78,7 @@ func (r metricReader) read(ctx context.Context, path string, q url.Values) ([]sa
 		return nil, err
 	}
 	if len(out.Items) == 0 {
-		return nil, errors.New("no metric samples")
+		return nil, errNoSamples
 	}
 	return out.Items, nil
 }
@@ -104,7 +111,7 @@ func (p *Pool) verifyMetrics(ctx context.Context, to int32) error {
 		}
 	}
 	if len(failures) > 0 && (!up || !supported) {
-		return errors.Join(failures...)
+		return joinErrors("WaitingForMetrics", failures)
 	}
 	if !supported {
 		return errors.New("fresh samples do not support this step")
@@ -171,8 +178,12 @@ func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time
 	seen := map[string]bool{}
 	for _, s := range samples {
 		ts := s.Timestamp.Time
-		if ts.After(p.now.Add(5*time.Second)) || p.now.Sub(ts) > 90*time.Second || p.Status.SampleAfter != nil && !ts.After(p.Status.SampleAfter.Time) {
-			return 0, time.Time{}, errors.New("waiting for fresh metrics")
+		if ts.After(p.now.Add(5*time.Second)) || p.now.Sub(ts) > 90*time.Second {
+			return 0, time.Time{}, fmt.Errorf("metric sample from %s is stale or in the future", ts.UTC().Format(time.RFC3339))
+		}
+		if p.Status.SampleAfter != nil && !ts.After(p.Status.SampleAfter.Time) {
+			// The policy, the HPA or the workload changed at SampleAfter.
+			return 0, time.Time{}, Wait("WaitingForMetrics", fmt.Errorf("waiting for metric samples newer than %s", p.Status.SampleAfter.UTC().Format(time.RFC3339)))
 		}
 		if oldest.IsZero() || ts.Before(oldest) {
 			oldest = ts

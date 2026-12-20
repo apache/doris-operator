@@ -30,6 +30,7 @@ import (
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	v2 "k8s.io/api/autoscaling/v2"
+	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
@@ -93,10 +94,62 @@ func (p *Pool) performance(ctx context.Context) error {
 	ratio, ts, err := p.measure(ctx, v2.MetricSpec{External: &v2.ExternalMetricSource{
 		Metric: v2.MetricIdentifier{Name: "doris_compute_group_performance_verified", Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"cluster": p.Owner.GetName(), "compute_group_id": p.Status.ComputeGroupID}}},
 		Target: v2.MetricTarget{Type: v2.ValueMetricType, Value: &one}}})
-	if err != nil || ratio != 1 || p.Status.Action != nil && !ts.After(p.Status.Action.LastProgress.Time) {
-		return errors.New("WarmupUnverified: no fresh successful performance window")
+	if err == nil && p.Status.Action != nil && !ts.After(p.Status.Action.LastProgress.Time) {
+		err = Wait("WaitingForPerformance", errors.New("the latest window started before this stage"))
+	}
+	if err != nil {
+		// The adapter omits the series until a complete window exists. Any
+		// other failure, such as a missing permission, needs a change.
+		if _, ok := waiting(err); ok || errors.Is(err, errNoSamples) {
+			return Wait("WaitingForPerformance", fmt.Errorf("WarmupUnverified: waiting for a fresh successful performance window (%s)", err.Error()))
+		}
+		return Blocked("WarmupUnverified", fmt.Errorf("cannot read the performance window: %w", err))
+	}
+	if ratio != 1 {
+		return Blocked("WarmupUnverified", fmt.Errorf("the performance window of compute group %s is not successful (value %v)", p.Status.ComputeGroupID, ratio))
 	}
 	return nil
+}
+
+// warmupEnded handles a one-time warmup job that ended without FINISHED or
+// that FE no longer lists. The step has already added its members, and the
+// Operator never submits the job again. Paused ends the step without the
+// remaining warmup; otherwise the pool stays blocked and says so.
+func (p *Pool) warmupEnded(what string) error {
+	if p.abandonWarmup(what) {
+		return nil
+	}
+	a := p.Status.Action
+	return Blocked("WarmupFailed", fmt.Errorf("%s during step %d->%d; the Operator does not submit it again. Set mode to Paused to keep %d replicas without the remaining warmup",
+		what, a.From, a.To, a.To))
+}
+
+// submissionUnknown blocks a step whose warmup submission has no recorded
+// JobId. The Operator never submits it again.
+func (p *Pool) submissionUnknown(cause string) error {
+	a := p.Status.Action
+	return Blocked("SubmissionUnknown", fmt.Errorf("the result of a warmup submission is unknown (%s) during step %d->%d; check the FE audit log for WARM UP COMPUTE GROUP. The Operator does not send it again. Set mode to Paused to keep %d replicas without the remaining warmup",
+		cause, a.From, a.To, a.To))
+}
+
+// abandonWarmup ends the step at its committed count when the pool is Paused,
+// without the remaining tables and without the performance check, which only
+// gates further steps.
+func (p *Pool) abandonWarmup(what string) bool {
+	if mode(p.Policy) != api.Paused {
+		return false
+	}
+	a := p.Status.Action
+	if a.Warmup != nil {
+		a.TableIndex = int32(len(a.Warmup.Tables))
+	}
+	a.JobID = ""
+	p.Stage("Completed")
+	if p.engine != nil && p.engine.recorder != nil {
+		p.engine.recorder.Eventf(p.Owner, core.EventTypeNormal, "ElasticityWarmupAbandoned", "%s %s; step %d->%d ends at %d replicas without the remaining warmup because the pool is Paused",
+			p.Status.Key, what, a.From, a.To, a.To)
+	}
+	return true
 }
 
 // Match CloudTabletRebalancer.isTransferValid in Doris 4.1.5. FE uses
@@ -143,7 +196,10 @@ func groupBalanced(db *mysql.DB, counts []int64) (bool, error) {
 func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, counts []int64) error {
 	a := p.Status.Action
 	if a.Stage == "SubmittingWarmup" {
-		return errors.New("SubmissionUnknown: verify the warmup submission in FE audit logs")
+		if p.abandonWarmup("the result of a warmup submission is unknown (no JobId was recorded)") {
+			return nil
+		}
+		return p.submissionUnknown("no JobId was recorded")
 	}
 	if a.Stage == "Verifying" || a.Stage == "Balancing" {
 		p.Stage("Balancing")
@@ -182,10 +238,10 @@ func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, coun
 				ID string `db:"JobId"`
 			}
 			if err := db.USelect(&jobs, query); err != nil || len(jobs) != 1 {
-				return errors.New("SubmissionUnknown: warmup returned no unique JobId")
+				return p.submissionUnknown("the submission returned no unique JobId")
 			}
 			if id, err := strconv.ParseUint(jobs[0].ID, 10, 64); err != nil || id == 0 {
-				return errors.New("SubmissionUnknown: invalid JobId")
+				return p.submissionUnknown("the submission returned an invalid JobId")
 			}
 			a.JobID = jobs[0].ID
 			p.Stage("Warming")
@@ -203,7 +259,7 @@ func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, coun
 			return err
 		}
 		if len(jobs) != 1 || jobs[0].ID != a.JobID {
-			return errors.New("missing warmup job")
+			return p.warmupEnded(fmt.Sprintf("warmup job %d is no longer listed by FE", id))
 		}
 		switch jobs[0].Status {
 		case "FINISHED":
@@ -213,7 +269,7 @@ func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, coun
 		case "PENDING", "RUNNING":
 			p.Stage("Warming")
 		default:
-			return fmt.Errorf("warmup job %d in state %s", id, jobs[0].Status)
+			return p.warmupEnded(fmt.Sprintf("warmup job %d is %s", id, jobs[0].Status))
 		}
 		return nil
 	}

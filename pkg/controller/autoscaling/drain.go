@@ -74,9 +74,26 @@ func ReadStatus(be *mysql.Backend) (BackendStatus, error) {
 	return s, nil
 }
 
+// Describe summarizes a backend for status messages.
+func Describe(be *mysql.Backend) string {
+	if be == nil {
+		return "not registered"
+	}
+	heartbeat := "none"
+	if be.LastHeartbeat != nil && *be.LastHeartbeat != "" {
+		heartbeat = *be.LastHeartbeat
+	}
+	return fmt.Sprintf("BackendId %s at %s, alive=%t, decommissioned=%t, last heartbeat %s, heartbeat failures %d",
+		be.BackendID, Endpoint(be), be.Alive, be.SystemDecommissioned, heartbeat, be.HeartbeatFailureCounter)
+}
+
 func (p *Pool) CheckBackend(i int32, be *mysql.Backend, retiring bool) error {
-	if be == nil || !p.MatchesHost(p.Pod(i), be.Host) || be.BackendID == "" || be.HeartbeatPort <= 0 || !be.Alive || be.LastHeartbeat == nil || *be.LastHeartbeat == "" || be.HeartbeatFailureCounter != 0 {
-		return fmt.Errorf("backend %d is not healthy or has an ambiguous identity", i)
+	registering := be == nil || !be.Alive || be.LastHeartbeat == nil || *be.LastHeartbeat == "" || be.HeartbeatFailureCounter != 0
+	if registering && !retiring && p.Joining(i) {
+		return Wait("WaitingForRegistration", fmt.Errorf("backend %d (Pod %s-%d) is still registering: %s", i, p.STS.Name, i, Describe(be)))
+	}
+	if registering || !p.MatchesHost(p.Pod(i), be.Host) || be.BackendID == "" || be.HeartbeatPort <= 0 {
+		return fmt.Errorf("backend %d is not healthy or has an ambiguous identity: %s", i, Describe(be))
 	}
 	if _, err := strconv.ParseUint(be.BackendID, 10, 64); err != nil {
 		return errors.New("invalid BackendId")
@@ -85,8 +102,24 @@ func (p *Pool) CheckBackend(i int32, be *mysql.Backend, retiring bool) error {
 	if err != nil {
 		return err
 	}
-	if !retiring && (be.SystemDecommissioned || *status.QueryDisabled || *status.LoadDisabled) {
-		return fmt.Errorf("backend %d is not serving", i)
+	if !retiring {
+		var off []string
+		if be.SystemDecommissioned {
+			off = append(off, "decommissioned")
+		}
+		if *status.QueryDisabled {
+			off = append(off, "with queries disabled")
+		}
+		if *status.LoadDisabled {
+			off = append(off, "with loads disabled")
+		}
+		if len(off) > 0 {
+			err := fmt.Errorf("backend %d (BackendId %s at %s) is not serving: FE shows it %s", i, be.BackendID, Endpoint(be), strings.Join(off, ", "))
+			if be.SystemDecommissioned {
+				return fmt.Errorf("%w. If someone is retiring it by hand, the Operator does not take over or widen that retirement; it waits until the member serves again or the manual retirement is finished", err)
+			}
+			return err
+		}
 	}
 	if p.Group == nil && (be.NodeRole != "computation" || be.TabletNum != 0) {
 		return fmt.Errorf("CN %d must have NodeRole=computation and TabletNum=0", i)
@@ -94,7 +127,9 @@ func (p *Pool) CheckBackend(i int32, be *mysql.Backend, retiring bool) error {
 	if retiring {
 		a := p.Status.Action
 		if a.BackendID != be.BackendID || a.Endpoint != Endpoint(be) {
-			return errors.New("backend identity changed")
+			return fmt.Errorf("retiring backend %d changed during step %d->%d (stage %s): recorded BackendId %s at %s, now BackendId %s at %s. "+
+				"The Operator sends no further SQL for this step. A DBA must check whether the backend registered again (SHOW BACKENDS and the MS node list) before anything continues",
+				i, a.From, a.To, a.Stage, a.BackendID, a.Endpoint, be.BackendID, Endpoint(be))
 		}
 	}
 	return nil
@@ -102,27 +137,34 @@ func (p *Pool) CheckBackend(i int32, be *mysql.Backend, retiring bool) error {
 
 var probeClient = &http.Client{Timeout: 4 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 
-func counters(ctx context.Context, host string, port int, path string, idle bool, names ...string) error {
+// loadRequests is the total of Stream Load requests that a backend received.
+// The gauges only show work in progress at the moment of a check; the total
+// also shows a short load that started and ended between two checks.
+const loadRequests = "streaming_load_requests_total"
+
+func counters(ctx context.Context, host string, port int, path string, idle bool, names ...string) (map[string]float64, error) {
 	if net.ParseIP(host) == nil || port < 1 || port > 65535 {
-		return errors.New("invalid BE metrics endpoint")
+		return nil, errors.New("invalid BE metrics endpoint")
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort(host, strconv.Itoa(port))+path, nil)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	resp, err := probeClient.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("BE metrics returned %s", resp.Status)
+		return nil, fmt.Errorf("BE metrics returned %s", resp.Status)
 	}
 	return readCounters(io.LimitReader(resp.Body, 16<<20), idle, names...)
 }
 
-func readCounters(r io.Reader, idle bool, names ...string) error {
-	found := map[string]bool{}
+// readCounters returns the named BE metrics. While idle, every gauge must be
+// zero; the request total is only read.
+func readCounters(r io.Reader, idle bool, names ...string) (map[string]float64, error) {
+	found := map[string]float64{}
 	scan := bufio.NewScanner(r)
 	for scan.Scan() {
 		fields := strings.Fields(scan.Text())
@@ -141,61 +183,114 @@ func readCounters(r io.Reader, idle bool, names ...string) error {
 				value = fields[2]
 			}
 			v, err := strconv.ParseFloat(value, 64)
-			if err != nil || v < 0 || math.IsInf(v, 0) || math.IsNaN(v) || idle && v != 0 {
-				return fmt.Errorf("waiting for zero %s", name)
+			if err != nil || v < 0 || math.IsInf(v, 0) || math.IsNaN(v) {
+				return nil, fmt.Errorf("invalid BE counter %s value %q", name, value)
 			}
-			found[name] = true
+			if idle && v != 0 && name != loadRequests {
+				return nil, Wait("WaitingForDrain", fmt.Errorf("waiting for zero %s (now %v)", name, v))
+			}
+			found[name] = v
 		}
 	}
 	if err := scan.Err(); err != nil {
-		return err
+		return nil, err
 	}
 	for _, name := range names {
-		if !found[name] {
-			return fmt.Errorf("missing BE counter %s", name)
+		if _, ok := found[name]; !ok {
+			return nil, fmt.Errorf("missing BE counter %s", name)
 		}
 	}
-	return nil
+	return found, nil
 }
 
 // BE metrics and bvars are separate in Doris 4.1. A missing signal must
 // never be interpreted as an idle writer or an empty WAL.
 func CheckDrainSignals(ctx context.Context, pod *core.Pod, be *mysql.Backend) error {
-	return checkDrain(ctx, pod, be, false)
+	_, err := checkDrain(ctx, pod, be, false)
+	return err
 }
 
-func checkDrain(ctx context.Context, pod *core.Pod, be *mysql.Backend, idle bool) error {
+// checkDrain returns the Stream Load request total of an idle backend.
+func checkDrain(ctx context.Context, pod *core.Pod, be *mysql.Backend, idle bool) (int64, error) {
 	s, err := ReadStatus(be)
 	if err != nil {
-		return err
+		return 0, err
 	}
-	if *s.Fragments < 0 || idle && *s.Fragments != 0 {
-		return errors.New("waiting for query fragments")
+	if *s.Fragments < 0 {
+		return 0, errors.New("invalid query fragment count")
 	}
-	if err := counters(ctx, pod.Status.PodIP, be.HttpPort, "/metrics", idle, "streaming_load_current_processing", "load_channel_count"); err != nil {
-		return err
+	if idle && *s.Fragments != 0 {
+		return 0, Wait("WaitingForDrain", fmt.Errorf("waiting for %d query fragments to finish", *s.Fragments))
+	}
+	values, err := counters(ctx, pod.Status.PodIP, be.HttpPort, "/metrics", idle, "streaming_load_current_processing", "load_channel_count", loadRequests)
+	if err != nil {
+		return 0, err
 	}
 	// BRPC serves HTML to Go clients unless console mode is explicit.
 	for _, key := range []string{"fragment_executing_count", "wal_total_count"} {
-		if err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/"+key+"?console=1", idle, key); err != nil {
-			return err
+		if _, err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/"+key+"?console=1", idle, key); err != nil {
+			return 0, err
 		}
 	}
-	return nil
+	return int64(values[loadRequests]), nil
 }
+
+// directQuiet is how long a retiring backend must stay idle after work came
+// back to it once it had been idle. FE no longer schedules the backend at that
+// point, so the work may come from a client that writes to it directly.
+const directQuiet = 5 * time.Minute
 
 func (p *Pool) Drained(ctx context.Context, be *mysql.Backend) (bool, error) {
 	a := p.Status.Action
-	if err := checkDrain(ctx, p.Pod(a.Ordinal), be, true); err != nil {
+	loads, err := checkDrain(ctx, p.Pod(a.Ordinal), be, true)
+	if err == nil && a.IdleSince != nil && a.LoadRequests != nil && loads != *a.LoadRequests {
+		err = Wait("WaitingForDrain", fmt.Errorf("the Stream Load request total changed from %d to %d between two idle checks", *a.LoadRequests, loads))
+	}
+	if err != nil {
+		if _, busy := waiting(err); busy && a.IdleSince != nil {
+			// Work after an idle observation is not left over from before
+			// the drain.
+			a.TrafficAt = p.timestamp()
+		}
 		a.IdleSince = nil
 		a.Heartbeat = ""
+		a.LoadRequests = nil
+		if a.TrafficAt != nil {
+			return false, p.directTraffic(err.Error())
+		}
 		return false, err
 	}
+	a.LoadRequests = &loads
 	heartbeat := *be.LastHeartbeat
 	if a.IdleSince == nil || heartbeat < a.Heartbeat {
 		a.IdleSince = p.timestamp()
 		a.Heartbeat = heartbeat
+		if a.TrafficAt != nil {
+			return false, p.directTraffic("idle again")
+		}
 		return false, nil
 	}
-	return heartbeat > a.Heartbeat && p.now.Sub(a.IdleSince.Time) >= 2*Poll, nil
+	quiet := 2 * Poll
+	if a.TrafficAt != nil {
+		quiet = directQuiet
+	}
+	if heartbeat > a.Heartbeat && p.now.Sub(a.IdleSince.Time) >= quiet {
+		return true, nil
+	}
+	if a.TrafficAt != nil {
+		return false, p.directTraffic("idle again")
+	}
+	return false, nil
+}
+
+// directTraffic blocks the drain after work came back to the retiring backend.
+func (p *Pool) directTraffic(now string) error {
+	a := p.Status.Action
+	resume := "once it has been idle for " + directQuiet.String()
+	if a.IdleSince != nil {
+		resume = "at " + a.IdleSince.Add(directQuiet).UTC().Format(time.RFC3339) + " if it stays idle"
+	}
+	return Blocked("DirectTrafficSuspected", fmt.Errorf("work came back to retiring backend %d (%s) at %s after it had been idle (now: %s). "+
+		"FE no longer schedules this backend, so a client may be sending work to it directly; stop such clients. The drain continues %s",
+		a.Ordinal, a.Endpoint, a.TrafficAt.UTC().Format(time.RFC3339), now, resume))
 }

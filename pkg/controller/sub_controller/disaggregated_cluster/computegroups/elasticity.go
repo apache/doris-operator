@@ -24,6 +24,7 @@ import (
 	"fmt"
 	"time"
 
+	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	ms "github.com/apache/doris-operator/pkg/common/utils/metaservice"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
@@ -106,10 +107,20 @@ func checkMembers(p *scaling.Pool, snap *decommissionSnapshot, retire bool) erro
 				return fmt.Errorf("MS endpoint mismatch for backend %d", i)
 			}
 			if !target && node.Status != ms.Running {
-				return fmt.Errorf("backend %d is not RUNNING in MS", i)
+				err := fmt.Errorf("backend %d is not RUNNING in MS (%s)", i, node.Status)
+				// A member that someone retires is never joining.
+				retiring := node.Status == ms.Decommissioning || node.Status == ms.Decommissioned
+				if !retiring && p.Joining(i) {
+					return scaling.Wait("WaitingForRegistration", err)
+				}
+				return fmt.Errorf("%w. If someone is retiring it by hand, the Operator does not take over or widen that retirement; it waits until the member runs again or the manual retirement is finished", err)
 			}
 		} else if !target {
-			return fmt.Errorf("backend %d missing in MS", i)
+			err := fmt.Errorf("backend %d missing in MS", i)
+			if p.Joining(i) {
+				return scaling.Wait("WaitingForRegistration", err)
+			}
+			return err
 		}
 		if be != nil {
 			if ids[be.BackendID] {
@@ -123,7 +134,11 @@ func checkMembers(p *scaling.Pool, snap *decommissionSnapshot, retire bool) erro
 				return err
 			}
 		} else if !target {
-			return fmt.Errorf("backend %d missing on master", i)
+			err := fmt.Errorf("backend %d missing on master", i)
+			if p.Joining(i) {
+				return scaling.Wait("WaitingForRegistration", err)
+			}
+			return err
 		}
 		for _, view := range snap.FEViews {
 			b := view[i]
@@ -159,8 +174,10 @@ func checkMembers(p *scaling.Pool, snap *decommissionSnapshot, retire bool) erro
 	p.Last = snap.Backends[n-1]
 	p.CloudID = snap.Nodes[n-1].CloudUniqueID
 	p.RetainedHash = scaling.Digest(retained)
-	if retire && p.RetainedHash != p.Status.Action.RetainedHash {
-		return errors.New("retained member identity changed")
+	if a := p.Status.Action; retire && p.RetainedHash != a.RetainedHash {
+		return fmt.Errorf("a retained member of %s changed during step %d->%d (stage %s): its BackendId, endpoint, MS node, Pod UID or container differs from the recorded set. "+
+			"The Operator sends no further SQL for this step. A DBA must check ordinals 0 to %d in SHOW BACKENDS, the MS node list and Pod restarts before anything continues",
+			p.STS.Name, a.From, a.To, a.Stage, n-2)
 	}
 	return nil
 }
@@ -212,7 +229,9 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 		}
 		t := task.Targets[0]
 		if t.BackendID != a.BackendID || t.CloudUniqueID != a.CloudUniqueID {
-			return errors.New("journal backend identity changed")
+			return fmt.Errorf("the decommission journal of %s names BackendId %s (MS node %s), but step %d->%d recorded BackendId %s (MS node %s). "+
+				"The Operator sends no further SQL for this step. A DBA must check the journal annotation %s and the backend before anything continues",
+				est.Name, t.BackendID, t.CloudUniqueID, a.From, a.To, a.BackendID, a.CloudUniqueID, decommissionActionAnnotation)
 		}
 	} else if a.Stage != "Draining" {
 		return errors.New("automatic decommission journal missing")
@@ -261,7 +280,9 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 			return err
 		}
 		if t.BackendID != a.BackendID || t.CloudUniqueID != a.CloudUniqueID {
-			return errors.New("retiring identity changed")
+			return fmt.Errorf("retiring backend %d is now BackendId %s (MS node %s), but step %d->%d recorded BackendId %s (MS node %s). "+
+				"The Operator sends no SQL for this step. A DBA must check whether the backend registered again before anything continues",
+				a.Ordinal, t.BackendID, t.CloudUniqueID, a.From, a.To, a.BackendID, a.CloudUniqueID)
 		}
 		task.Targets = []decommissionTarget{t}
 	}
@@ -291,8 +312,11 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 		}
 	}
 	p.Status.Reason = "WaitingForMS"
-	if t.Phase == decommissionSubmitted && node.Status == ms.Running {
-		p.Status.Reason = "SubmissionUnknown"
+	if t.Phase == decommissionSubmitted && node.Status == ms.Running && !submissionSeen(p.Last, snap, a.Ordinal) {
+		// The intent was saved before the statement, so the Operator may have
+		// stopped in between. It never sends the statement again.
+		p.Stage("Decommissioning")
+		return unknownSubmission(a)
 	}
 	if t.Phase == decommissionWaitFESync {
 		p.Status.Reason = "WaitingForFESync"
@@ -334,4 +358,27 @@ func (g guardedSQL) DropBE(nodes []*mysql.Backend) error {
 		return err
 	}
 	return g.db.DropBE(nodes)
+}
+
+// submissionSeen reports whether the master or any FE already shows the
+// retiring backend as decommissioned. Old FE versions mark FE first while MS
+// still shows RUNNING.
+func submissionSeen(master *mysql.Backend, snap *decommissionSnapshot, ordinal int32) bool {
+	if master != nil && master.SystemDecommissioned {
+		return true
+	}
+	for _, view := range snap.FEViews {
+		if b := view[ordinal]; b != nil && b.SystemDecommissioned {
+			return true
+		}
+	}
+	return false
+}
+
+// unknownSubmission blocks a step whose DECOMMISSION was recorded but is not
+// visible in MS or FE.
+func unknownSubmission(a *api.Action) error {
+	return scaling.Blocked("SubmissionUnknown", fmt.Errorf("the DECOMMISSION of backend %d (%s) was recorded during step %d->%d, but neither MS nor FE shows it, so the statement may never have been sent. "+
+		"The Operator does not send it again. Check the FE audit log for ALTER SYSTEM DECOMMISSION BACKEND \"%s\"; if it is absent, a DBA can submit that statement once and the step continues",
+		a.Ordinal, a.Endpoint, a.From, a.To, a.Endpoint))
 }

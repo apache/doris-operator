@@ -25,6 +25,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	"strings"
 	"testing"
+	"time"
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
@@ -196,5 +197,45 @@ func TestSchedulingChangeIsSentAgainUntilAnFEShowsIt(t *testing.T) {
 				t.Fatalf("stage %+v, want %s", p.Status, tc.next)
 			}
 		})
+	}
+}
+
+// A CN that has just become Ready may still be registering; a dead backend
+// outside the pool is named so that a DBA can find it.
+func TestCNRegistrationWaitAndStaleBackendMessage(t *testing.T) {
+	now := time.Now()
+	ready := func(age time.Duration) []core.PodCondition {
+		return []core.PodCondition{{Type: core.PodReady, Status: core.ConditionTrue, LastTransitionTime: metav1.NewTime(now.Add(-age))}}
+	}
+	sts := &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-cn"}, Spec: app.StatefulSetSpec{ServiceName: "d-cn-internal", Replicas: ptr.To(int32(1))}}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "d-cn-0", Namespace: "ns"}, Status: core.PodStatus{Conditions: ready(time.Minute)}}
+	p := &scaling.Pool{Status: &api.PoolStatus{Key: "cn"}, STS: sts, Pods: map[string]*core.Pod{"d-cn-0": pod}}
+	if _, err := readView(p, nil, false); err == nil || !strings.Contains(err.Error(), "is not registered") {
+		t.Fatalf("unregistered CN accepted: %v", err)
+	} else if reason, ok := scaling.WaitReason(err); !ok || reason != "WaitingForRegistration" {
+		t.Fatalf("a joining CN must be a wait: %v", err)
+	}
+	pod.Status.Conditions = ready(time.Hour)
+	if _, err := readView(p, nil, false); err == nil {
+		t.Fatal("unregistered CN accepted")
+	} else if _, ok := scaling.WaitReason(err); ok {
+		t.Fatalf("an old unregistered CN must block: %v", err)
+	}
+	valid := &mysql.Backend{BackendID: "10", Host: "d-cn-0.d-cn-internal.ns.svc.cluster.local", NodeRole: "computation", Alive: true, HeartbeatPort: 9050, LastHeartbeat: ptr.To("2026-12-17 01:00:00"), Status: `{"isQueryDisabled":false,"isLoadDisabled":false,"currentFragmentNum":0}`}
+	// A backend that never sent a heartbeat is still registering, such as
+	// the regular BE of a new cluster.
+	fresh := &mysql.Backend{BackendID: "12", Host: "d-be-0.d-be-internal.ns.svc.cluster.local", HeartbeatPort: 9050}
+	if _, err := readView(p, []*mysql.Backend{valid, fresh}, false); err == nil {
+		t.Fatal("registering backend accepted")
+	} else if reason, ok := scaling.WaitReason(err); !ok || reason != "WaitingForRegistration" {
+		t.Fatalf("a registering backend must be a wait: %v", err)
+	}
+	stale := &mysql.Backend{BackendID: "11", Host: "d-cn-1.d-cn-internal.ns.svc.cluster.local", HeartbeatPort: 9050, NodeRole: "computation", LastHeartbeat: ptr.To("2026-12-17 00:59:00")}
+	_, err := readView(p, []*mysql.Backend{valid, stale}, false)
+	if err == nil || !strings.Contains(err.Error(), "BackendId 11 at d-cn-1.d-cn-internal.ns.svc.cluster.local:9050") || !strings.Contains(err.Error(), "ALTER SYSTEM DROPP BACKEND") {
+		t.Fatalf("stale backend not named: %v", err)
+	}
+	if _, ok := scaling.WaitReason(err); ok {
+		t.Fatalf("a dead leftover must block: %v", err)
 	}
 }
