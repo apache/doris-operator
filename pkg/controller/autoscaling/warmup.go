@@ -29,6 +29,7 @@ import (
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
+	gomysql "github.com/go-sql-driver/mysql"
 	v2 "k8s.io/api/autoscaling/v2"
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -124,6 +125,73 @@ func (p *Pool) warmupEnded(what string) error {
 		what, a.From, a.To, a.To))
 }
 
+// submitWarmup sends one WARM UP statement and returns the JobId. FE creates
+// no job for a statement that it rejects, such as one with an unknown table or
+// partition. Any other failure leaves the result unknown, including an error
+// from forwarding the statement to the master FE or a timeout: the master may
+// have created the job.
+func (p *Pool) submitWarmup(db *mysql.DB, query string) (string, error) {
+	a := p.Status.Action
+	var jobs []struct {
+		ID string `db:"JobId"`
+	}
+	err := db.USelect(&jobs, query)
+	answer := new(gomysql.MySQLError)
+	switch {
+	case errors.As(err, &answer) && !mayHaveReachedMaster(answer.Message):
+		return "", Blocked("WarmupFailed", fmt.Errorf("FE rejected %s during step %d->%d: %s. %s",
+			query, a.From, a.To, answer.Error(), rejectedWayOut(a.To)))
+	case errors.As(err, &answer):
+		return "", p.submissionUnknown(fmt.Sprintf("FE answered %q, which does not show whether the master FE created the job", answer.Error()))
+	case err != nil:
+		return "", p.submissionUnknown(fmt.Sprintf("the submission got no answer from FE: %v", err))
+	}
+	if len(jobs) != 1 {
+		return "", p.submissionUnknown(fmt.Sprintf("the submission returned %d rows instead of one JobId", len(jobs)))
+	}
+	if id, err := strconv.ParseUint(jobs[0].ID, 10, 64); err != nil || id == 0 {
+		return "", p.submissionUnknown("the submission returned an invalid JobId")
+	}
+	return jobs[0].ID, nil
+}
+
+// mayHaveReachedMaster reports an FE error that does not prove that the
+// statement failed: forwarding to the master FE, a timeout or a lost
+// connection behind FE.
+func mayHaveReachedMaster(message string) bool {
+	m := strings.ToLower(message)
+	for _, word := range []string{"forward", "timeout", "timed out", "connect"} {
+		if strings.Contains(m, word) {
+			return true
+		}
+	}
+	return false
+}
+
+// rejectedWayOut tells how to end a step whose warmup statement FE rejected.
+// The step keeps the tables of its policy, so a corrected list applies only
+// to the next step.
+func rejectedWayOut(replicas int32) string {
+	return fmt.Sprintf("The Operator does not send it again. Set mode to Paused to keep %d replicas without the remaining warmup, and correct warmup.tables before the next step", replicas)
+}
+
+// rejection repeats FE's answer to the rejected warmup statement from the
+// previous status message, or names the statement when that message is gone.
+func (p *Pool) rejection(group string) string {
+	if strings.HasPrefix(p.lastMessage, "FE rejected ") {
+		return p.lastMessage
+	}
+	a := p.Status.Action
+	statement := "the WARM UP statement"
+	if w := a.Warmup; w != nil && int(a.TableIndex) < len(w.Tables) {
+		if q, err := warmupSQL(group, w.Tables[a.TableIndex]); err == nil {
+			statement = q
+		}
+	}
+	return fmt.Sprintf("FE rejected %s during step %d->%d; its answer is in the first ElasticityBlocked Warning event and the Operator log. %s",
+		statement, a.From, a.To, rejectedWayOut(a.To))
+}
+
 // submissionUnknown blocks a step whose warmup submission has no recorded
 // JobId. The Operator never submits it again.
 func (p *Pool) submissionUnknown(cause string) error {
@@ -201,6 +269,12 @@ func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, coun
 		}
 		return p.submissionUnknown("no JobId was recorded")
 	}
+	if a.Stage == "WarmupRejected" {
+		if p.abandonWarmup("FE rejected the warmup statement") {
+			return nil
+		}
+		return Blocked("WarmupFailed", errors.New(p.rejection(group)))
+	}
 	if a.Stage == "Verifying" || a.Stage == "Balancing" {
 		p.Stage("Balancing")
 		ok, err := groupBalanced(db, counts)
@@ -234,16 +308,19 @@ func (p *Pool) VerifyGroup(ctx context.Context, db *mysql.DB, group string, coun
 			if err := p.Guard(ctx); err != nil {
 				return err
 			}
-			var jobs []struct {
-				ID string `db:"JobId"`
+			id, err := p.submitWarmup(db, query)
+			if reason, ok := BlockReason(err); ok && reason == "WarmupFailed" {
+				// FE created no job. The stage records that, so later passes
+				// report the rejection and never an unknown submission.
+				p.Stage("WarmupRejected")
+				if err := p.Save(ctx); err != nil {
+					return err
+				}
 			}
-			if err := db.USelect(&jobs, query); err != nil || len(jobs) != 1 {
-				return p.submissionUnknown("the submission returned no unique JobId")
+			if err != nil {
+				return err
 			}
-			if id, err := strconv.ParseUint(jobs[0].ID, 10, 64); err != nil || id == 0 {
-				return p.submissionUnknown("the submission returned an invalid JobId")
-			}
-			a.JobID = jobs[0].ID
+			a.JobID = id
 			p.Stage("Warming")
 			return p.Save(ctx)
 		}

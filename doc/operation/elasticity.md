@@ -16,7 +16,10 @@ Helm uses `computeGroupOverrides.<name>.elasticity` and `cnSpec.elasticity`.
 Keep the full group list on updates. The classic chart enables the legacy
 CN HPA by default. To migrate, pin the old HPA at its live count, align
 `replicas`, disable `cnSpec.autoScalingPolicy.enable`, and wait for the old
-HPA to disappear before adding the policy.
+HPA to disappear before adding the policy. Keep
+`cnSpec.autoScalingPolicy.enable: false` in your values after you release
+the pool and remove `elasticity`: the chart default `true` creates the
+legacy HPA again.
 
 Start with this fragment in a compute group. Keep its current replica
 count in the specified range and set a CPU request for the main container.
@@ -46,6 +49,17 @@ For CN, use container `cn`, configure `be_node_role=computation` in
 external query profiles to confirm work reaches the CNs. The new policy
 does not manage regular BE, FE, MS or Broker nodes.
 
+The Operator sends SQL as the cluster's management identity (`adminUser`,
+`authSecret` or `authSecretProviderClass`). Use `root`, or give that
+identity both ADMIN_PRIV and NODE_PRIV. With Doris 4.1.5, the Operator
+reads FE configuration with `ADMIN SHOW FRONTEND CONFIG` before it takes
+over a pool, which needs ADMIN_PRIV; ADMIN_PRIV also covers the USAGE and
+SELECT that `Explicit` warmup needs. In a local test, an identity with
+NODE_PRIV and USAGE on the group, but without ADMIN_PRIV, left the pool
+`Blocked` with `SafetyCheckFailed` and FE's `Access denied` message before
+the Operator changed anything. NODE_PRIV is needed to stop and restore CN
+scheduling and to decommission backends.
+
 ## Observe and enable
 
 Check `kubectl get dorisscaletargets,hpa,sts` and the parent field
@@ -72,10 +86,25 @@ This differs from a plain HPA, which shrinks a workload at once.
 Expected waits keep their phase and show the reason: `WaitingForWorkload`,
 `WaitingForPods`, `WaitingForRegistration` for a member that became Ready
 less than five minutes ago, `WaitingForMetrics`, `WaitingForPerformance`,
-`WaitingForDrain` and `WaitingForFESync`. A step without progress for 15
-minutes reports `ProgressDeadlineExceeded` with a Warning. When the cluster
-controller is blocked, for example by a quota or an invalid group, the pool
-quotes its `Reconciled` condition.
+`WaitingForDrain` and `WaitingForFESync`. While the HPA keeps a
+recommendation because of its stabilization window or a rate policy, fresh
+samples may not support the step yet: the pool waits with
+`WaitingForMetrics` and quotes the HPA's reason. It blocks only when fresh
+samples disagree with the HPA for no such reason. A step without progress
+for 15 minutes reports `ProgressDeadlineExceeded` with a Warning. When the
+cluster is not ready, the pool waits with `WaitingForCluster` and says why:
+the cluster controller has not reconciled the current generation or is
+blocked, for example by a quota or an invalid group (the pool quotes its
+`Reconciled` condition), a PVC permission migration is in progress, or a
+DDC rollout is unfinished. During a change of `mode`, the pool shows
+`phase: SwitchingMode` until the HPA and scale target of the old mode are
+removed.
+
+Events about a pool use the reason `Elasticity` followed by the phase, for
+example `ElasticityWaitingForDrain`; the message names the pool, the step
+and the reason. `ProgressDeadlineExceeded` therefore appears in the message
+of a Warning event, not as its reason: alert on Warning events of the
+cluster rather than on that reason.
 
 `Paused` on a pool that was never taken over keeps it unmanaged:
 `phase: Paused`, `reason: NotManaged`, with no target and no HPA.
@@ -91,14 +120,35 @@ following additional Role rule allows one external demand metric.
   verbs: ["list"]
 ```
 
+A custom metric uses the resource `pods/<metric>` for a `Pods` metric and
+`services/<metric>` for an `Object` metric on a Service:
+
+```yaml
+- apiGroups: ["custom.metrics.k8s.io"]
+  resources: ["pods/query_load", "services/query_load"]
+  verbs: ["get", "list"]
+```
+
 Bind the Role to the Operator service account. The HPA controller also
 needs its normal metric permissions and get/update on
-`dorisscaletargets/scale`. Use an adapter that returns a single fresh
-series for an external metric, scoped by namespace, `cluster` (parent
-name) and `pool` (uniqueId or cn). A compute group can use its actual
-`compute_group_id` instead of pool. Pod metrics require every selected
-Pod. Object metrics support a Service owned by the parent that selects
-exactly the pool. Missing series must stay unavailable.
+`dorisscaletargets/scale`. The HPA reads the live count from the
+DorisScaleTarget status, which the Operator writes. Before each step the
+Operator checks with a server-side dry run that it can still update
+`dorisscaletargets/status`; without that permission the pool is `Blocked`
+with the reason `PermissionDenied` and the count does not change. Use an
+adapter that returns a single fresh series for an external metric, scoped
+by namespace, `cluster` (parent name) and `pool` (uniqueId or cn). A
+compute group can use its actual `compute_group_id` instead of pool. Pod
+metrics require every selected Pod. Object metrics support a Service owned
+by the parent that selects exactly the pool. Missing series must stay
+unavailable.
+
+With several metrics, the HPA follows the one that asks for the most
+replicas: any metric can start a scale-out, and a scale-in needs all of
+them to allow it. A condition that combines signals, for example high CPU
+and a long queue at the same time, holds only as the single metric of the
+policy. Compute it in the metrics adapter as one external metric. Another
+metric next to it turns the combination into "either".
 
 ## Test address reuse before allowing a second scale-out
 
@@ -186,17 +236,33 @@ bypass a wait.
 
 Compute groups follow the Doris balance policy. `warmup.mode` defaults
 to `FollowDoris`. Neither this mode nor `Disabled` sends extra warmup SQL.
+With `FollowDoris`, a step completes when Doris has balanced the tablets.
+That does not mean that the caches of the new members are warm: with the
+group's `balance_type` set to `async_warmup`, Doris moves a tablet without
+its cache once `balance_warm_up_task_timeout` passes, and queries on the new
+member then read from object storage. Use `warmup.verifyPerformance` when a
+step must not end before the group performs as expected.
 For `Explicit`, give the management identity USAGE on the group and SELECT
 on each table. Specify up to 32 entries in `warmup.tables`, each with
 `database`, `table` and optionally `partition`. Check byte budgets before
 use. Expansion runs one job at a time and waits for its recorded JobId.
 The Operator observes tablet counts over three minutes. Verify the
 rebalancer and data placement separately, especially for colocated tables.
-The Operator never submits a job twice. If the job is cancelled, fails or
-disappears, or if a submission has no recorded JobId, the pool reports
-`WarmupFailed` or `SubmissionUnknown`. Set the mode to `Paused` to end the
+The Operator never submits a job twice. If FE rejects the statement, for
+example for an unknown table or partition, the pool reports `WarmupFailed`
+with FE's error until the step ends. A step keeps the table list that it
+started with, so a corrected `warmup.tables` applies from the next step. If the job is cancelled, fails or disappears, the pool also
+reports `WarmupFailed`; if a submission got no answer or no JobId was
+recorded, it reports `SubmissionUnknown`. An FE error about forwarding the
+statement to the master FE, a timeout or a lost connection also counts as
+no answer, because the master may have created the job. Set the mode to `Paused` to end the
 step at its new count without the remaining warmup. An event records this,
-and you can then release the pool or return to `Auto`.
+and you can then release the pool or return to `Auto`. A `FINISHED` job only
+means that FE counted its batches as done. In Doris 4.1.5 a job also
+finishes when the BE could not download the files, for example when object
+storage is too slow ([apache/doris#72127](https://github.com/apache/doris/issues/72127)),
+so `FINISHED` does not prove a warm cache. Use `warmup.verifyPerformance`
+when that matters.
 
 Optional `warmup.verifyPerformance` requires a trusted external metric
 `doris_compute_group_performance_verified` selected by cluster and

@@ -19,6 +19,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"strings"
@@ -463,6 +464,46 @@ func TestMigrationConditionLifecycle(t *testing.T) {
 	}
 	if never := h.migrationCondition(ctx, c, recorder, dcr, nil, targets); never != nil {
 		t.Fatalf("a cluster without migrations got a condition: %+v", never)
+	}
+}
+
+// A migration whose claims at the current ordinals are all verified no longer
+// holds back replica changes, although its token stays in the template until
+// the next image change. The condition turns False with the reason Verified,
+// and True again when a claim is not verified.
+func TestMigrationConditionVerifiedAttempt(t *testing.T) {
+	ctx := context.Background()
+	dcr := availableDorisCluster()
+	dcr.Spec.BeSpec = &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1))}}
+	st := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: "test", UID: "be-uid",
+		OwnerReferences: []metav1.OwnerReference{{Name: dcr.Name, UID: dcr.UID}}},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{migrationTokenAnnotation: "attempt"}}}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-be-0", Namespace: "test", Annotations: map[string]string{migrationTokenAnnotation: "attempt"},
+		OwnerReferences: []metav1.OwnerReference{{Name: st.Name, UID: st.UID, Controller: ptr.To(true)}}}}
+	sum := sha256.Sum256([]byte(st.Name))
+	ledger := func(phase string) string {
+		return `{"attempt":{"id":"attempt"},"volumes":{"data-test-be-0/0/data":{"uid":"pvc-0","claim":"data-test-be-0","ordinal":0,"volume":"data","attempt":"attempt","phase":"` + phase + `"},` +
+			`"data-test-be-1/1/data":{"uid":"pvc-1","claim":"data-test-be-1","ordinal":1,"volume":"data","attempt":"attempt","phase":"Prepared"}}}`
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("doris-volume-migration-%x", sum[:12]), Namespace: "test",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "doris.selectdb.com/v1", Kind: "DorisCluster", Name: dcr.Name, UID: dcr.UID, Controller: ptr.To(true)}}},
+		Data: map[string]string{"progress.json": ledger("Verified")}}
+	c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(dcr, st, pod, cm).Build()
+	h := &heldStates{}
+	targets := dorisClusterMigrationTargets(dcr)
+	// The retained claim at ordinal 1 is outside the StatefulSet and does not count.
+	got := h.migrationCondition(ctx, c, record.NewFakeRecorder(10), dcr, nil, targets)
+	if got == nil || got.Status != metav1.ConditionFalse || got.Reason != condition.ReasonMigrationVerified || got.Message != "spec.beSpec: 1 of 1 PVCs verified" {
+		t.Fatalf("verified attempt: %+v", got)
+	}
+	cm.Data["progress.json"] = ledger("Scheduled")
+	if err := c.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	got = h.migrationCondition(ctx, c, record.NewFakeRecorder(10), dcr, []metav1.Condition{*got}, targets)
+	if got == nil || got.Status != metav1.ConditionTrue || got.Reason != condition.ReasonMigrationInProgress || got.Message != "spec.beSpec: 0 of 1 PVCs verified" {
+		t.Fatalf("unverified claim: %+v", got)
 	}
 }
 

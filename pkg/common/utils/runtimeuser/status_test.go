@@ -65,16 +65,21 @@ func TestIdentityProbeStatesAreClassified(t *testing.T) {
 		name    string
 		status  corev1.PodStatus
 		waiting bool
+		// says lists what the message must contain besides the probe name.
+		says []string
 	}{
-		{"no container status yet", corev1.PodStatus{}, true},
+		{"no container status yet", corev1.PodStatus{}, true, nil},
 		{"container creating", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "identity",
-			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}}, true},
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}}}}, true, []string{"is waiting (ContainerCreating)"}},
 		{"image pull back-off", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "identity",
-			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}, false},
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff", Message: `Back-off pulling image "registry.example/doris/be:2"`}}}}}, false,
+			[]string{`is waiting (ImagePullBackOff): Back-off pulling image "registry.example/doris/be:2"`}},
 		{"unschedulable", corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled,
-			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}, false},
+			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/2 nodes are available: 2 node(s) had untolerated taint {h383: x}."}}}, false,
+			[]string{"is waiting (Unschedulable): 0/2 nodes are available: 2 node(s) had untolerated taint {h383: x}.", "node selector, tolerations and node affinity"}},
 		{"failed", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "identity",
-			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}}}}}, false},
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}}, false,
+			[]string{"probe failed to produce a UID and GID", "exited with code 1 (Error)"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			probe.Status = tc.status
@@ -89,6 +94,17 @@ func TestIdentityProbeStatesAreClassified(t *testing.T) {
 			}
 			if reason != want || waiting != tc.waiting {
 				t.Fatalf("reason=%s waiting=%v for %v", reason, waiting, err)
+			}
+			for _, part := range append([]string{probe.Name}, tc.says...) {
+				if !strings.Contains(err.Error(), part) {
+					t.Fatalf("%q lacks %q", err, part)
+				}
+			}
+			if strings.Contains(err.Error(), "..") {
+				t.Fatalf("doubled period in %q", err)
+			}
+			if !waiting && !probeStuck(errors.New(err.Error())) {
+				t.Fatalf("preflight would not see %q as stuck", err)
 			}
 		})
 	}
@@ -249,6 +265,9 @@ func TestStuckPodReason(t *testing.T) {
 			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}}}, ""},
 		{"unschedulable", corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled,
 			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}, "is unschedulable"},
+		{"unschedulable with the scheduler's reason", corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled,
+			Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable, Message: "0/2 nodes are available: 2 node(s) had untolerated taint {h383: x}."}}},
+			"is unschedulable: 0/2 nodes are available: 2 node(s) had untolerated taint {h383: x}."},
 		{"failed check", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName,
 			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}},
 			"init container check-volume-permissions is waiting (CrashLoopBackOff)"},

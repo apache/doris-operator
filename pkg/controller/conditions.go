@@ -416,6 +416,12 @@ func (h *heldStates) migrationCondition(ctx context.Context, c client.Client, re
 	conditions []metav1.Condition, targets []migrationTarget) *metav1.Condition {
 	var messages []string
 	waiting := false
+	// verified stays true while every reported migration has verified each
+	// claim at the current ordinals and no Pod of its revision waits. The
+	// attempt keeps its token and repair initializer in the template until the
+	// next image change, but nothing is left to migrate, so the condition is
+	// False and replica changes may resume.
+	verified := true
 	for _, t := range targets {
 		key := heldKey(obj, "migration "+t.label)
 		status, err := runtimeuser.ReadMigrationStatus(ctx, c, obj, t.statefulSet)
@@ -430,6 +436,9 @@ func (h *heldStates) migrationCondition(ctx context.Context, c client.Client, re
 		message := t.label + ": PVC permission migration in progress"
 		if status.Claims != 0 {
 			message = fmt.Sprintf("%s: %d of %d PVCs verified", t.label, status.Verified, status.Claims)
+		}
+		if status.Claims == 0 || status.Verified < status.Claims || len(status.Waiting) != 0 {
+			verified = false
 		}
 		if len(status.Waiting) == 0 {
 			h.forget(key)
@@ -451,6 +460,10 @@ func (h *heldStates) migrationCondition(ctx context.Context, c client.Client, re
 		}
 		return &metav1.Condition{Type: condition.VolumePermissionMigration, Status: metav1.ConditionFalse, Reason: condition.ReasonMigrationIdle,
 			Message: "no PVC permission migration is in progress", ObservedGeneration: obj.GetGeneration(), LastTransitionTime: conditionTime()}
+	}
+	if verified {
+		return &metav1.Condition{Type: condition.VolumePermissionMigration, Status: metav1.ConditionFalse, Reason: condition.ReasonMigrationVerified,
+			Message: condition.Truncate(strings.Join(messages, "; ")), ObservedGeneration: obj.GetGeneration(), LastTransitionTime: conditionTime()}
 	}
 	reason := condition.ReasonMigrationInProgress
 	if waiting {

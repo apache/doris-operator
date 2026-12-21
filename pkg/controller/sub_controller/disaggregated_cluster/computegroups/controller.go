@@ -324,9 +324,11 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	}
 
 	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
-		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases for operator-managed PVCs are supported; other persistent volume changes require recreating the compute group", cg.UniqueId)
+		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases for operator-managed PVCs are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)
 		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset immutable storage template changed, namespace=%s name=%s, err=%s", st.Namespace, st.Name, msg)
-		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGStorageTemplateImmutable, Message: msg}, errors.New(msg)
+		// The Operator's own text names the problem; it holds this group
+		// until the spec changes instead of failing the reconcile.
+		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGStorageTemplateImmutable, Message: msg}, condition.Block(condition.ReasonInvalidConfiguration, errors.New(msg))
 	}
 
 	// Finish an existing graceful action before starting SQL decommission. Keep

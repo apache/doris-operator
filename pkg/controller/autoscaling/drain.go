@@ -128,8 +128,8 @@ func (p *Pool) CheckBackend(i int32, be *mysql.Backend, retiring bool) error {
 		a := p.Status.Action
 		if a.BackendID != be.BackendID || a.Endpoint != Endpoint(be) {
 			return fmt.Errorf("retiring backend %d changed during step %d->%d (stage %s): recorded BackendId %s at %s, now BackendId %s at %s. "+
-				"The Operator sends no further SQL for this step. A DBA must check whether the backend registered again (SHOW BACKENDS and the MS node list) before anything continues",
-				i, a.From, a.To, a.Stage, a.BackendID, a.Endpoint, be.BackendID, Endpoint(be))
+				"The Operator sends no further SQL for this step. A DBA must check whether the backend registered again (%s) before anything continues",
+				i, a.From, a.To, a.Stage, a.BackendID, a.Endpoint, be.BackendID, Endpoint(be), p.memberLists())
 		}
 	}
 	return nil

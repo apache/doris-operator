@@ -391,6 +391,344 @@ func TestBEProbeRequestsBRPCConsoleOutput(t *testing.T) {
 	}
 }
 
+// While the HPA keeps a recommendation on purpose (stabilization window or
+// rate policy), fresh samples that do not support the step are a normal wait;
+// without such a reason the disagreement blocks the pool.
+func TestHPAHoldIsAWaitNotABlock(t *testing.T) {
+	ctx := context.Background()
+	e, owner, _ := testPool(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// 16 over 4 members with a target average of 8 supports 2 members, not 5.
+		fmt.Fprintf(w, `{"items":[{"timestamp":"%s","value":"16"}]}`, time.Now().Add(2*time.Second).UTC().Format(time.RFC3339))
+	}))
+	defer server.Close()
+	e.metrics = metricReader{server.URL, server.Client()}
+	run := func() *api.PoolStatus {
+		t.Helper()
+		var live dc.DorisCluster
+		if err := e.Get(ctx, client.ObjectKeyFromObject(owner), &live); err != nil {
+			t.Fatal(err)
+		}
+		*owner = live
+		if _, err := e.Sync(ctx, owner); err != nil {
+			t.Fatal(err)
+		}
+		return Find(owner.Status.Elasticity, "cn")
+	}
+	recommend := func(n int32, reason string) {
+		t.Helper()
+		k := client.ObjectKey{Namespace: "ns", Name: Find(owner.Status.Elasticity, "cn").TargetName}
+		var target api.DorisScaleTarget
+		if err := e.Get(ctx, k, &target); err != nil {
+			t.Fatal(err)
+		}
+		target.Spec.Replicas = n
+		if err := e.Update(ctx, &target); err != nil {
+			t.Fatal(err)
+		}
+		var h v2.HorizontalPodAutoscaler
+		if err := e.Get(ctx, k, &h); err != nil {
+			t.Fatal(err)
+		}
+		h.Status.DesiredReplicas = n
+		h.Status.Conditions = []v2.HorizontalPodAutoscalerCondition{{Type: v2.AbleToScale, Status: core.ConditionTrue, Reason: reason, Message: "held by the test"},
+			{Type: v2.ScalingActive, Status: core.ConditionTrue}}
+		if err := e.Status().Update(ctx, &h); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if s := run(); s.Phase != "Observing" {
+		t.Fatalf("observe %+v", s)
+	}
+	recommend(5, "ScaleDownStabilized")
+	if s := run(); s.Phase != "Observing" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "the HPA still recommends 5 replicas (ScaleDownStabilized: held by the test)") ||
+		!strings.Contains(s.Message, "fresh samples do not support this step") {
+		t.Fatalf("a held recommendation blocked the pool: %+v", s)
+	}
+	recommend(5, "ReadyForNewScale")
+	if s := run(); s.Phase != "Blocked" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "fresh samples do not support this step") {
+		t.Fatalf("a real disagreement did not block: %+v", s)
+	}
+	// A mode change never keeps the Blocked phase of the old mode while the
+	// old HPA and target are removed.
+	owner.Spec.CnSpec.Elasticity.Mode = api.Auto
+	if err := e.Update(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	if s := run(); s.Phase != "SwitchingMode" || !strings.Contains(s.Message, "switching from Observe to Auto") {
+		t.Fatalf("mode change: %+v", s)
+	}
+}
+
+// Counts in messages use the matching noun.
+func TestReplicaCountWording(t *testing.T) {
+	if got := replicaCount(1); got != "1 replica" {
+		t.Fatalf("got %q", got)
+	}
+	if got := replicaCount(3); got != "3 replicas" {
+		t.Fatalf("got %q", got)
+	}
+}
+
+// A pool that stays above the recommendation because scale-in is disabled
+// says so.
+func TestDisabledScaleInIsExplained(t *testing.T) {
+	ctx := context.Background()
+	e, owner, _ := testPool(t)
+	run := func() *api.PoolStatus {
+		t.Helper()
+		if err := e.Get(ctx, client.ObjectKeyFromObject(owner), owner); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := e.Sync(ctx, owner); err != nil {
+			t.Fatal(err)
+		}
+		return Find(owner.Status.Elasticity, "cn")
+	}
+	run()
+	k := client.ObjectKey{Namespace: "ns", Name: Find(owner.Status.Elasticity, "cn").TargetName}
+	var target api.DorisScaleTarget
+	if err := e.Get(ctx, k, &target); err != nil {
+		t.Fatal(err)
+	}
+	target.Spec.Replicas = 2
+	if err := e.Update(ctx, &target); err != nil {
+		t.Fatal(err)
+	}
+	var h v2.HorizontalPodAutoscaler
+	if err := e.Get(ctx, k, &h); err != nil {
+		t.Fatal(err)
+	}
+	h.Status.DesiredReplicas = 2
+	h.Status.Conditions = []v2.HorizontalPodAutoscalerCondition{{Type: v2.AbleToScale, Status: core.ConditionTrue, Reason: "ReadyForNewScale"},
+		{Type: v2.ScalingActive, Status: core.ConditionTrue, Reason: "ValidMetricFound"}}
+	if err := e.Status().Update(ctx, &h); err != nil {
+		t.Fatal(err)
+	}
+	want := "the HPA recommends 2 replicas, but scale-in is disabled (scaleIn.enabled is false), so the pool stays at 4"
+	if s := run(); s.Phase != "Observing" || s.Reason != "" || s.Message != want {
+		t.Fatalf("got %+v, want message %q", s, want)
+	}
+}
+
+// WaitingForHPA says why the recommendation cannot be used yet and quotes the
+// HPA's own condition.
+func TestWaitingForHPAQuotesTheHPA(t *testing.T) {
+	ctx := context.Background()
+	e, owner, _ := testPool(t)
+	run := func() *api.PoolStatus {
+		t.Helper()
+		var live dc.DorisCluster
+		if err := e.Get(ctx, client.ObjectKeyFromObject(owner), &live); err != nil {
+			t.Fatal(err)
+		}
+		*owner = live
+		if _, err := e.Sync(ctx, owner); err != nil {
+			t.Fatal(err)
+		}
+		return Find(owner.Status.Elasticity, "cn")
+	}
+	if s := run(); s.Reason != "WaitingForHPA" || !strings.Contains(s.Message, "the HPA "+s.HPAName+" was just created") {
+		t.Fatalf("new HPA: %+v", s)
+	}
+	if s := run(); s.Reason != "WaitingForHPA" || !strings.Contains(s.Message, "has not computed a recommendation yet") {
+		t.Fatalf("HPA without status: %+v", s)
+	}
+	var h v2.HorizontalPodAutoscaler
+	if err := e.Get(ctx, client.ObjectKey{Namespace: "ns", Name: Find(owner.Status.Elasticity, "cn").HPAName}, &h); err != nil {
+		t.Fatal(err)
+	}
+	h.Status.DesiredReplicas = 4
+	h.Status.Conditions = []v2.HorizontalPodAutoscalerCondition{{Type: v2.AbleToScale, Status: core.ConditionTrue, Reason: "SucceededGetScale"},
+		{Type: v2.ScalingActive, Status: core.ConditionFalse, Reason: "FailedGetExternalMetric", Message: "the HPA was unable to compute the replica count: no metrics returned"}}
+	if err := e.Status().Update(ctx, &h); err != nil {
+		t.Fatal(err)
+	}
+	want := "the HPA " + h.Name + " cannot scale: ScalingActive=False FailedGetExternalMetric: the HPA was unable to compute the replica count: no metrics returned"
+	if s := run(); s.Reason != "WaitingForHPA" || s.Message != want {
+		t.Fatalf("inactive HPA: got %+v, want message %q", s, want)
+	}
+}
+
+// A pool that waits for its Pods names the first member that is not ready and
+// why, including a Pending PVC with its StorageClass.
+func TestWaitingForPodsNamesThePodAndItsPVC(t *testing.T) {
+	ctx := context.Background()
+	e, owner, st := testPool(t)
+	pvc := &core.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "cache-test-cn-3", Namespace: "ns"},
+		Spec: core.PersistentVolumeClaimSpec{StorageClassName: ptr.To("missing")}, Status: core.PersistentVolumeClaimStatus{Phase: core.ClaimPending}}
+	if err := e.Create(ctx, pvc); err != nil {
+		t.Fatal(err)
+	}
+	var pod core.Pod
+	if err := e.Get(ctx, client.ObjectKey{Namespace: "ns", Name: "test-cn-3"}, &pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Spec.Volumes = []core.Volume{{Name: "cache", VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}}}}
+	if err := e.Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status = core.PodStatus{Phase: core.PodPending, Conditions: []core.PodCondition{{Type: core.PodScheduled, Status: core.ConditionFalse, Reason: "Unschedulable",
+		Message: "0/2 nodes are available: pod has unbound immediate PersistentVolumeClaims."}}}
+	if err := e.Status().Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	st.Status.ReadyReplicas = 3
+	if err := e.Status().Update(ctx, st); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Sync(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	want := `Pod test-cn-3 is not ready: Pending, not scheduled: Unschedulable: 0/2 nodes are available: pod has unbound immediate PersistentVolumeClaims.; ` +
+		`PVC cache-test-cn-3 is Pending with StorageClass "missing"; its events name the cause`
+	if s := Find(owner.Status.Elasticity, "cn"); s.Phase != "WaitingForPods" || s.Message != want {
+		t.Fatalf("got %+v, want message %q", s, want)
+	}
+	// A crashing main container is named with its reason.
+	pod.Spec.Volumes = nil
+	if err := e.Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	pod.Status = core.PodStatus{Phase: core.PodRunning, Conditions: []core.PodCondition{{Type: core.PodScheduled, Status: core.ConditionTrue}},
+		ContainerStatuses: []core.ContainerStatus{{Name: "cn", State: core.ContainerState{Waiting: &core.ContainerStateWaiting{Reason: "CrashLoopBackOff", Message: "back-off 40s restarting failed container"}}}}}
+	if err := e.Status().Update(ctx, &pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := e.Get(ctx, client.ObjectKeyFromObject(owner), owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Sync(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	want = "Pod test-cn-3 is not ready: Running, container cn is waiting: CrashLoopBackOff: back-off 40s restarting failed container"
+	if s := Find(owner.Status.Elasticity, "cn"); s.Message != want {
+		t.Fatalf("got %q, want %q", s.Message, want)
+	}
+}
+
+// A CN pool has no meta service, so its messages send a DBA only to SHOW
+// BACKENDS.
+func TestMemberListsNameTheMSOnlyForComputeGroups(t *testing.T) {
+	if got := (&Pool{}).memberLists(); got != "SHOW BACKENDS" {
+		t.Fatalf("CN: %q", got)
+	}
+	if got := (&Pool{Group: &dd.ComputeGroup{UniqueId: "cg1"}}).memberLists(); got != "SHOW BACKENDS and the MS node list" {
+		t.Fatalf("compute group: %q", got)
+	}
+}
+
+// Rejected warmup tables name the entry, the field and the rule.
+func TestWarmupTableErrorsNameTheEntry(t *testing.T) {
+	explicit := func(tables ...api.Table) *api.Warmup { return &api.Warmup{Mode: "Explicit", Tables: tables} }
+	for name, tc := range map[string]struct {
+		warmup *api.Warmup
+		want   string
+	}{
+		"explicit without tables": {explicit(), "warmup.mode Explicit needs at least one warmup.tables entry"},
+		"tables without explicit": {&api.Warmup{Mode: "FollowDoris", Tables: []api.Table{{Database: "d", Table: "t"}}}, "warmup.tables is only used with warmup.mode Explicit"},
+		"disabled verification":   {&api.Warmup{Mode: "Disabled", VerifyPerformance: true}, "warmup.verifyPerformance needs warmup.mode FollowDoris or Explicit"},
+		"duplicate":               {explicit(api.Table{Database: "d", Table: "a"}, api.Table{Database: "d", Table: "b"}, api.Table{Database: "d", Table: "a"}), "warmup.tables[2] repeats warmup.tables[0]"},
+		"hyphen in table":         {explicit(api.Table{Database: "d", Table: "a"}, api.Table{Database: "d", Table: "sales-2024"}), `warmup.tables[1].table "sales-2024" is not a plain identifier`},
+		"space in partition":      {explicit(api.Table{Database: "d", Table: "a", Partition: "p 1"}), `warmup.tables[0].partition "p 1" is not a plain identifier`},
+		"missing database":        {explicit(api.Table{Table: "a"}), `warmup.tables[0].database "" is not a plain identifier`},
+	} {
+		bad := policy()
+		bad.Warmup = tc.warmup
+		if err := Validate(bad, "cg-unique-id", "test", ""); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Errorf("%s: got %v, want %q", name, err, tc.want)
+		}
+	}
+}
+
+// A rejected Object metric Service is named, with the rule it breaks.
+func TestMetricServiceErrorsNameTheService(t *testing.T) {
+	ctx := context.Background()
+	e, owner, st := testPool(t)
+	var pods core.PodList
+	if err := e.List(ctx, &pods, client.InNamespace("ns")); err != nil {
+		t.Fatal(err)
+	}
+	members := map[string]*core.Pod{}
+	for i := range pods.Items {
+		members[pods.Items[i].Name] = &pods.Items[i]
+	}
+	selector := map[string]string{"test": "one"}
+	owned := []metav1.OwnerReference{*metav1.NewControllerRef(owner, dc.GroupVersion.WithKind("DorisCluster"))}
+	for _, tc := range []struct {
+		name    string
+		service core.Service
+		pods    map[string]*core.Pod
+		want    string
+	}{
+		{"no selector", core.Service{ObjectMeta: metav1.ObjectMeta{Name: "demand", OwnerReferences: owned}}, members,
+			"metric Service demand has no selector"},
+		{"foreign", core.Service{ObjectMeta: metav1.ObjectMeta{Name: "demand"}, Spec: core.ServiceSpec{Selector: selector}}, members,
+			"metric Service demand is foreign: an Object metric needs a Service owned by test: resource ns/demand is not owned by test"},
+		{"too few members", core.Service{ObjectMeta: metav1.ObjectMeta{Name: "demand", OwnerReferences: owned}, Spec: core.ServiceSpec{Selector: selector}},
+			map[string]*core.Pod{"test-cn-0": members["test-cn-0"]}, "metric Service demand selects 4 Pods, but the pool has 1"},
+		{"other members", core.Service{ObjectMeta: metav1.ObjectMeta{Name: "demand", OwnerReferences: owned}, Spec: core.ServiceSpec{Selector: selector}},
+			map[string]*core.Pod{"test-cn-0": members["test-cn-0"], "test-cn-1": members["test-cn-1"], "test-cn-2": members["test-cn-2"], "elsewhere": members["test-cn-3"]},
+			"metric Service demand selects Pod test-cn-3, which is not a member of this pool"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := tc.service.DeepCopy()
+			svc.Namespace = "ns"
+			if err := e.Create(ctx, svc); err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = e.Delete(ctx, svc) }()
+			q := resource.MustParse("1")
+			p := &Pool{Client: e.Client, Owner: owner, STS: st, Pods: tc.pods, Status: &api.PoolStatus{Key: "cn"}, Policy: &api.Policy{Metrics: []v2.MetricSpec{{Type: v2.ObjectMetricSourceType,
+				Object: &v2.ObjectMetricSource{DescribedObject: v2.CrossVersionObjectReference{Kind: "Service", APIVersion: "v1", Name: "demand"},
+					Metric: v2.MetricIdentifier{Name: "queries"}, Target: v2.MetricTarget{Type: v2.ValueMetricType, Value: &q}}}}}}
+			if err := p.checkSources(ctx); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("got %v, want %q", err, tc.want)
+			}
+		})
+	}
+}
+
+// A pool that waits for the cluster says what it waits for, and a migration
+// whose claims are all verified no longer holds it back.
+func TestClusterUnreadyNamesTheGate(t *testing.T) {
+	dcr := &dc.DorisCluster{ObjectMeta: metav1.ObjectMeta{Generation: 2}}
+	reconciled := metav1.Condition{Type: "Reconciled", Status: metav1.ConditionTrue, ObservedGeneration: 2}
+	old := reconciled
+	old.ObservedGeneration = 1
+	failed := reconciled
+	failed.Status, failed.Reason, failed.Message = metav1.ConditionFalse, "VolumePermissionMigrationBlocked", "spec.cnSpec: target image has no pullable digest"
+	migrating := metav1.Condition{Type: "VolumePermissionMigration", Status: metav1.ConditionTrue, Reason: "InProgress", Message: "spec.cnSpec: 0 of 2 PVCs verified"}
+	verified := migrating
+	verified.Status, verified.Reason, verified.Message = metav1.ConditionFalse, "Verified", "spec.cnSpec: 2 of 2 PVCs verified"
+	for _, tc := range []struct {
+		conditions []metav1.Condition
+		want       string
+	}{
+		{nil, "the cluster controller has not reported the Reconciled condition yet"},
+		{[]metav1.Condition{old}, "the cluster controller has not reconciled generation 2 yet"},
+		{[]metav1.Condition{failed}, "the cluster controller reports VolumePermissionMigrationBlocked: spec.cnSpec: target image has no pullable digest"},
+		{[]metav1.Condition{reconciled, migrating}, "a PVC permission migration is in progress: spec.cnSpec: 0 of 2 PVCs verified"},
+		{[]metav1.Condition{reconciled, verified}, ""},
+	} {
+		if got := clusterUnready(dcr, tc.conditions); got != tc.want {
+			t.Errorf("DorisCluster %+v: got %q, want %q", tc.conditions, got, tc.want)
+		}
+	}
+	ddc := &dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Generation: 2}}
+	rollout := metav1.Condition{Type: "RolloutComplete", Status: metav1.ConditionFalse, Message: "spec.computeGroups[cg1] is rolling"}
+	if got := clusterUnready(ddc, []metav1.Condition{reconciled}); got != "the rollout of the cluster is not complete" {
+		t.Errorf("DDC without RolloutComplete: %q", got)
+	}
+	if got := clusterUnready(ddc, []metav1.Condition{reconciled, rollout}); got != "the rollout of the cluster is not complete: spec.computeGroups[cg1] is rolling" {
+		t.Errorf("DDC rolling: %q", got)
+	}
+	rollout.Status = metav1.ConditionTrue
+	if got := clusterUnready(ddc, []metav1.Condition{reconciled, verified, rollout}); got != "" {
+		t.Errorf("ready DDC: %q", got)
+	}
+}
+
 func TestAutomaticJournalDoesNotCancelItsOwnDrain(t *testing.T) {
 	c := &dd.DorisDisaggregatedCluster{}
 	c.Spec.ComputeGroups = []dd.ComputeGroup{{UniqueId: "bi"}, {UniqueId: "ingest"}}

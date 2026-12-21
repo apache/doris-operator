@@ -445,7 +445,8 @@ beSpec:
   serviceAccount: ""
 
 cnSpec:
-  # Optional elasticity policy. Disable autoScalingPolicy first. See doc/operation/elasticity.md.
+  # Optional elasticity policy. Set autoScalingPolicy.enable to false first. See doc/operation/elasticity.md.
+  # Keep autoScalingPolicy.enable false after you remove the policy, or the legacy CN HPA comes back.
   # elasticity: {mode: Observe, minReplicas: 1, maxReplicas: 3, metrics: [...]}
   # User init containers run after the Operator's initialization steps.
   # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
@@ -638,7 +639,8 @@ cnSpec:
     # requests: {cpu: 100m, memory: 64Mi}
     # limits: {cpu: 500m, memory: 128Mi}
   serviceAccount: ""
-  # specific cn auto scale policy
+  # specific cn auto scale policy: the legacy CN HPA, enabled by default. It cannot be
+  # combined with cnSpec.elasticity; set enable to false for elasticity and keep it false.
   autoScalingPolicy:
     enable: true
     # version: v2
