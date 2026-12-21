@@ -19,6 +19,7 @@ package resource
 
 import (
 	"fmt"
+	"path"
 	"strconv"
 	"strings"
 
@@ -388,26 +389,25 @@ func BuildSharedVolumesAndVolumeMounts(spvcs []v1.SharedPersistentVolumeClaim, c
 	home := getDefaultDorisHome(componentType)
 
 	for _, claim := range spvcs {
-		path := strings.ReplaceAll(claim.MountPath, "$DORIS_HOME", home)
-		if strings.HasSuffix(path, "/") {
-			path = path[:len(path)-1]
-		}
+		mountPath := path.Clean(strings.NewReplacer("${DORIS_HOME}", home, "$DORIS_HOME", home).Replace(claim.MountPath))
 		if len(claim.SupportComponents) == 0 || set.ArrayContains(claim.SupportComponents, componentType) {
 			volumes = append(volumes, corev1.Volume{
 				Name: claim.PersistentVolumeClaimName,
 				VolumeSource: corev1.VolumeSource{
 					PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{
 						ClaimName: claim.PersistentVolumeClaimName,
+						ReadOnly:  claim.ReadOnly,
 					},
 				},
 			})
 
 			mounts = append(mounts, corev1.VolumeMount{
 				Name:      claim.PersistentVolumeClaimName,
-				MountPath: path,
+				MountPath: mountPath,
+				ReadOnly:  claim.ReadOnly,
 			})
 
-			paths = append(paths, path)
+			paths = append(paths, mountPath)
 		}
 
 	}

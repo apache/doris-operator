@@ -108,6 +108,9 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 
 // RenderStatefulSet is shared by reconciliation and preflight.
 func (bk *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
+	if err := bk.CheckSharedPVCs(ctx, dcr, v1.Component_Broker, config); err != nil {
+		return nil, err
+	}
 	st := bk.buildBKStatefulSet(dcr, config)
 	if err := runtimeuser.Prepare(ctx, bk.K8sclient, dcr, &st, nil); err != nil {
 		return nil, err

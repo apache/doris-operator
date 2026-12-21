@@ -21,6 +21,12 @@ dorisCluster:
   name: "doriscluster-helm"
   # annotations for doris cluster.
   annotations: {}
+  # Reference existing ReadWriteMany claims in the cluster namespace.
+  sharedPersistentVolumeClaims: []
+  # - persistentVolumeClaimName: catalog-jars
+  #   supportComponents: [fe, be]
+  #   mountPath: "${DORIS_HOME}/jdbc_drivers"
+  #   readOnly: true
   # specify the cn deploy or not.
   enabledCn: false
   # specify the broker deploy or not.

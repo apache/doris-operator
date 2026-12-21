@@ -157,6 +157,9 @@ func (be *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) 
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
+	if err := be.CheckSharedPVCs(ctx, dcr, v1.Component_BE, config); err != nil {
+		return nil, err
+	}
 	beSpec := dcr.Spec.BeSpec
 	st, err := be.buildBEStatefulSet(dcr, config)
 	if err != nil {

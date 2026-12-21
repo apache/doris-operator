@@ -85,3 +85,22 @@ computeGroupOverrides:
 		t.Fatal("empty overrides must clear the inherited lists")
 	}
 }
+
+func TestHelmSharedClaim(t *testing.T) {
+	rendered := renderTemplate(t, "doris", "templates/doriscluster.yaml", `
+dorisCluster:
+  sharedPersistentVolumeClaims:
+    - persistentVolumeClaimName: catalog
+      mountPath: "${DORIS_HOME}/jdbc_drivers"
+      supportComponents: [fe, be]
+      readOnly: true
+`)
+	var cluster dorisv1.DorisCluster
+	if err := yaml.Unmarshal(rendered, &cluster); err != nil {
+		t.Fatal(err)
+	}
+	got := cluster.Spec.SharedPersistentVolumeClaims
+	if len(got) != 1 || !got[0].ReadOnly || got[0].PersistentVolumeClaimName != "catalog" || got[0].MountPath != "${DORIS_HOME}/jdbc_drivers" || len(got[0].SupportComponents) != 2 {
+		t.Fatalf("missing shared claim: %+v", got)
+	}
+}
