@@ -90,6 +90,11 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 	sub_controller.CheckCNNodeRole(cn.K8srecorder, dcr, config)
 	cn.CheckSecretMountPath(dcr, dorisv1.Component_CN)
 	cn.CheckSecretExist(ctx, dcr, dorisv1.Component_CN)
+	cnStatefulSet, err := cn.RenderStatefulSet(ctx, dcr, config)
+	if err != nil {
+		return err
+	}
+
 	svc := resource.BuildExternalService(dcr, dorisv1.Component_CN, config)
 	internalSVC := resource.BuildInternalService(dcr, dorisv1.Component_CN, config)
 
@@ -105,10 +110,6 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 		return err
 	}
 	if err := cn.CheckHostType(ctx, dcr, dorisv1.Component_CN); err != nil {
-		return err
-	}
-	cnStatefulSet, err := cn.RenderStatefulSet(ctx, dcr, config)
-	if err != nil {
 		return err
 	}
 	sub_controller.CheckSystemInitialization(cn.K8srecorder, dcr, cnStatefulSet, true)
@@ -341,6 +342,10 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	if err != nil {
 		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.cnSpec: %w", err))
 	}
+	plan := resource.PlanSharedStorage(dcr, dorisv1.Component_CN, config)
+	if err := cn.CheckStorage(ctx, dcr, &cnStatefulSet, plan); err != nil {
+		return nil, err
+	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
 		DefaultSystemInitResources: cnSpec.DefaultSystemInitResources,
 		WorkloadGroup:              cnSpec.EnableWorkloadGroup, Config: config}
@@ -353,5 +358,5 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	if err := resource.MountManagementCSI(&cnStatefulSet, dcr); err != nil {
 		return nil, err
 	}
-	return resource.WithPodExtensions(&cnStatefulSet, &cnSpec.PodExtensions, "spec.cnSpec")
+	return plan.Finish(&cnStatefulSet, &cnSpec.PodExtensions, "spec.cnSpec")
 }

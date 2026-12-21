@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"github.com/FoundationDB/fdb-kubernetes-operator/api/v1beta2"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appv1 "k8s.io/api/apps/v1"
 	v1 "k8s.io/api/autoscaling/v1"
@@ -425,17 +424,29 @@ func GetPods(ctx context.Context, k8sclient client.Client, namespace string, lab
 
 // GetConfig get conf from configmap by componentType , if not use configmap get an empty map.
 func GetConfig(ctx context.Context, k8sclient client.Client, configMapInfo *dorisv1.ConfigMapInfo, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, error) {
+	config, _, err := GetConfigWithSource(ctx, k8sclient, configMapInfo, namespace, componentType)
+	return config, err
+}
+
+// GetConfigWithSource keeps the exact ConfigMap used to validate the mount
+// layout. A second read during publish could pick up an unvalidated edit.
+func GetConfigWithSource(ctx context.Context, k8sclient client.Client, configMapInfo *dorisv1.ConfigMapInfo, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, *corev1.ConfigMap, error) {
 	cms := resource.GetMountConfigMapInfo(*configMapInfo)
 	if len(cms) == 0 {
-		return make(map[string]interface{}), nil
+		return make(map[string]interface{}), nil, nil
 	}
-
 	configMaps, err := GetConfigMaps(ctx, k8sclient, namespace, cms)
 	if err != nil {
-		klog.Errorf("GetConfig get configmap failed, namespace: %s,err: %s \n", namespace, err.Error())
+		return nil, nil, err
 	}
-	res, resolveErr := resource.ResolveMountedConfigMaps(*configMapInfo, configMaps, componentType)
-	return res, utils.MergeError(err, resolveErr)
+	config, resolveErr := resource.ResolveMountedConfigMaps(*configMapInfo, configMaps, componentType)
+	name := resource.CoreConfigMapName(*configMapInfo)
+	for _, cm := range configMaps {
+		if cm.Name == name {
+			return config, cm, resolveErr
+		}
+	}
+	return config, nil, resolveErr
 }
 
 // ApplyFoundationDBCluster apply FoundationDBCluster to apiserver.

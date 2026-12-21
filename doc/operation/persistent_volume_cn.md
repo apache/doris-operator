@@ -25,6 +25,46 @@ ConfigMap 是 Kubernetes 中用于存储配置文件的资源对象，它允许�
 像 PVC 一样 ConfigMap 可以被 Pod 引用，以便在应用程序中使用配置数据。
 
 
+## 将共享文件与 Doris 数据分开
+
+用 `spec.sharedPersistentVolumeClaims` 挂载已有的文件系统 PVC，存放 JDBC 驱动等共享文件。FE 元数据和 BE 数据应使用各副本独立的存储。空的 `supportComponents` 会选中全部组件。
+
+```yaml
+spec:
+  sharedPersistentVolumeClaims:
+    - persistentVolumeClaimName: catalog
+      mountPath: /drivers
+      supportComponents: [fe, be]
+```
+
+共享卷名不能与组件卷名或独立卷模板名冲突。挂载点要避开数据、配置、Secret、Kerberos 及其他组件挂载目录，包括这些目录的父目录和子目录。只读挂载也会遮住文件。比如 `/data` 和 `/data/jars` 冲突，但 `/data` 和 `/data2` 可以共存。FE 使用 `meta_dir` 指定的单个目录。BE 取 `storage_root_path` 每项中逗号前的完整路径。`/data.v1/store` 和 `/data.SSD,100` 对应的目录分别是 `/data.v1/store` 和 `/data.SSD`。
+
+### 升级和纠正配置
+
+先检查 `Reconciled` 状态、StatefulSet 的挂载点和卷模板，再核对实际 Pod 使用的 PVC。
+
+```sh
+kubectl get doriscluster warehouse -o jsonpath='{.status.conditions[?(@.type=="Reconciled")]}'
+kubectl get sts warehouse-be -o yaml
+kubectl get pod warehouse-be-0 -o yaml
+kubectl get pvc
+```
+
+| 原因 | 处理方式 |
+|---|---|
+| WaitSharedPVC | 在同一命名空间创建外部 PVC。已有的 Pending 文件系统卷可以先调度 Pod，再按 WaitForFirstConsumer 绑定。 |
+| InvalidConfiguration | 恢复上一次可用的配置，把共享文件移到独立目录。仅有历史共享挂载无法证明冲突早已存在。共享文件需要单独的 Filesystem 卷。 |
+| SharedStorageMigrationRequired | 旧工作负载已有重叠挂载。先核实每个副本实际使用的文件并备份，再迁移共享文件。 |
+| StorageMigrationRequired | 旧版本截断了带点路径。先检查原目录和数据卷，再迁移或显式保留原 mountPath。 |
+
+Operator 会保留冲突组件的 StatefulSet，暂停该组件的卷创建、扩容和清理。提交正确的配置后自动恢复。如果多个副本可能已共用数据，先核对副本健康情况，再逐个恢复或重建。不要通过删除旧卷消除告警。Operator 无法识别容器内的软链接，也无法判断两个不同 PVC 是否指向同一外部目录。
+
+保护范围以外的共享卷之间存在嵌套、既有 PVC 缺少 RWX 权限时，仍以告警为主。建议将嵌套挂载移到同级目录，扩容前确认存储驱动支持多节点挂载。同一节点的多个 Pod 可能同时挂载 ReadWriteOnce 卷。
+
+对于使用共享卷的 FE 和 BE，Operator 会按挂载布局为 `/etc/doris` 的核心 ConfigMap 建立归集群所有的 `doris-storage-config-*` 副本，其中包含该 ConfigMap 的其他文件。请编辑原对象。未通过校验的内容不会写入副本，重建 Pod 时仍能读取上一次通过校验的内容。正常编辑会更新副本，沿用原有重启策略。旧布局的副本保留到集群删除，供旧版本 Pod 使用。
+
+升级时，模板未变或仅调整副本数的存量集群继续直接引用原 ConfigMap，直到下一次计划内模板更新。此时 Kubernetes 仍可能将原地编辑的内容投射给 Pod。建议为每个版本创建独立且不可变的 ConfigMap，发现错误后立即恢复原配置。
+
 ## StorageClass
 
 Doris-Operator 提供了使用 Kubernetes 默认 `StorageClass` 模式来支持 FE 和 BE 数据存储，其中存储路径（mountPath）使用镜像里的默认配置。

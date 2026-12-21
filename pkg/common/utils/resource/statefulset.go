@@ -90,8 +90,7 @@ func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, compone
 
 	var volumeClaimTemplates []corev1.PersistentVolumeClaim
 
-	_, _, sharedPaths := BuildSharedVolumesAndVolumeMounts(dcr.Spec.SharedPersistentVolumeClaims, componentType)
-	dorisPersistentVolumes, _ := GenerateEveryoneMountPathDorisPersistentVolume(bSpec, sharedPaths, config, componentType)
+	dorisPersistentVolumes := ComponentVolumes(bSpec, config, componentType)
 	for _, dorisPersistentVolume := range dorisPersistentVolumes {
 		pvc := corev1.PersistentVolumeClaim{
 			ObjectMeta: metav1.ObjectMeta{

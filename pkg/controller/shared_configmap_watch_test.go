@@ -105,3 +105,14 @@ func TestCoreConfigMapPredicateChecksContents(t *testing.T) {
 		t.Fatal("create/delete should map existing references")
 	}
 }
+
+func TestSharedStorageWatchesOnlySelectedComponentsWithoutRestarts(t *testing.T) {
+	cluster := &v1.DorisCluster{Spec: v1.DorisClusterSpec{
+		FeSpec:                       &v1.FeSpec{BaseSpec: v1.BaseSpec{ConfigMapInfo: v1.ConfigMapInfo{ConfigMapName: "fe"}}},
+		BeSpec:                       &v1.BeSpec{BaseSpec: v1.BaseSpec{ConfigMapInfo: v1.ConfigMapInfo{ConfigMapName: "be"}}},
+		SharedPersistentVolumeClaims: []v1.SharedPersistentVolumeClaim{{SupportComponents: []v1.ComponentType{v1.Component_BE}}},
+	}}
+	if keys := coreConfigMapIndexKeys(cluster); len(keys) != 1 || keys[0] != "be" {
+		t.Fatalf("unexpected watch keys %v", keys)
+	}
+}

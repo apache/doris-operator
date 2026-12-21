@@ -86,7 +86,7 @@ type DorisClusterSpec struct {
 
 type SharedPersistentVolumeClaim struct {
 	// MountPath is absolute or starts with ${DORIS_HOME} or $DORIS_HOME, expanded for each component.
-	// A shared mount takes precedence over an individual claim at the same path. Use a dedicated directory outside component data and configuration.
+	// Use a separate directory outside component data, configuration and other volume mounts. Conflicts block the affected workload.
 	MountPath string `json:"mountPath,omitempty"`
 
 	// the shared PersistentVolumeClaim's name

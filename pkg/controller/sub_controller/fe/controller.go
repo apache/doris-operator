@@ -98,7 +98,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 
 	feSpec := cluster.Spec.FeSpec
 	//get the fe configMap for resolve ports.
-	config, err := fc.GetConfig(ctx, &feSpec.BaseSpec.ConfigMapInfo, cluster.Namespace, v1.Component_FE)
+	config, source, err := k8s.GetConfigWithSource(ctx, fc.K8sclient, &feSpec.BaseSpec.ConfigMapInfo, cluster.Namespace, v1.Component_FE)
 	if err != nil {
 		klog.Error("fe Controller Sync ", "resolve fe configmap failed, namespace ", cluster.Namespace, " error :", err)
 		return err
@@ -106,7 +106,15 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	fc.CheckConfigMountPath(cluster, v1.Component_FE)
 	fc.CheckSecretMountPath(cluster, v1.Component_FE)
 	fc.CheckSecretExist(ctx, cluster, v1.Component_FE)
-	fc.CheckSharedPVC(ctx, cluster)
+
+	// A rejected storage edit must not change the ports of the working FE.
+	var st *appv1.StatefulSet
+	if resource.HasSharedVolume(cluster, v1.Component_FE) {
+		st, err = fc.RenderStatefulSet(ctx, cluster, config)
+		if err != nil {
+			return err
+		}
+	}
 
 	//generate new fe service.
 	svc := resource.BuildExternalService(cluster, v1.Component_FE, config)
@@ -135,9 +143,11 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		return err
 	}
 
-	st, err := fc.RenderStatefulSet(ctx, cluster, config)
-	if err != nil {
-		return err
+	if st == nil {
+		st, err = fc.RenderStatefulSet(ctx, cluster, config)
+		if err != nil {
+			return err
+		}
 	}
 	sub_controller.CheckSystemInitialization(fc.K8srecorder, cluster, st, false)
 	if err := volumes.Collect(fc.PrepareClaims(ctx, cluster, st)); err != nil {
@@ -149,6 +159,9 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	}
 
 	if err := fc.PrepareRestart(ctx, cluster, v1.Component_FE, oldStatus, config, st); err != nil {
+		return err
+	}
+	if err := fc.PublishSharedConfig(ctx, cluster, st, v1.Component_FE, source); err != nil {
 		return err
 	}
 	if err = k8s.ApplyStatefulSet(ctx, fc.K8sclient, st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {
@@ -166,6 +179,10 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	st := fc.buildFEStatefulSet(cluster, config)
+	plan := resource.PlanSharedStorage(cluster, v1.Component_FE, config)
+	if err := fc.CheckStorage(ctx, cluster, &st, plan); err != nil {
+		return nil, err
+	}
 	class := cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass
 	if class != "" {
 		if err := validateInitialRootPassword(class, config, &st); err != nil {
@@ -187,5 +204,5 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	if err := resource.MountManagementCSI(&st, cluster); err != nil {
 		return nil, err
 	}
-	return resource.WithPodExtensions(&st, &cluster.Spec.FeSpec.PodExtensions, "spec.feSpec")
+	return plan.Finish(&st, &cluster.Spec.FeSpec.PodExtensions, "spec.feSpec")
 }

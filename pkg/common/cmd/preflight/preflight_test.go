@@ -653,3 +653,35 @@ spec:
 		t.Fatalf("missing Service name: %+v", results)
 	}
 }
+
+func TestPreflightSharedVolumeSelection(t *testing.T) {
+	const manifest = `apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: example, namespace: doris}
+spec:
+  feSpec: {image: "doris:fe"}
+  brokerSpec: {image: "doris:broker"}
+  sharedPersistentVolumeClaims:
+    - persistentVolumeClaimName: drivers
+      mountPath: /etc/doris
+      supportComponents: `
+	for _, tc := range []struct {
+		roles string
+		n     int
+	}{{"[fe]", 1}, {"[]", 2}} {
+		m, err := decodeManifest(strings.NewReader(manifest + tc.roles))
+		if err != nil {
+			t.Fatal(err)
+		}
+		parts, _, err := buildComponents(context.Background(), testTemplateClient(t), m.object)
+		if err != nil || len(parts) != tc.n {
+			t.Fatalf("%s: got %d components, err=%v", tc.roles, len(parts), err)
+		}
+		for _, part := range parts {
+			classified, ok := condition.From(part.renderErr)
+			if !ok || classified.Reason != condition.ReasonInvalidConfiguration || !strings.Contains(classified.Error(), "drivers") {
+				t.Fatalf("%s: got %v", part.name, part.renderErr)
+			}
+		}
+	}
+}

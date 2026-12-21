@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"path"
 	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -217,7 +218,7 @@ func GetMountConfigMapInfo(c dorisv1.ConfigMapInfo) (finalConfigMaps []dorisv1.M
 // CoreConfigMapName is shared by the ConfigMap watch and the startup parser.
 func CoreConfigMapName(info dorisv1.ConfigMapInfo) string {
 	for _, ref := range GetMountConfigMapInfo(info) {
-		if ref.MountPath == "" || ref.MountPath == ConfigEnvPath {
+		if ref.MountPath == "" || path.Clean(ref.MountPath) == ConfigEnvPath {
 			return ref.ConfigMapName
 		}
 	}

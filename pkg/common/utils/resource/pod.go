@@ -25,7 +25,6 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/kerberos"
-	"github.com/apache/doris-operator/pkg/common/utils/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -187,14 +186,14 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 	var SecurityContext *corev1.PodSecurityContext
 	var skipInit bool
 
-	sharedVolumes, _, sharedPaths := BuildSharedVolumesAndVolumeMounts(dcr.Spec.SharedPersistentVolumeClaims, componentType)
+	sharedVolumes, _, _ := BuildSharedVolumesAndVolumeMounts(dcr.Spec.SharedPersistentVolumeClaims, componentType)
 
 	switch componentType {
 	case v1.Component_FE:
-		volumes = newVolumesFromBaseSpec(dcr.Spec.FeSpec.BaseSpec, sharedPaths, config, componentType)
+		volumes = newVolumesFromBaseSpec(dcr.Spec.FeSpec.BaseSpec, config, componentType)
 		SecurityContext = dcr.Spec.FeSpec.BaseSpec.SecurityContext
 	case v1.Component_BE:
-		volumes = newVolumesFromBaseSpec(dcr.Spec.BeSpec.BaseSpec, sharedPaths, config, componentType)
+		volumes = newVolumesFromBaseSpec(dcr.Spec.BeSpec.BaseSpec, config, componentType)
 		SecurityContext = dcr.Spec.BeSpec.BaseSpec.SecurityContext
 		skipInit = dcr.Spec.BeSpec.SkipDefaultSystemInit
 	case v1.Component_CN:
@@ -353,9 +352,9 @@ func constructInitContainers(pod *corev1.PodSpec, builtIn bool, image string, po
 }
 
 // newVolumesFromBaseSpec return corev1.Volume build from baseSpec.
-func newVolumesFromBaseSpec(spec v1.BaseSpec, sharedPaths []string, config map[string]interface{}, componentType v1.ComponentType) []corev1.Volume {
+func newVolumesFromBaseSpec(spec v1.BaseSpec, config map[string]interface{}, componentType v1.ComponentType) []corev1.Volume {
 	var volumes []corev1.Volume
-	dorisPersistentVolumes, _ := GenerateEveryoneMountPathDorisPersistentVolume(&spec, sharedPaths, config, componentType)
+	dorisPersistentVolumes := ComponentVolumes(&spec, config, componentType)
 	for _, dorisPersistentVolume := range dorisPersistentVolumes {
 		var volume corev1.Volume
 		volume.Name = dorisPersistentVolume.Name
@@ -383,7 +382,7 @@ func BuildSharedVolumesAndVolumeMounts(spvcs []v1.SharedPersistentVolumeClaim, c
 	expand := strings.NewReplacer("${DORIS_HOME}", home, "$DORIS_HOME", home)
 	for _, claim := range spvcs {
 		mountPath := strings.TrimSuffix(expand.Replace(claim.MountPath), "/")
-		if len(claim.SupportComponents) == 0 || set.ArrayContains(claim.SupportComponents, componentType) {
+		if selectsComponent(claim, componentType) {
 			volumes = append(volumes, corev1.Volume{
 				Name: claim.PersistentVolumeClaimName,
 				VolumeSource: corev1.VolumeSource{
@@ -409,7 +408,7 @@ func BuildSharedVolumesAndVolumeMounts(spvcs []v1.SharedPersistentVolumeClaim, c
 }
 
 // buildVolumeMounts construct all volumeMounts contains default volumeMounts if persistentVolumes not definition.
-func buildVolumeMounts(spec v1.BaseSpec, sharedPaths []string, config map[string]interface{}, componentType v1.ComponentType) []corev1.VolumeMount {
+func buildVolumeMounts(spec v1.BaseSpec, config map[string]interface{}, componentType v1.ComponentType) []corev1.VolumeMount {
 	var volumeMounts []corev1.VolumeMount
 	_, volumeMounts = appendPodInfoVolumesVolumeMounts(nil, volumeMounts)
 	if len(spec.PersistentVolumes) == 0 {
@@ -418,7 +417,7 @@ func buildVolumeMounts(spec v1.BaseSpec, sharedPaths []string, config map[string
 		return volumeMounts
 	}
 
-	dorisPersistentVolumes, _ := GenerateEveryoneMountPathDorisPersistentVolume(&spec, sharedPaths, config, componentType)
+	dorisPersistentVolumes := ComponentVolumes(&spec, config, componentType)
 
 	for _, dorisPersistentVolume := range dorisPersistentVolumes {
 		var volumeMount corev1.VolumeMount
@@ -490,8 +489,8 @@ func NewBaseMainContainer(dcr *v1.DorisCluster, config map[string]interface{}, c
 	default:
 	}
 
-	_, sharedVolumeMounts, sharedPaths := BuildSharedVolumesAndVolumeMounts(dcr.Spec.SharedPersistentVolumeClaims, componentType)
-	volumeMounts := buildVolumeMounts(spec, sharedPaths, config, componentType)
+	_, sharedVolumeMounts, _ := BuildSharedVolumesAndVolumeMounts(dcr.Spec.SharedPersistentVolumeClaims, componentType)
+	volumeMounts := buildVolumeMounts(spec, config, componentType)
 	var envs []corev1.EnvVar
 	envs = append(envs, buildBaseEnvs(dcr)...)
 	envs = append(envs, buildKerberosEnv(dcr.Spec.KerberosInfo, config, componentType)...)

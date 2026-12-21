@@ -72,7 +72,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	beSpec := dcr.Spec.BeSpec
 	//get the be configMap for resolve ports.
 	//2. get config for generate statefulset and service.
-	config, err := be.GetConfig(ctx, &beSpec.ConfigMapInfo, dcr.Namespace, v1.Component_BE)
+	config, source, err := k8s.GetConfigWithSource(ctx, be.K8sclient, &beSpec.ConfigMapInfo, dcr.Namespace, v1.Component_BE)
 	if err != nil {
 		klog.Error("BeController Sync ", "resolve be configmap failed, namespace ", dcr.Namespace, " error :", err)
 		return err
@@ -81,6 +81,11 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	be.CheckConfigMountPath(dcr, v1.Component_BE)
 	be.CheckSecretMountPath(dcr, v1.Component_BE)
 	be.CheckSecretExist(ctx, dcr, v1.Component_BE)
+	st, err := be.RenderStatefulSet(ctx, dcr, config)
+	if err != nil {
+		return err
+	}
+
 	//generate new be service.
 	svc := resource.BuildExternalService(dcr, v1.Component_BE, config)
 	//create or update be external and domain search service, update the status of fe on src.
@@ -100,10 +105,6 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	st, err := be.RenderStatefulSet(ctx, dcr, config)
-	if err != nil {
-		return err
-	}
 	sub_controller.CheckSystemInitialization(be.K8srecorder, dcr, st, true)
 	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
@@ -113,6 +114,9 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	}
 
 	if err := be.PrepareRestart(ctx, dcr, v1.Component_BE, oldStatus, config, st); err != nil {
+		return err
+	}
+	if err := be.PublishSharedConfig(ctx, dcr, st, v1.Component_BE, source); err != nil {
 		return err
 	}
 	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual); err != nil {
@@ -154,6 +158,10 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err != nil {
 		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.beSpec: %w", err))
 	}
+	plan := resource.PlanSharedStorage(dcr, v1.Component_BE, config)
+	if err := be.CheckStorage(ctx, dcr, &st, plan); err != nil {
+		return nil, err
+	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,
 		DefaultSystemInitResources: beSpec.DefaultSystemInitResources,
 		WorkloadGroup:              beSpec.EnableWorkloadGroup, Config: config}
@@ -169,5 +177,5 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := resource.MountManagementCSI(&st, dcr); err != nil {
 		return nil, err
 	}
-	return resource.WithPodExtensions(&st, &beSpec.PodExtensions, "spec.beSpec")
+	return plan.Finish(&st, &beSpec.PodExtensions, "spec.beSpec")
 }
