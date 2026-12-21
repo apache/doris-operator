@@ -71,9 +71,9 @@ func TestBEStatefulSetReconcilesReplicaDrift(t *testing.T) {
 			actual.Spec.Replicas = ptr.To(tt.actual)
 			originalTemplate := actual.Spec.Template.DeepCopy()
 			c := fake.NewClientBuilder().WithObjects(actual).Build()
-			bc := &Controller{}
+			equal := (&Controller{}).statefulSetsEqual(nil)
 			desired := newBEReplicaTestStatefulSet(t, tt.desired)
-			if err := k8s.ApplyStatefulSet(context.Background(), c, desired, bc.statefulSetsEqual); err != nil {
+			if err := k8s.ApplyStatefulSet(context.Background(), c, desired, equal); err != nil {
 				t.Fatal(err)
 			}
 			got := &appsv1.StatefulSet{}
@@ -87,7 +87,7 @@ func TestBEStatefulSetReconcilesReplicaDrift(t *testing.T) {
 				t.Fatal("replica-only update changed pod template")
 			}
 			t.Logf("replicas=%d pod template unchanged", *got.Spec.Replicas)
-			if !tt.legacy && !bc.statefulSetsEqual(newBEReplicaTestStatefulSet(t, tt.desired), got) {
+			if !tt.legacy && !equal(newBEReplicaTestStatefulSet(t, tt.desired), got) {
 				t.Fatal("repeat comparison should be equal")
 			}
 		})
@@ -97,7 +97,7 @@ func TestBEStatefulSetCreatesMissingResource(t *testing.T) {
 	c := fake.NewClientBuilder().Build()
 	bc := &Controller{}
 	desired := newBEReplicaTestStatefulSet(t, 20)
-	if err := k8s.ApplyStatefulSet(context.Background(), c, desired, bc.statefulSetsEqual); err != nil {
+	if err := k8s.ApplyStatefulSet(context.Background(), c, desired, bc.statefulSetsEqual(nil)); err != nil {
 		t.Fatal(err)
 	}
 	got := &appsv1.StatefulSet{}
@@ -191,5 +191,64 @@ func TestBEWarnsWhenSystemInitializationRunsAsNonRoot(t *testing.T) {
 			!strings.HasPrefix(warnings[0], "Warning SystemInitializationNonRoot doris-be runs its systemInitialization init container as non-root UID 10001,")) {
 			t.Fatalf("uid %d: warnings %q", uid, warnings)
 		}
+	}
+}
+
+func TestBEUpgradeOnlyRetiresObsoletePreferenceOnTemplateChange(t *testing.T) {
+	for _, unscoped := range []bool{true, false} {
+		old := newBEReplicaTestStatefulSet(t, 2)
+		anti := old.Spec.Template.Spec.Affinity.PodAntiAffinity
+		if unscoped {
+			anti.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
+		}
+		anti.PreferredDuringSchedulingIgnoredDuringExecution = append(anti.PreferredDuringSchedulingIgnoredDuringExecution, corev1.WeightedPodAffinityTerm{
+			Weight: 80, PodAffinityTerm: corev1.PodAffinityTerm{TopologyKey: resource.NODE_TOPOLOGYKEY, LabelSelector: &metav1.LabelSelector{
+				MatchLabels: map[string]string{resource.NODE_TOPOLOGYKEY: "fe"},
+			}},
+		})
+		c := fake.NewClientBuilder().WithObjects(old).Build()
+		apply := func(desired *appsv1.StatefulSet, enabled *bool) *appsv1.StatefulSet {
+			t.Helper()
+			ctx := context.Background()
+			if err := k8s.ApplyStatefulSet(ctx, c, desired, (&Controller{}).statefulSetsEqual(enabled)); err != nil {
+				t.Fatal(err)
+			}
+			var got appsv1.StatefulSet
+			if err := c.Get(ctx, types.NamespacedName{Namespace: old.Namespace, Name: old.Name}, &got); err != nil {
+				t.Fatal(err)
+			}
+			return &got
+		}
+		for _, n := range []int32{2, 3, 3} {
+			got := apply(newBEReplicaTestStatefulSet(t, n), nil)
+			if *got.Spec.Replicas != n || !equality.Semantic.DeepEqual(got.Spec.Template, old.Spec.Template) {
+				t.Fatalf("unscoped=%t: upgrade or scale to %d changed template", unscoped, n)
+			}
+		}
+		desired := newBEReplicaTestStatefulSet(t, 3)
+		desired.Spec.Template.Spec.Containers[0].Image = "be:next"
+		got := apply(desired, nil)
+		terms := got.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+		if len(terms) != 1 || terms[0].Weight != 20 || terms[0].PodAffinityTerm.LabelSelector.MatchLabels[dorisv1.OwnerReference] != "doris-be" {
+			t.Fatal("planned rollout did not retire the old rule")
+		}
+		desired.Spec.Template.Spec.Affinity = nil
+		if got := apply(desired, ptr.To(false)); got.Spec.Template.Spec.Affinity != nil {
+			t.Fatal("could not disable default affinity")
+		}
+	}
+}
+
+func TestDisabledSpreadNeverRewritesFirstUserTerm(t *testing.T) {
+	old := newBEReplicaTestStatefulSet(t, 2)
+	old.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
+	desired := newBEReplicaTestStatefulSet(t, 2)
+	// With defaults disabled this is a user rule, even if it looks like the
+	// scoped default. The legacy comparison must not replace it.
+	term := &desired.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0]
+	term.Weight = 55
+	equal := (&Controller{}).statefulSetsEqual(ptr.To(false))
+	if equal(desired, old) || desired.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].Weight != 55 {
+		t.Fatal("upgrade handling overwrote a user preference")
 	}
 }

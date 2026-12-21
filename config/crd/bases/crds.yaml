@@ -1343,10 +1343,11 @@ spec:
                           More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
                         type: object
                     type: object
-                  enableFeAffinity:
+                  enableDefaultAffinity:
+                    default: true
                     description: |-
-                      EnableFeAffinity schedule the be pod on the hosts that have fe pod. when in test situation or have 3 fe and 3 be nodes, and wants one fe and one be in same host.
-                      the weight of antiAffinity in same node is greater than this affinity.
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
                     type: boolean
                   enableWorkloadGroup:
                     description: |-
@@ -5221,6 +5222,12 @@ spec:
                             type: string
                         type: object
                     type: object
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   envVars:
                     description: cnEnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -7104,12 +7111,6 @@ spec:
                       - name
                       type: object
                     type: array
-                  kickOffAffinityBe:
-                    description: |-
-                      enable affinity with be , if kickoff affinity, the operator will set affinity on broker with be.
-                      The affinity is preferred not required.
-                      When the user custom affinity the switch does not take effect anymore.
-                    type: boolean
                   limits:
                     additionalProperties:
                       anyOf:
@@ -10364,6 +10365,12 @@ spec:
                     x-kubernetes-validations:
                     - message: minReplicas must not exceed maxReplicas
                       rule: self.minReplicas <= self.maxReplicas
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   enableWorkloadGroup:
                     description: |-
                       EnableWorkloadGroup enables Workload Group CPU control on CN, as it does on BE.
@@ -14246,6 +14253,12 @@ spec:
                       left as observers. default value=3
                     format: int32
                     type: integer
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   envVars:
                     description: cnEnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -19442,6 +19455,12 @@ spec:
                       x-kubernetes-validations:
                       - message: minReplicas must not exceed maxReplicas
                         rule: self.minReplicas <= self.maxReplicas
+                    enableDefaultAffinity:
+                      default: true
+                      description: |-
+                        EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                        preference. Set false to use only the component's own affinity rules.
+                      type: boolean
                     enableWorkloadGroup:
                       description: |-
                         EnableWorkloadGroup enables Workload Group CPU control for this compute group.
@@ -23521,6 +23540,12 @@ spec:
                       left as observers. default value=1
                     format: int32
                     type: integer
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   envVars:
                     description: EnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -27570,6 +27595,12 @@ spec:
                             type: string
                         type: object
                     type: object
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   envVars:
                     description: EnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.

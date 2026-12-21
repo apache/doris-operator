@@ -77,43 +77,24 @@ func Test_buildBEPodTemplateSpec(t *testing.T) {
 	}
 }
 
-func Test_buildBEPodTemplateSpecWithFEAffinity(t *testing.T) {
-	dcrJsonStr := `{
-    "apiVersion": "doris.selectdb.com/v1",
-        "kind": "DorisCluster",
-        "metadata": {
-        "annotations": {
-            "kubectl.kubernetes.io/last-applied-configuration": "{\"apiVersion\":\"doris.selectdb.com/v1\",\"kind\":\"DorisCluster\",\"metadata\":{\"annotations\":{},\"labels\":{\"app.kubernetes.io/instance\":\"doriscluster-sample\",\"app.kubernetes.io/name\":\"doriscluster\"},\"name\":\"doriscluster-sample\",\"namespace\":\"default\"},\"spec\":{\"beSpec\":{\"image\":\"selectdb/doris.be-ubuntu:2.1.6\",\"replicas\":3},\"feSpec\":{\"image\":\"selectdb/doris.fe-ubuntu:2.1.6\",\"replicas\":3,\"service\":{\"type\":\"NodePort\"}}}}\n"
-        },
-        "name": "doriscluster-sample",
-        "namespace": "default"
-    },
-    "spec": {
-        "beSpec": {
-			"enableFeAffinity": true,
-			"baseSpec": {
-            	"image": "selectdb/doris.be-ubuntu:2.1.6",
-				"replicas": 3
-			},
-			"enableWorkloadGroup": true
-        },
-        "feSpec": {
-            "image": "selectdb/doris.fe-ubuntu:2.1.6",
-                "replicas": 3,
-                "service": {
-                "type": "NodePort"
-            }
-        }
-    }
-}`
-
-	dcr := &v1.DorisCluster{}
-	if err := json.Unmarshal([]byte(dcrJsonStr), dcr); err != nil {
-		t.Errorf("the buildBEPodTemplateSpec unmarshal failed, err=%s", err.Error())
-	}
-
+func TestBEOnlyAddsHostSpread(t *testing.T) {
+	dc := &v1.DorisCluster{Spec: v1.DorisClusterSpec{BeSpec: &v1.BeSpec{}}}
 	be := &Controller{}
-	if _, err := be.buildBEPodTemplateSpec(dcr, map[string]interface{}{}); err != nil {
-		t.Fatal(err)
+	for _, enabled := range []*bool{nil, ptr.To(true), ptr.To(false)} {
+		dc.Spec.BeSpec.EnableDefaultAffinity = enabled
+		pod, err := be.buildBEPodTemplateSpec(dc, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := pod.Spec.Affinity
+		if !ptr.Deref(enabled, true) {
+			if a != nil {
+				t.Fatalf("unexpected BE rules: %+v", a)
+			}
+			continue
+		}
+		if a == nil || a.PodAffinity != nil || a.PodAntiAffinity == nil || len(a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 1 {
+			t.Fatalf("expected only BE spread: %+v", a)
+		}
 	}
 }

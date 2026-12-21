@@ -30,19 +30,92 @@ The Operator dry-runs Pod admission when a nonempty class changes. If admission 
 
 ## Default placement
 
-The Operator prefers separate hosts for replicas of a component in the
-same DorisCluster (weight 20). It matches the component together with the
-existing StatefulSet owner label, which contains the cluster name. For
-example, BE Pods of cluster `east` use `app.doris.ownerreference/name=east-be`.
-This also works with a custom `app.doris.cluster` label. The Operator keeps
-the existing cross-component preferences and user rules.
+Each component has one switch, `enableDefaultAffinity`. It defaults to
+`true`. The Operator adds a soft Pod anti-affinity preference with weight 20
+across hosts (`kubernetes.io/hostname`). It preserves all user-supplied
+`affinity` rules.
 
-Compute groups match both the disaggregated cluster name and the group ID.
-FE and MetaService keep their cluster-wide preferences. These are soft
-preferences. Use required anti-affinity if separation is mandatory and
-capacity permits it.
+| Workload | Pods matched by the built-in preference |
+| --- | --- |
+| DorisCluster FE, BE, CN or Broker | The same component in the same cluster, identified by the StatefulSet owner and component labels |
+| Disaggregated compute group | The same cluster and compute group ID |
+| Disaggregated FE or MetaService | Pods carrying the same disaggregated cluster name |
 
-Upgrading the Operator or changing only the replica count preserves the
-previous spread rule. A planned template change, such as an image update,
-adopts the scoped rule. Until then, existing Pods with old preferences
-can still affect the scheduling of Pods from another cluster.
+Set `enableDefaultAffinity: false` on a component to use only its own
+`affinity` rules. With no user rules this leaves scheduling to Kubernetes.
+An empty `affinity: {}` by itself keeps the built-in preference. Soft
+preferences cannot guarantee separate hosts. Use required anti-affinity
+when separation is mandatory and capacity permits it.
+
+For example, to leave BE placement to Kubernetes without changing FE placement,
+use this fragment of a DorisCluster spec.
+
+```yaml
+spec:
+  beSpec:
+    enableDefaultAffinity: false
+```
+
+For DorisCluster, the field is available under `feSpec`, `beSpec`, `cnSpec`
+and `brokerSpec`. The doris chart uses the same component keys at the top
+level. For DorisDisaggregatedCluster configure `metaService`, `feSpec` or each
+entry in `computeGroups`. Its chart uses `msSpec`, `feSpec`, `computeSpec`
+and `computeGroupOverrides.<name>`. A group can override either boolean value.
+
+## Migrating cross-component preferences
+
+**Breaking change.** The DorisCluster fields `beSpec.enableFeAffinity` and
+`brokerSpec.kickOffAffinityBe` were removed. Strict validation rejects them
+and the API server may prune them. Before upgrading the CRD, check the source
+manifests and export any live configuration that uses the old fields.
+
+```sh
+kubectl get dorisclusters.doris.selectdb.com -A -o json | jq -r '
+  .items[] | select((.spec.beSpec | has("enableFeAffinity")) or
+                    (.spec.brokerSpec | has("kickOffAffinityBe"))) |
+  [.metadata.namespace, .metadata.name] | @tsv'
+```
+
+Remove both keys, including explicit false values. If a key was true, add
+the corresponding native preference below to retain co-location. Replace
+`east` with the cluster name and merge these terms with any existing rules.
+Apply the migrated manifest before upgrading the CRD and Operator. Schedule
+a maintenance window for any Pod template changes. Running an old Operator
+against the new CRD can drop old preferences before migration.
+
+```yaml
+spec:
+  beSpec:
+    affinity:
+      podAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 15
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.doris.ownerreference/name: east-fe
+                  app.kubernetes.io/component: fe
+  brokerSpec:
+    affinity:
+      podAffinity:
+        preferredDuringSchedulingIgnoredDuringExecution:
+          - weight: 20
+            podAffinityTerm:
+              topologyKey: kubernetes.io/hostname
+              labelSelector:
+                matchLabels:
+                  app.doris.ownerreference/name: east-be
+                  app.kubernetes.io/component: be
+```
+
+These examples match only the intended cluster. Default BE placement has
+no preference for or against FE. The previous weight-80 rule looked for
+`kubernetes.io/hostname=fe` on Pods and did not match standard FE Pods.
+
+An otherwise unchanged workload keeps its existing spread selector and any
+old default BE term during an Operator upgrade or replica-only change. A
+planned template edit such as an image update retires those defaults. Setting
+`enableDefaultAffinity: false` removes generated preferences immediately from
+the desired template. A template change may roll Pods. Existing Pods can
+still influence the scheduler until replaced.

@@ -304,7 +304,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		return nil, err
 	}
 
-	resource.PreserveLegacySpread(st, &est, dv1.DorisDisaggregatedComputeGroupUniqueId)
+	if cg.EnableDefaultAffinity == nil || *cg.EnableDefaultAffinity {
+		resource.PreserveLegacySpread(st, &est, dv1.DorisDisaggregatedComputeGroupUniqueId)
+	}
 
 	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
 		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases handled by the PVC reconciler are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)

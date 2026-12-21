@@ -180,6 +180,8 @@ feSpec:
   # podAffinity: Describes pod affinity scheduling rules (e.g. co-locate this pod in the same node, zone, etc. as some other pod(s)).
   # PodAntiAffinity: Describes pod anti-affinity scheduling rules (e.g. avoid putting this pod in the same node, zone, etc. as some other pod(s)).
   # reference: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  # Set false to use only the Kubernetes affinity rules below.
+  enableDefaultAffinity: true
   affinity: {}
     # nodeAffinity:
     #   requiredDuringSchedulingIgnoredDuringExecution:
@@ -377,6 +379,8 @@ beSpec:
   # podAffinity: Describes pod affinity scheduling rules (e.g. co-locate this pod in the same node, zone, etc. as some other pod(s)).
   # PodAntiAffinity: Describes pod anti-affinity scheduling rules (e.g. avoid putting this pod in the same node, zone, etc. as some other pod(s)).
   # reference: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  # Set false to use only the Kubernetes affinity rules below.
+  enableDefaultAffinity: true
   affinity: {}
     # nodeAffinity:
     #   requiredDuringSchedulingIgnoredDuringExecution:
@@ -575,6 +579,8 @@ cnSpec:
   # podAffinity: Describes pod affinity scheduling rules (e.g. co-locate this pod in the same node, zone, etc. as some other pod(s)).
   # PodAntiAffinity: Describes pod anti-affinity scheduling rules (e.g. avoid putting this pod in the same node, zone, etc. as some other pod(s)).
   # reference: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  # Set false to use only the Kubernetes affinity rules below.
+  enableDefaultAffinity: true
   affinity: {}
     # nodeAffinity:
     #   requiredDuringSchedulingIgnoredDuringExecution:
@@ -755,6 +761,8 @@ brokerSpec:
   # podAffinity: Describes pod affinity scheduling rules (e.g. co-locate this pod in the same node, zone, etc. as some other pod(s)).
   # PodAntiAffinity: Describes pod anti-affinity scheduling rules (e.g. avoid putting this pod in the same node, zone, etc. as some other pod(s)).
   # reference: https://kubernetes.io/docs/concepts/scheduling-eviction/assign-pod-node/
+  # Set false to use only the Kubernetes affinity rules below.
+  enableDefaultAffinity: true
   affinity: {}
     # nodeAffinity:
     #   requiredDuringSchedulingIgnoredDuringExecution:

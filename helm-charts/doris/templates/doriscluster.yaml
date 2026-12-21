@@ -139,6 +139,9 @@ spec:
     envVars:
     {{- toYaml .Values.feSpec.env | nindent 4 }}
     {{- end }}
+    {{- if ne .Values.feSpec.enableDefaultAffinity nil }}
+    enableDefaultAffinity: {{ .Values.feSpec.enableDefaultAffinity }}
+    {{- end }}
     {{- if .Values.feSpec.affinity }}
     affinity:
     {{- toYaml .Values.feSpec.affinity | nindent 6 }}
@@ -250,6 +253,9 @@ spec:
     {{- if .Values.beSpec.env }}
     envVars:
     {{- toYaml .Values.beSpec.env | nindent 4 }}
+    {{- end }}
+    {{- if ne .Values.beSpec.enableDefaultAffinity nil }}
+    enableDefaultAffinity: {{ .Values.beSpec.enableDefaultAffinity }}
     {{- end }}
     {{- if .Values.beSpec.affinity }}
     affinity:
@@ -373,6 +379,9 @@ spec:
     envVars:
     {{- toYaml .Values.cnSpec.env | nindent 4 }}
     {{- end }}
+    {{- if ne .Values.cnSpec.enableDefaultAffinity nil }}
+    enableDefaultAffinity: {{ .Values.cnSpec.enableDefaultAffinity }}
+    {{- end }}
     {{- if .Values.cnSpec.affinity }}
     affinity:
     {{- toYaml .Values.cnSpec.affinity | nindent 6 }}
@@ -455,6 +464,9 @@ spec:
     {{- if .Values.brokerSpec.env }}
     envVars:
     {{- toYaml .Values.brokerSpec.env | nindent 4 }}
+    {{- end }}
+    {{- if ne .Values.brokerSpec.enableDefaultAffinity nil }}
+    enableDefaultAffinity: {{ .Values.brokerSpec.enableDefaultAffinity }}
     {{- end }}
     {{- if .Values.brokerSpec.affinity }}
     affinity:

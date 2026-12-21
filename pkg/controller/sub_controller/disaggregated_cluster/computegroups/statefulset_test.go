@@ -786,5 +786,10 @@ func TestLegacyComputeGroupScalePreservesTemplate(t *testing.T) {
 		if sel.MatchLabels[dv1.DorisDisaggregatedClusterName] != cluster.Name {
 			t.Fatal("image change must adopt scoped rule")
 		}
+		group.EnableDefaultAffinity = pointer.Bool(false)
+		if got := reconcile(); got.Spec.Template.Spec.Affinity != nil {
+			t.Fatal("explicit false did not remove the compute group preference")
+		}
+
 	}
 }

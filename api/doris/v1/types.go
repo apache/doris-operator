@@ -204,10 +204,6 @@ type BeSpec struct {
 	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
-	//EnableFeAffinity schedule the be pod on the hosts that have fe pod. when in test situation or have 3 fe and 3 be nodes, and wants one fe and one be in same host.
-	//the weight of antiAffinity in same node is greater than this affinity.
-	EnableFeAffinity bool `json:"enableFeAffinity,omitempty"`
-
 	// AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.
 	// Default value is 'false'. This means that the Doris BE is unaware of the CPU configuration of resources.
 	// Enabling this configuration means injecting an ENV named BE_CPU_LIMIT with the value requests.cpu into the pod. This configuration will also appear in the 'be.conf' file inside the BE container.
@@ -276,16 +272,9 @@ type CnSpec struct {
 	AutoResolveLimitCPU bool `json:"autoResolveLimitCPU,omitempty"`
 }
 
-// BrokerSpec describes a template for creating copies of a broker software service, if deploy broker we recommend you add affinity for deploy with be pod.
+// BrokerSpec configures Broker Pods.
 type BrokerSpec struct {
-	//the foundation spec for creating cn software services.
-	//BaseSpec `json:"baseSpec,omitempty"`
 	BaseSpec `json:",inline"`
-
-	// enable affinity with be , if kickoff affinity, the operator will set affinity on broker with be.
-	// The affinity is preferred not required.
-	// When the user custom affinity the switch does not take effect anymore.
-	KickOffAffinityBe bool `json:"kickOffAffinityBe,omitempty"`
 }
 
 // ReadinessProbePolicy defines the timing policy for readiness probe.
@@ -382,6 +371,12 @@ type BaseSpec struct {
 	//+optional
 	//If specified, the pod's scheduling constraints.
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
+
+	// EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+	// preference. Set false to use only the component's own affinity rules.
+	// +optional
+	// +kubebuilder:default=true
+	EnableDefaultAffinity *bool `json:"enableDefaultAffinity,omitempty"`
 
 	// (Optional) Tolerations for scheduling pods onto some dedicated nodes
 	//+optional

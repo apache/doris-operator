@@ -115,7 +115,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	if err := be.PrepareRestart(ctx, dcr, v1.Component_BE, oldStatus, config, st); err != nil {
 		return err
 	}
-	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual); err != nil {
+	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual(beSpec.EnableDefaultAffinity)); err != nil {
 		klog.Errorf("fe controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			st.Name, st.Namespace, dcr.Name, err.Error())
 		return err

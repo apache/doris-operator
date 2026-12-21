@@ -115,7 +115,7 @@ func (dfc *DisaggregatedFEController) NewPodTemplateSpec(ddc *v1.DorisDisaggrega
 		pts.Spec.Volumes = append(pts.Spec.Volumes, secretVolumes...)
 	}
 
-	pts.Spec.Affinity = resource.DisaggregatedAffinity(ddc.Name, ddc.Spec.FeSpec.Affinity)
+	pts.Spec.Affinity = resource.DisaggregatedAffinity(ddc.Name, &ddc.Spec.FeSpec.CommonSpec)
 
 	return pts
 }

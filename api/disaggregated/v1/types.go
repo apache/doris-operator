@@ -232,6 +232,12 @@ type CommonSpec struct {
 	// Affinity is a group of affinity scheduling rules.
 	Affinity *corev1.Affinity `json:"affinity,omitempty"`
 
+	// EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+	// preference. Set false to use only the component's own affinity rules.
+	// +optional
+	// +kubebuilder:default=true
+	EnableDefaultAffinity *bool `json:"enableDefaultAffinity,omitempty"`
+
 	// VolumeClaimTemplate allows customizing the persistent volume claim for the pod.
 	//+deprecated please use persistentVolumes
 	PersistentVolume *PersistentVolume `json:"persistentVolume,omitempty"`

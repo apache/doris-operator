@@ -222,6 +222,12 @@ set by external tools to store and retrieve arbitrary metadata.</p>
 </td>
 </tr>
 <tr>
+<td><code>enableDefaultAffinity</code><br/><em>bool</em></td>
+<td><em>(Optional)</em>
+<p>Defaults to true. Set false to omit the Operator's weight-20 host anti-affinity preference while keeping user-supplied affinity rules.</p>
+</td>
+</tr>
+<tr>
 <td>
 <code>affinity</code><br/>
 <em>

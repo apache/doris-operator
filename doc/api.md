@@ -488,6 +488,12 @@ map[string]string
 </td>
 </tr>
 <tr>
+<td><code>enableDefaultAffinity</code><br/><em>bool</em></td>
+<td><em>(Optional)</em>
+<p>Defaults to true. Set false to omit the Operator's weight-20 host anti-affinity preference while keeping user-supplied affinity rules.</p>
+</td>
+</tr>
+<tr>
 <td>
 <code>affinity</code><br/>
 <em>
@@ -656,7 +662,7 @@ Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/a
 (<em>Appears on:</em><a href="#doris.selectdb.com/v1.DorisClusterSpec">DorisClusterSpec</a>)
 </p>
 <div>
-<p>BrokerSpec describes a template for creating copies of a broker software service, if deploy broker we recommend you add affinity for deploy with be pod.</p>
+<p>BrokerSpec configures Broker Pods.</p>
 </div>
 <table>
 <thead>
@@ -679,21 +685,6 @@ BaseSpec
 <p>
 (Members of <code>BaseSpec</code> are embedded into this type.)
 </p>
-<p>the foundation spec for creating cn software services.
-BaseSpec <code>json:&quot;baseSpec,omitempty&quot;</code></p>
-</td>
-</tr>
-<tr>
-<td>
-<code>kickOffAffinityBe</code><br/>
-<em>
-bool
-</em>
-</td>
-<td>
-<p>enable affinity with be , if kickoff affinity, the operator will set affinity on broker with be.
-The affinity is preferred not required.
-When the user custom affinity the switch does not take effect anymore.</p>
 </td>
 </tr>
 </tbody>

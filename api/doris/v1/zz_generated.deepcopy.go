@@ -125,6 +125,11 @@ func (in *BaseSpec) DeepCopyInto(out *BaseSpec) {
 		*out = new(corev1.Affinity)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.EnableDefaultAffinity != nil {
+		in, out := &in.EnableDefaultAffinity, &out.EnableDefaultAffinity
+		*out = new(bool)
+		**out = **in
+	}
 	if in.Tolerations != nil {
 		in, out := &in.Tolerations, &out.Tolerations
 		*out = make([]corev1.Toleration, len(*in))

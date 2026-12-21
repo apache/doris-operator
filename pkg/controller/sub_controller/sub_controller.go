@@ -357,11 +357,13 @@ func (d *SubDefaultController) CheckFEAvailable(ctx context.Context, dcr *dorisv
 
 // RestrictConditionsEqual preserves the immutable claim templates after
 // PrepareClaims has applied capacity changes directly to the claims.
-func (d *SubDefaultController) RestrictConditionsEqual(nst *appv1.StatefulSet, est *appv1.StatefulSet) {
+func (d *SubDefaultController) RestrictConditionsEqual(nst *appv1.StatefulSet, est *appv1.StatefulSet, enableDefaultAffinity *bool) {
 	if len(est.Spec.VolumeClaimTemplates) != 0 {
 		nst.Spec.VolumeClaimTemplates = est.Spec.VolumeClaimTemplates
 	}
-	resource.PreserveLegacySpread(nst, est, dorisv1.ComponentLabelKey)
+	if enableDefaultAffinity == nil || *enableDefaultAffinity {
+		resource.PreserveLegacySpread(nst, est, dorisv1.ComponentLabelKey)
+	}
 }
 
 // RecycleResources pvc resource for recycle
