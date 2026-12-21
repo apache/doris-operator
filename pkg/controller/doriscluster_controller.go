@@ -175,6 +175,7 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// The sub-controllers run in a fixed order. A component that waits, is
 	// blocked or fails does not stop the others: the Reconciled condition
 	// reports it, and a failure is returned after the status update.
+	ctx, volumes := sub_controller.TrackExpansions(ctx)
 	subControllers := r.subControllers()
 	upgradePending := false
 	var failed error
@@ -229,6 +230,7 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	}
 	keepStoredStatus(dcr, &edcr, unfinished)
 	setConditions(&dcr.Status.Conditions, reconciled, migration)
+	expansionPoll := volumes.Update(&dcr.Status.Conditions, dcr.Generation, reconciled)
 	if failed != nil {
 		// Record the other components; the failed one is retried.
 		if err := r.updateDorisClusterStatus(ctx, dcr); err != nil {
@@ -250,6 +252,7 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// A status write and the next check are independent. Held components
 	// already have a retry delay, which can grow for configuration errors.
 	result := ctrl.Result{RequeueAfter: heldRequeue}
+	result = requeueSoonest(result, expansionPoll)
 	if active {
 		result = requeueSoonest(result, scaling.Poll)
 	}

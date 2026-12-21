@@ -1,0 +1,132 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package sub_controller
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	core "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+)
+
+const volumeExpansion = "VolumeExpansion"
+
+type expansionState int
+
+const (
+	expanded expansionState = iota + 1
+	expanding
+	filesystemPending
+	expansionFailed
+	expansionBlocked
+)
+
+// ExpansionReport belongs to one reconcile. Components are visited serially.
+// A pending filesystem resize must not prevent the Pod that mounts it from starting.
+type ExpansionReport struct {
+	state   expansionState
+	message string
+}
+type expansionKey struct{}
+
+func TrackExpansions(ctx context.Context) (context.Context, *ExpansionReport) {
+	report := &ExpansionReport{}
+	return context.WithValue(ctx, expansionKey{}, report), report
+}
+
+func (r *ExpansionReport) record(state expansionState, message string) {
+	if r != nil && state > r.state {
+		r.state, r.message = state, message
+	}
+}
+
+func (r *ExpansionReport) blocked(format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	r.record(expansionBlocked, err.Error())
+	return condition.Block("ExpansionBlocked", err)
+}
+
+func (r *ExpansionReport) observe(pvc *core.PersistentVolumeClaim, target resource.Quantity) {
+	actual := pvc.Status.Capacity[core.ResourceStorage]
+	msg := fmt.Sprintf("PVC %s requests %s, reported capacity %s", pvc.Name, target.String(), actual.String())
+	state := expanded
+	if actual.Cmp(target) < 0 || pvc.Status.Phase != core.ClaimBound {
+		state = expanding
+	}
+	switch pvc.Status.AllocatedResourceStatuses[core.ResourceStorage] {
+	case core.PersistentVolumeClaimControllerResizeInfeasible, core.PersistentVolumeClaimNodeResizeInfeasible:
+		state = expansionFailed
+	case core.PersistentVolumeClaimNodeResizePending:
+		state = filesystemPending
+	case core.PersistentVolumeClaimControllerResizeInProgress, core.PersistentVolumeClaimNodeResizeInProgress:
+		state = expanding
+	}
+	for _, c := range pvc.Status.Conditions {
+		if c.Status != core.ConditionTrue {
+			continue
+		}
+		switch c.Type {
+		case core.PersistentVolumeClaimControllerResizeError, core.PersistentVolumeClaimNodeResizeError:
+			state = expansionFailed
+		case core.PersistentVolumeClaimFileSystemResizePending:
+			state = max(state, filesystemPending)
+		case core.PersistentVolumeClaimResizing:
+			state = max(state, expanding)
+		}
+	}
+	if state == filesystemPending {
+		msg += ". Waiting for filesystem expansion. Check whether the driver requires a remount"
+	}
+	if state == expansionFailed {
+		msg += ". Check PVC events and the CSI driver"
+	}
+	r.record(state, msg)
+}
+
+// Update reports the most actionable claim and polls only during an unfinished
+// expansion. A reconcile that skipped a component cannot certify completion.
+func (r *ExpansionReport) Update(conditions *[]metav1.Condition, generation int64, reconciled *metav1.Condition) time.Duration {
+	if r.state <= expanded && (reconciled == nil || reconciled.Status != metav1.ConditionTrue) {
+		return 0
+	}
+	if r.state == 0 {
+		meta.RemoveStatusCondition(conditions, volumeExpansion)
+		return 0
+	}
+	c := metav1.Condition{Type: volumeExpansion, ObservedGeneration: generation, Status: metav1.ConditionFalse, Message: r.message}
+	poll := 10 * time.Second
+	switch r.state {
+	case expanded:
+		c.Status, c.Reason, poll = metav1.ConditionTrue, "Expanded", 0
+	case expanding:
+		c.Reason = "Expanding"
+	case filesystemPending:
+		c.Reason = "FileSystemResizePending"
+	case expansionFailed:
+		c.Reason, poll = "ExpansionFailed", time.Minute
+	case expansionBlocked:
+		c.Reason, poll = "ExpansionBlocked", 0 // Reconciled already backs off and retries this block.
+	}
+	meta.SetStatusCondition(conditions, c)
+	return poll
+}

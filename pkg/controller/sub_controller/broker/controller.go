@@ -91,8 +91,11 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return err
 	}
 	sub_controller.CheckSystemInitialization(bk.K8srecorder, dcr, st, false)
+	if err := bk.PrepareClaims(ctx, dcr, st); err != nil {
+		return err
+	}
 	if err = k8s.ApplyStatefulSet(ctx, bk.K8sclient, st, func(new *appv1.StatefulSet, est *appv1.StatefulSet) bool {
-		// if have restart annotation, we should exclude the interference for comparison.
+		bk.RestrictConditionsEqual(new, est)
 		return resource.StatefulSetDeepEqual(new, est, false)
 	}); err != nil {
 		klog.Errorf("broker controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",

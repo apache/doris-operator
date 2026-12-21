@@ -409,3 +409,42 @@ data:
 ```
 在使用多盘时，`ConfigMap` 中 `storage_root_path` 对应值中的路径要与 `doriscluster` 中 `persistentVolume` 各个挂载路径对应。[`storage_root_path`](https://doris.apache.org/zh-CN/docs/dev/admin-manual/config/be-config/#storage_root_path) 对应的书写规则请参考链接中文档。
 在使用云盘的情形下，介质统一使用 `SSD`。
+
+## 扩大已有卷的容量
+
+在集群资源中调大原卷的 `persistentVolumeClaimSpec.resources.requests.storage`。保留卷名、挂载路径、provisioner、StorageClass 和访问模式。先确认 StorageClass 设置了 `allowVolumeExpansion: true`，CSI 驱动支持[卷扩容](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims)，并核算所有副本的配额和费用。扩容后不能通过调低容量撤销操作。
+
+例如，要将 warehouse 集群的第一个 BE 数据卷从 40Gi 扩到 80Gi，可以先校验原卷名和容量，再提交变更。
+
+```sh
+kubectl patch doriscluster warehouse --type=json -p='[
+  {"op":"test","path":"/spec/beSpec/persistentVolumes/0/name","value":"data"},
+  {"op":"test","path":"/spec/beSpec/persistentVolumes/0/persistentVolumeClaimSpec/resources/requests/storage","value":"40Gi"},
+  {"op":"replace","path":"/spec/beSpec/persistentVolumes/0/persistentVolumeClaimSpec/resources/requests/storage","value":"80Gi"}
+]'
+```
+
+新建的 StatefulSet 和由 Operator 创建的卷直接支持扩容。对于旧版 StatefulSet 创建的原生卷，先核对整个集群的容量申请。旧版本可能忽略了先前的扩容请求。确认要执行这些请求后，在集群上添加并保留以下注解。存算分离集群使用 `dorisdisaggregatedcluster` 和对应的资源名。
+
+```sh
+kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
+```
+
+Operator 会核对工作负载和每张 PVC 的归属。旧的原生 PVC 没有集群标记时，必须能验证当前 StatefulSet 的对应 Pod 引用了该卷。共享卷不参与扩容。不要直接修改 PV，也不要切换 provisioner 来触发扩容。
+
+StatefulSet 中不可变的卷模板保留原大小。Operator 直接更新已有 PVC，后续增加副本前按新容量准备对应卷。Operator 不会为了扩容自动删除 Pod。部分卷申请成功后，其他卷若失败，请处理失败原因，Operator 会重试未完成的操作。已扩容的卷不会回滚。
+
+```sh
+kubectl get doriscluster warehouse -o jsonpath='{.status.conditions[?(@.type=="VolumeExpansion")]}'
+kubectl get pvc -o custom-columns='NAME:.metadata.name,REQUEST:.spec.resources.requests.storage,CAPACITY:.status.capacity.storage'
+```
+
+请核对条件中的 observedGeneration 与当前资源 generation 是否一致。Pod 可用、PVC 申请已更新时，文件系统可能还在扩容。
+
+| VolumeExpansion 原因 | 处理方式 |
+|---|---|
+| Expanding | 等待 PVC 报告的容量达到目标值。 |
+| FileSystemResizePending | 查看驱动是否要求重新挂载。确有需要时，确保健康副本充足再安排安全的滚动重启。 |
+| ExpansionBlocked | 根据提示处理归属、旧卷授权、缩容、不可变字段或准入校验问题。 |
+| ExpansionFailed | 检查 PVC 事件和存储驱动报告的错误。 |
+| Expanded | 检查到的卷容量已达到目标，且没有待完成的扩容条件。 |

@@ -21,7 +21,6 @@ import (
 	"context"
 	"fmt"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	utils "github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
@@ -396,172 +395,12 @@ func (d *SubDefaultController) CheckFEAvailable(ctx context.Context, dcr *dorisv
 	return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready address on FE Service %s", key))
 }
 
-// RestrictConditionsEqual adds two StatefulSet,
-// It is used to control the conditions for comparing.
-// nst StatefulSet - a new StatefulSet
-// est StatefulSet - an old StatefulSet
+// RestrictConditionsEqual preserves the immutable claim templates after
+// PrepareClaims has applied capacity changes directly to the claims.
 func (d *SubDefaultController) RestrictConditionsEqual(nst *appv1.StatefulSet, est *appv1.StatefulSet) {
-	//shield persistent volume update when the pvcProvider=Operator
-	//in webhook should intercept the volume spec updated when use statefulset pvc.
-	// TODO: updates to statefulset spec for fields other than 'replicas', 'template', 'updateStrategy', 'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden
-	//if create est vct is empty, should not assign to new st.
 	if len(est.Spec.VolumeClaimTemplates) != 0 {
 		nst.Spec.VolumeClaimTemplates = est.Spec.VolumeClaimTemplates
 	}
-}
-
-// PrepareReconcileResources prepare resource for reconcile
-// response: bool, if true presents resource have ready for reconciling, if false presents resource is preparing.
-func (d *SubDefaultController) PrepareReconcileResources(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) bool {
-	switch componentType {
-	case dorisv1.Component_FE:
-		return d.prepareFEReconcileResources(ctx, dcr)
-	case dorisv1.Component_BE:
-		return d.prepareBEReconcileResources(ctx, dcr)
-	case dorisv1.Component_CN:
-		return d.prepareCNReconcileResources(ctx, dcr)
-	default:
-		klog.Infof("prepareReconcileResource not support type= %s", componentType)
-		return true
-	}
-}
-
-// prepareFEReconcileResources prepare resource for fe reconcile
-// response: bool, if true presents resource have ready for fe reconciling, if false presents resource is preparing.
-func (d *SubDefaultController) prepareFEReconcileResources(ctx context.Context, dcr *dorisv1.DorisCluster) bool {
-	if len(dcr.Spec.FeSpec.PersistentVolumes) != 0 {
-		return d.preparePersistentVolumeClaim(ctx, dcr, dorisv1.Component_FE)
-	}
-
-	return true
-}
-
-// prepareBEReconcileResources prepare resource for be reconcile
-// response: bool, if true presents resource have ready for be reconciling, if false presents resource is preparing.
-func (d *SubDefaultController) prepareBEReconcileResources(ctx context.Context, dcr *dorisv1.DorisCluster) bool {
-	if len(dcr.Spec.BeSpec.PersistentVolumes) != 0 {
-		return d.preparePersistentVolumeClaim(ctx, dcr, dorisv1.Component_BE)
-	}
-
-	return true
-}
-
-// prepareCNReconcileResources prepare resource for cn reconcile
-// response: bool, if true presents resource have ready for cn reconciling, if false presents resource is preparing.
-func (d *SubDefaultController) prepareCNReconcileResources(ctx context.Context, dcr *dorisv1.DorisCluster) bool {
-	if len(dcr.Spec.CnSpec.PersistentVolumes) != 0 {
-		return d.preparePersistentVolumeClaim(ctx, dcr, dorisv1.Component_CN)
-	}
-
-	return true
-}
-
-// 1. list pvcs, create or update,
-// 1.1 labels use statefulset selector.
-// 2. classify pvcs by dorisv1.PersistentVolume.name
-// 2.1 travel pvcs, use key="-^"+volume.name, value=pvc put into map. starting with "-^" as the k8s resource name not allowed start with it.
-func (d *SubDefaultController) preparePersistentVolumeClaim(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) bool {
-	var replicas int32
-	switch componentType {
-	case dorisv1.Component_FE:
-		replicas = *dcr.Spec.FeSpec.Replicas
-	case dorisv1.Component_BE:
-		replicas = *dcr.Spec.BeSpec.Replicas
-	case dorisv1.Component_CN:
-		replicas = *dcr.Spec.CnSpec.Replicas
-	default:
-	}
-
-	dorisPersistentVolumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
-	if err != nil {
-		d.K8srecorder.Event(dcr, string(EventWarning), PVCExplainFailed, fmt.Sprintf("listAndDeletePersistentVolumeClaim %s GetFinalPersistentVolumes failed：%s", componentType, err.Error()))
-		return false
-	}
-
-	pvcList := corev1.PersistentVolumeClaimList{}
-	selector := dorisv1.GenerateStatefulSetSelector(dcr, componentType)
-	stsName := dorisv1.GenerateComponentStatefulSetName(dcr, componentType)
-	if err := d.K8sclient.List(ctx, &pvcList, client.InNamespace(dcr.Namespace), client.MatchingLabels(selector)); err != nil {
-		d.K8srecorder.Event(dcr, string(EventWarning), PVCListFailed, string("list component "+componentType+" failed!"))
-		return false
-	}
-	//classify pvc by volume.Name, pvc.name generate by volume.Name + statefulset.Name + ordinal
-	pvcMap := make(map[string][]corev1.PersistentVolumeClaim)
-
-	for _, pvc := range pvcList.Items {
-		//start with unique string for classify pvc, avoid empty string match all pvc.Name
-		key := "-^"
-		for _, dorisPersistentVolume := range dorisPersistentVolumes {
-			if dorisPersistentVolume.Name != "" && strings.HasPrefix(pvc.Name, dorisPersistentVolume.Name) {
-				key = key + dorisPersistentVolume.Name
-				break
-			}
-		}
-
-		if _, ok := pvcMap[key]; !ok {
-			pvcMap[key] = []corev1.PersistentVolumeClaim{}
-		}
-		pvcMap[key] = append(pvcMap[key], pvc)
-	}
-
-	//presents the pvc have all created or updated to new version.
-	prepared := true
-	for _, dorisPersistentVolume := range dorisPersistentVolumes {
-		// if provider not `operator` should not manage pvc.
-		if dorisPersistentVolume.PVCProvisioner != dorisv1.PVCProvisionerOperator {
-			continue
-		}
-
-		if !d.patchPVCs(ctx, dcr, selector, pvcMap["-^"+dorisPersistentVolume.Name], stsName, dorisPersistentVolume, replicas) {
-			prepared = false
-		}
-	}
-
-	return prepared
-}
-
-func (d *SubDefaultController) patchPVCs(ctx context.Context, dcr *dorisv1.DorisCluster, selector map[string]string,
-	pvcs []corev1.PersistentVolumeClaim, stsName string, volume dorisv1.PersistentVolume, replicas int32) bool {
-	//patch already exist in k8s .
-	prepared := true
-	for _, pvc := range pvcs {
-		oldCapacity := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
-		newCapacity := volume.PersistentVolumeClaimSpec.Resources.Requests[corev1.ResourceStorage]
-		if !oldCapacity.Equal(newCapacity) {
-			// if pvc need update, the resource have not prepared, return false.
-			prepared = false
-			eventType := EventNormal
-			reason := PVCUpdate
-			message := pvc.Name + " update successfully!"
-			pvc.Spec.Resources.Requests[corev1.ResourceStorage] = newCapacity
-			if err := d.K8sclient.Patch(ctx, &pvc, client.Merge); err != nil {
-				klog.Errorf("SubDefaultController namespace %s name %s patch pvc %s failed, %s", dcr.Namespace, dcr.Name, pvc.Name, err.Error())
-				eventType = EventWarning
-				reason = PVCUpdateFailed
-				message = pvc.Name + " update failed, " + err.Error()
-			}
-
-			d.K8srecorder.Event(dcr, string(eventType), reason, message)
-		}
-	}
-
-	// if need add new pvc, the resource prepared not finished, return false.
-	if len(pvcs) < int(replicas) {
-		prepared = false
-		d.K8srecorder.Event(dcr, string(EventNormal), PVCCreate, fmt.Sprintf("create PVC ordinal %d - %d", len(pvcs), replicas))
-	}
-
-	baseOrdinal := len(pvcs)
-	for ; baseOrdinal < int(replicas); baseOrdinal++ {
-		pvc := resource.BuildPVC(volume, selector, dcr.Namespace, stsName, strconv.Itoa(baseOrdinal))
-		pvc.Annotations[resource.PVCCreatedForCluster] = string(dcr.UID)
-		if err := d.K8sclient.Create(ctx, &pvc); err != nil && !apierrors.IsAlreadyExists(err) {
-			d.K8srecorder.Event(dcr, string(EventWarning), PVCCreateFailed, err.Error())
-			klog.Errorf("SubDefaultController namespace %s name %s create pvc %s failed, %s.", dcr.Namespace, dcr.Name, pvc.Name, err.Error())
-		}
-	}
-
-	return prepared
 }
 
 // RecycleResources pvc resource for recycle
@@ -583,84 +422,48 @@ func (d *SubDefaultController) recycleFEResources(ctx context.Context, dcr *dori
 	return nil
 }
 
-// listAndDeletePersistentVolumeClaim:
-// 1. list pvcs by statefulset selector labels .
-// 2. get pvcs by dorisv1.PersistentVolume.name
-// 2.1 travel pvcs, use key="-^"+volume.name, value=pvc put into map. starting with "-^" as the k8s resource name not allowed start with it.
-// 3. delete pvc
+// Examine actual ordinals. Neither overlapping template names nor a gap in
+// retained ordinals should cause deletion of a different claim.
 func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) error {
-	var replicas int32
-	switch componentType {
-	case dorisv1.Component_FE:
-		replicas = *dcr.Spec.FeSpec.Replicas
-	case dorisv1.Component_BE:
-		replicas = *dcr.Spec.BeSpec.Replicas
-	case dorisv1.Component_CN:
-		replicas = *dcr.Spec.CnSpec.Replicas
-	default:
-	}
-
-	dorisPersistentVolumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
+	volumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
 	if err != nil {
-		d.K8srecorder.Event(dcr, string(EventWarning), PVCExplainFailed, fmt.Sprintf("listAndDeletePersistentVolumeClaim %s GetFinalPersistentVolumes failed: %s", componentType, err.Error()))
 		return err
 	}
-
-	pvcList := corev1.PersistentVolumeClaimList{}
 	selector := dorisv1.GenerateStatefulSetSelector(dcr, componentType)
 	stsName := dorisv1.GenerateComponentStatefulSetName(dcr, componentType)
-	if err := d.K8sclient.List(ctx, &pvcList, client.InNamespace(dcr.Namespace), client.MatchingLabels(selector)); err != nil {
-		d.K8srecorder.Event(dcr, string(EventWarning), PVCListFailed, string("list component "+componentType+" failed!"))
+	var list corev1.PersistentVolumeClaimList
+	if err := d.K8sclient.List(ctx, &list, client.InNamespace(dcr.Namespace), client.MatchingLabels(selector)); err != nil {
 		return err
 	}
-	//classify pvc by volume.Name, pvc.name generate by volume.Name + statefulset.Name + ordinal
-	pvcMap := make(map[string][]corev1.PersistentVolumeClaim)
-
-	for _, pvc := range pvcList.Items {
-		//start with unique string for classify pvc, avoid empty string match all pvc.Name
-		key := "-^"
-		for _, dorisPersistentVolume := range dorisPersistentVolumes {
-			if dorisPersistentVolume.Name != "" && strings.HasPrefix(pvc.Name, dorisPersistentVolume.Name) {
-				key = key + dorisPersistentVolume.Name
-				break
-			}
-		}
-
-		if _, ok := pvcMap[key]; !ok {
-			pvcMap[key] = []corev1.PersistentVolumeClaim{}
-		}
-		pvcMap[key] = append(pvcMap[key], pvc)
-	}
-
-	var mergeError error
-	for _, dorisPersistentVolume := range dorisPersistentVolumes {
-		// Clean up the existing PVC that is larger than expected
-		claims := pvcMap["-^"+dorisPersistentVolume.Name]
-		if len(claims) <= int(replicas) {
+	for i := range list.Items {
+		pvc := &list.Items[i]
+		if pvc.DeletionTimestamp != nil {
 			continue
 		}
-		if err := d.deletePVCs(ctx, dcr, selector, len(claims), stsName, dorisPersistentVolume.Name, replicas); err != nil {
-			mergeError = utils.MergeError(mergeError, err)
+		if !claimMatches(pvc, dcr, nil) || isSharedClaim(dcr, pvc.Name) {
+			continue
+		}
+		pos := strings.LastIndexByte(pvc.Name, '-')
+		if pos < 0 {
+			continue
+		}
+		ordinal, err := strconv.ParseInt(pvc.Name[pos+1:], 10, 32)
+		if err != nil || ordinal < int64(*dcr.Spec.FeSpec.Replicas) {
+			continue
+		}
+		for _, volume := range volumes {
+			if pvc.Name != resource.BuildPVCName(stsName, strconv.FormatInt(ordinal, 10), volume.Name) {
+				continue
+			}
+			uid, rv := pvc.UID, pvc.ResourceVersion
+			if err := d.K8sclient.Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
+				d.K8srecorder.Event(dcr, string(EventWarning), PVCDeleteFailed, err.Error())
+				return err
+			}
+			break
 		}
 	}
-	return mergeError
-}
-
-// deletePVCs will Loop to remove excess pvc
-func (d *SubDefaultController) deletePVCs(ctx context.Context, dcr *dorisv1.DorisCluster, selector map[string]string,
-	pvcSize int, stsName, volumeName string, replicas int32) error {
-	maxOrdinal := pvcSize
-
-	var mergeError error
-	for ; maxOrdinal > int(replicas); maxOrdinal-- {
-		pvcName := resource.BuildPVCName(stsName, strconv.Itoa(maxOrdinal-1), volumeName)
-		if err := k8s.DeletePVC(ctx, d.K8sclient, dcr.Namespace, pvcName, selector); err != nil {
-			d.K8srecorder.Event(dcr, string(EventWarning), PVCDeleteFailed, err.Error())
-			klog.Errorf("SubController namespace %s name %s delete pvc %s failed, %s.", dcr.Namespace, dcr.Name, pvcName, err.Error())
-			mergeError = utils.MergeError(mergeError, err)
-		}
-	}
-	return mergeError
+	return nil
 }
 
 func (d *SubDefaultController) InitStatus(dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) {

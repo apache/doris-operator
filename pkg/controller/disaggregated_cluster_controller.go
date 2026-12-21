@@ -284,6 +284,7 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 
 	var res ctrl.Result
 	var msg string
+	ctx, volumes := sc.TrackExpansions(ctx)
 	results, reconRes, reconErr := dc.reconcileSub(ctx, &ddc)
 	// A probe's name includes the cluster generation, so the Operator never
 	// reads the probes of earlier generations again.
@@ -311,6 +312,7 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		reconciled = failedCondition(reconciled, clearErr, ddc.Generation)
 	}
 	setConditions(&ddc.Status.Conditions, reconciled, migration)
+	expansionPoll := volumes.Update(&ddc.Status.Conditions, ddc.Generation, reconciled)
 
 	if !clearRes.IsZero() {
 		res = clearRes
@@ -338,6 +340,7 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		return res, errors.New(msg)
 	}
 	res = requeueSoonest(res, heldRequeue)
+	res = requeueSoonest(res, expansionPoll)
 	if active {
 		res = requeueSoonest(res, scaling.Poll)
 	}

@@ -1,0 +1,326 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package sub_controller
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"strings"
+	"testing"
+
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	apps "k8s.io/api/apps/v1"
+	core "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	quantity "k8s.io/apimachinery/pkg/api/resource"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+)
+
+func testVolume(name, size string, managed bool) v1.PersistentVolume {
+	v := v1.PersistentVolume{
+		Name: name, MountPath: "/data/" + name,
+		PersistentVolumeClaimSpec: core.PersistentVolumeClaimSpec{
+			AccessModes: []core.PersistentVolumeAccessMode{core.ReadWriteOnce},
+			Resources:   core.VolumeResourceRequirements{Requests: core.ResourceList{core.ResourceStorage: quantity.MustParse(size)}},
+		},
+	}
+	if managed {
+		v.PVCProvisioner = v1.PVCProvisionerOperator
+	}
+	return v
+}
+
+func claimFixture(managed bool) (*v1.DorisCluster, *apps.StatefulSet) {
+	owner := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "db", UID: "db-id"}}
+	owner.Spec.BeSpec = &v1.BeSpec{BaseSpec: v1.BaseSpec{
+		Replicas:          ptr.To(int32(1)),
+		PersistentVolumes: []v1.PersistentVolume{testVolume("data", "10Gi", managed), testVolume("data-log", "5Gi", managed)},
+	}}
+	st := resource.NewStatefulSet(owner, nil, v1.Component_BE)
+	st.UID = "sts-id"
+	return owner, &st
+}
+
+func claimAt(st *apps.StatefulSet, index, ordinal int) *core.PersistentVolumeClaim {
+	v := st.Spec.VolumeClaimTemplates[index].DeepCopy()
+	v.Name = fmt.Sprintf("%s-%s-%d", v.Name, st.Name, ordinal)
+	v.UID = types.UID(v.Name)
+	v.Namespace, v.Labels = st.Namespace, st.Spec.Selector.MatchLabels
+	v.Status = core.PersistentVolumeClaimStatus{Phase: core.ClaimBound, Capacity: v.Spec.Resources.Requests.DeepCopy()}
+	return v
+}
+
+func assertClaimSize(t *testing.T, c client.Client, pvc *core.PersistentVolumeClaim, size string) {
+	t.Helper()
+	var got core.PersistentVolumeClaim
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(pvc), &got); err != nil {
+		t.Fatal(err)
+	}
+	if got.Spec.Resources.Requests.Storage().String() != size || got.DeletionTimestamp != nil || (pvc.UID != "" && got.UID != pvc.UID) {
+		t.Fatalf("%s: unexpected claim uid=%s request=%s deletion=%v", pvc.Name, got.UID, got.Spec.Resources.Requests.Storage(), got.DeletionTimestamp)
+	}
+}
+
+func TestExactClaimsAndScaleOut(t *testing.T) {
+	for _, managed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("operator=%v", managed), func(t *testing.T) {
+			ctx := context.Background()
+			owner, live := claimFixture(managed)
+			c := fake.NewClientBuilder().Build()
+			d := &SubDefaultController{K8sclient: c}
+			desired := live.DeepCopy()
+			// Creating a native workload marks its immutable templates for safe future expansion.
+			if !managed {
+				if err := d.PrepareClaims(ctx, owner, live); err != nil {
+					t.Fatal(err)
+				}
+				if live.Spec.VolumeClaimTemplates[0].Annotations[resource.PVCExpansionOwner] != string(owner.UID) {
+					t.Fatal("missing native expansion owner")
+				}
+			}
+			data, log := claimAt(live, 0, 0), claimAt(live, 1, 0)
+			retained := claimAt(live, 0, 2)
+			for _, o := range []client.Object{live, data, log, retained} {
+				if err := c.Create(ctx, o); err != nil {
+					t.Fatal(err)
+				}
+			}
+			desired.Spec.Replicas = ptr.To(int32(2))
+			desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+			for i := 0; i < 2; i++ {
+				run, report := TrackExpansions(ctx)
+				st := desired.DeepCopy()
+				if err := d.PrepareClaims(run, owner, st); err != nil {
+					t.Fatal(err)
+				}
+				if report.state != expanding {
+					t.Fatalf("request alone reported %v", report)
+				}
+				if got := st.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String(); got != "10Gi" {
+					t.Fatalf("template changed to %s", got)
+				}
+				assertClaimSize(t, c, data, "12Gi")
+				assertClaimSize(t, c, log, "5Gi")
+				assertClaimSize(t, c, retained, "10Gi")
+				for j, size := range []string{"12Gi", "5Gi"} {
+					// The native controller creates unchanged log claims.
+					if !managed && j == 1 {
+						continue
+					}
+					newClaim := claimAt(live, j, 1)
+					newClaim.UID = ""
+					assertClaimSize(t, c, newClaim, size)
+				}
+			}
+		})
+	}
+}
+
+func TestVolumeExpansionGuards(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*apps.StatefulSet, *core.PersistentVolumeClaim)
+	}{
+		{"shrink", func(st *apps.StatefulSet, _ *core.PersistentVolumeClaim) {
+			st.Spec.VolumeClaimTemplates[1].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("4Gi")
+		}},
+		{"already larger", func(_ *apps.StatefulSet, p *core.PersistentVolumeClaim) {
+			p.Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("8Gi")
+		}},
+		{"storage class", func(st *apps.StatefulSet, _ *core.PersistentVolumeClaim) {
+			st.Spec.VolumeClaimTemplates[1].Spec.StorageClassName = ptr.To("another")
+		}},
+		{"foreign", func(_ *apps.StatefulSet, p *core.PersistentVolumeClaim) {
+			p.Annotations[resource.PVCCreatedForCluster] = "someone-else"
+		}},
+		{"deleting", func(_ *apps.StatefulSet, p *core.PersistentVolumeClaim) {
+			now := metav1.Now()
+			p.DeletionTimestamp = &now
+			p.Finalizers = []string{"hold"}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, live := claimFixture(true)
+			a, b := claimAt(live, 0, 0), claimAt(live, 1, 0)
+			desired := live.DeepCopy()
+			desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+			tc.change(desired, b)
+			c := fake.NewClientBuilder().WithObjects(live, a, b).Build()
+			d := &SubDefaultController{K8sclient: c}
+			err := d.PrepareClaims(context.Background(), owner, desired)
+			if _, ok := condition.From(err); !ok {
+				t.Fatalf("expected a classified error, got %v", err)
+			}
+			assertClaimSize(t, c, a, "10Gi")
+		})
+	}
+}
+
+func TestLegacyExpansionRequiresOptIn(t *testing.T) {
+	owner, st := claimFixture(false)
+	pvc := claimAt(st, 0, 0)
+	c := fake.NewClientBuilder().WithObjects(st, pvc).Build()
+	d := &SubDefaultController{K8sclient: c}
+	desired := st.DeepCopy()
+	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	ctx, r := TrackExpansions(context.Background())
+	if err := d.PrepareClaims(ctx, owner, desired); err == nil || !strings.Contains(err.Error(), allowExpansion) || r.state != expansionBlocked {
+		t.Fatalf("expected upgrade guard, got %v", err)
+	}
+	assertClaimSize(t, c, pvc, "10Gi")
+	owner.Annotations = map[string]string{allowExpansion: "true"}
+	if err := d.PrepareClaims(context.Background(), owner, desired); err == nil {
+		t.Fatal("unreferenced legacy PVC accepted")
+	}
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: st.Name + "-0", Namespace: st.Namespace,
+		OwnerReferences: []metav1.OwnerReference{{Name: st.Name, UID: st.UID, Controller: ptr.To(true)}}},
+		Spec: core.PodSpec{Volumes: []core.Volume{{Name: "data", VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}}}}}}
+	if err := c.Create(context.Background(), pod); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PrepareClaims(context.Background(), owner, desired); err != nil {
+		t.Fatal(err)
+	}
+	assertClaimSize(t, c, pvc, "12Gi")
+}
+
+func TestExpansionAdmissionBeforeWriting(t *testing.T) {
+	owner, st := claimFixture(true)
+	first, second := claimAt(st, 0, 0), claimAt(st, 1, 0)
+	var writes, checks int
+	c := fake.NewClientBuilder().WithObjects(st, first, second).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, options ...client.PatchOption) error {
+			opts := (&client.PatchOptions{}).ApplyOptions(options)
+			if len(opts.DryRun) > 0 {
+				checks++
+			} else {
+				writes++
+			}
+			data, err := patch.Data(obj)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), "resourceVersion") || strings.Contains(string(data), "status") {
+				t.Fatalf("unexpected patch %s", data)
+			}
+			if obj.GetName() == second.Name {
+				return apierrors.NewForbidden(core.Resource("persistentvolumeclaims"), obj.GetName(), errors.New("rejected"))
+			}
+			return c.Patch(ctx, obj, patch, options...)
+		}}).Build()
+	desired := st.DeepCopy()
+	for i := range desired.Spec.VolumeClaimTemplates {
+		desired.Spec.VolumeClaimTemplates[i].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("20Gi")
+	}
+	d := &SubDefaultController{K8sclient: c}
+	err := d.PrepareClaims(context.Background(), owner, desired)
+	if err == nil || checks != 2 || writes != 0 {
+		t.Fatalf("err=%v checks=%d writes=%d", err, checks, writes)
+	}
+	assertClaimSize(t, c, first, "10Gi")
+}
+
+func TestExpansionProgress(t *testing.T) {
+	_, st := claimFixture(false)
+	a, b := claimAt(st, 0, 0), claimAt(st, 1, 0)
+	size := quantity.MustParse("12Gi")
+	b.Status.Capacity[core.ResourceStorage] = size
+	var conditions []metav1.Condition
+	for _, tc := range []struct {
+		kind   core.PersistentVolumeClaimConditionType
+		reason string
+	}{
+		{"", "Expanding"},
+		{core.PersistentVolumeClaimFileSystemResizePending, "FileSystemResizePending"},
+		{core.PersistentVolumeClaimNodeResizeError, "ExpansionFailed"},
+		{"", "Expanded"},
+	} {
+		a.Status.Conditions = []core.PersistentVolumeClaimCondition{{Type: tc.kind, Status: core.ConditionTrue}}
+		if tc.reason == "Expanded" {
+			a.Status.Capacity[core.ResourceStorage] = size
+		}
+		r := &ExpansionReport{}
+		r.observe(a, size)
+		r.observe(b, size)
+		delay := r.Update(&conditions, 12, &metav1.Condition{Status: metav1.ConditionTrue})
+		if len(conditions) != 1 || conditions[0].Reason != tc.reason || conditions[0].ObservedGeneration != 12 || (delay == 0) != (tc.reason == "Expanded") {
+			t.Fatalf("unexpected report %+v delay=%s", conditions, delay)
+		}
+	}
+}
+
+func TestExpansionWaitForFirstConsumer(t *testing.T) {
+	owner, st := claimFixture(true)
+	old := claimAt(st, 0, 0)
+	old.Status.Phase = core.ClaimPending
+	old.Status.Capacity = nil
+	c := fake.NewClientBuilder().WithObjects(st, old).Build()
+	d := &SubDefaultController{K8sclient: c}
+	desired := st.DeepCopy()
+	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	ctx, r := TrackExpansions(context.Background())
+	if err := d.PrepareClaims(ctx, owner, desired); err != nil {
+		t.Fatalf("must allow Pod scheduling to bind pending claim: %v", err)
+	}
+	assertClaimSize(t, c, old, "10Gi")
+	if r.state != expanding {
+		t.Fatal("pending claim needs another reconcile")
+	}
+}
+
+func TestSharedClaimIsNotExpanded(t *testing.T) {
+	owner, st := claimFixture(true)
+	old := claimAt(st, 0, 0)
+	owner.Spec.SharedPersistentVolumeClaims = []v1.SharedPersistentVolumeClaim{{PersistentVolumeClaimName: old.Name}}
+	c := fake.NewClientBuilder().WithObjects(st, old).Build()
+	d := &SubDefaultController{K8sclient: c}
+	desired := st.DeepCopy()
+	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	if err := d.PrepareClaims(context.Background(), owner, desired); err == nil {
+		t.Fatal("shared claim accepted")
+	}
+	assertClaimSize(t, c, old, "10Gi")
+}
+
+func TestFECleanupUsesExactOrdinals(t *testing.T) {
+	owner, _ := claimFixture(true)
+	owner.Spec.FeSpec = &v1.FeSpec{BaseSpec: owner.Spec.BeSpec.BaseSpec}
+	st := resource.NewStatefulSet(owner, nil, v1.Component_FE)
+	data, log, extra := claimAt(&st, 0, 0), claimAt(&st, 1, 0), claimAt(&st, 1, 3)
+	foreign := claimAt(&st, 0, 2)
+	foreign.Annotations[resource.PVCCreatedForCluster] = "foreign"
+	c := fake.NewClientBuilder().WithObjects(data, log, extra, foreign).Build()
+	d := &SubDefaultController{K8sclient: c}
+	if err := d.RecycleResources(context.Background(), owner, v1.Component_FE); err != nil {
+		t.Fatal(err)
+	}
+	assertClaimSize(t, c, data, "10Gi")
+	assertClaimSize(t, c, log, "5Gi")
+	assertClaimSize(t, c, foreign, "10Gi")
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(extra), &core.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
+		t.Fatalf("extra claim not removed: %v", err)
+	}
+}

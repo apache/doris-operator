@@ -152,6 +152,9 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 		return err
 	}
 
+	if err := dms.PrepareClaims(ctx, ddc, st); err != nil {
+		return err
+	}
 	event, err = dms.reconcileStatefulset(ctx, st, ddc)
 	if err != nil {
 		if event != nil {
@@ -159,11 +162,6 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 		}
 		klog.Errorf("dms controller reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return err
-	}
-
-	event, err = dms.ReconcilePVC(ctx, ddc, confMap, v1.DisaggregatedMS, st, nil)
-	if err != nil {
-		klog.Errorf("MS Sync ReconcilePVC failed, namespace: %s, ddc name %s, error=%s!", ddc.Namespace, ddc.Name, err.Error())
 	}
 
 	return nil

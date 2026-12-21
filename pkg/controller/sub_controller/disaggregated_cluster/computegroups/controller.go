@@ -31,7 +31,6 @@ import (
 	"sync"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
-	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
@@ -43,7 +42,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -183,26 +181,10 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
 	}
 
-	pool := scaling.Find(ddc.Status.Elasticity, "cg/"+cg.UniqueId)
-	if pool != nil && pool.Action != nil && pool.Action.Stage == "Adding" {
-		// Prepare operator-managed claims before allowing the next ordinal.
-		if event, err := dcgs.ReconcilePVC(ctx, ddc, cvs, dv1.DisaggregatedBE, st, cg); err != nil {
-			return event, err
-		}
-		return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
+	if err := dcgs.PrepareClaims(ctx, ddc, st); err != nil {
+		return nil, err
 	}
-	event, err := dcgs.reconcileStatefulset(ctx, st, ddc, cg)
-	if err != nil {
-		klog.Errorf("disaggregatedComputeGroupsController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
-		return event, err
-	}
-
-	event, err = dcgs.ReconcilePVC(ctx, ddc, cvs, dv1.DisaggregatedBE, st, cg)
-	if err != nil {
-		klog.Errorf("computeGroupSync ReconcilePVC failed, namespace: %s, ddc name %s, cgName: %s, error=%s!", ddc.Namespace, ddc.Name, cg.UniqueId, err.Error())
-	}
-
-	return event, err
+	return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
 }
 
 // A pre-split compute group has a single non-headless Service. Its ClusterIP
@@ -324,7 +306,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	}
 
 	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
-		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases for operator-managed PVCs are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)
+		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases handled by the PVC reconciler are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)
 		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset immutable storage template changed, namespace=%s name=%s, err=%s", st.Namespace, st.Name, msg)
 		// The Operator's own text names the problem; it holds this group
 		// until the spec changes instead of failing the reconcile.
@@ -430,60 +412,20 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileGracefulStatefulSet(
 	return skipApply
 }
 
+// Native growth must go through PrepareClaims, which preserves the live
+// template. Retain the check for callers that compare rendered workloads.
 func volumeClaimTemplatesEqual(new, old []corev1.PersistentVolumeClaim) bool {
-	if len(new) != len(old) {
+	if !resource.ClaimTemplatesMatchExceptStorage(new, old) {
 		return false
 	}
-
-	normalizedNew := make([]corev1.PersistentVolumeClaim, len(new))
-	normalizedOld := make([]corev1.PersistentVolumeClaim, len(old))
 	for i := range new {
-		normalizedNew[i] = normalizeVolumeClaimTemplate(new[i])
-		normalizedOld[i] = normalizeVolumeClaimTemplate(old[i])
-		// The StatefulSet template remains immutable, but operator-managed
-		// claims are expanded separately by ReconcilePVC using the CR spec.
-		// Ignore only non-decreasing capacity and its generated spec hash.
-		n, o := &normalizedNew[i], &normalizedOld[i]
-		if n.Annotations[resource.PVCManagerAnnotationApache] == string(dv1.PVCProvisionerOperator) &&
-			o.Annotations[resource.PVCManagerAnnotationApache] == string(dv1.PVCProvisionerOperator) {
-			requested := n.Spec.Resources.Requests[corev1.ResourceStorage]
-			existing := o.Spec.Resources.Requests[corev1.ResourceStorage]
-			if existing.Sign() > 0 && requested.Cmp(existing) >= 0 {
-				n.Spec.Resources.Requests[corev1.ResourceStorage] = existing.DeepCopy()
-				delete(n.Annotations, dorisv1.ComponentResourceHash)
-				delete(o.Annotations, dorisv1.ComponentResourceHash)
-			}
+		target := new[i].Spec.Resources.Requests[corev1.ResourceStorage]
+		base := old[i].Spec.Resources.Requests[corev1.ResourceStorage]
+		if !target.Equal(base) && (base.Sign() <= 0 || target.Cmp(base) < 0 || new[i].Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator)) {
+			return false
 		}
 	}
-
-	return equality.Semantic.DeepEqual(normalizedNew, normalizedOld)
-}
-
-func normalizeVolumeClaimTemplate(pvc corev1.PersistentVolumeClaim) corev1.PersistentVolumeClaim {
-	pvc = *pvc.DeepCopy()
-	pvc.TypeMeta = metav1.TypeMeta{}
-	pvc.ObjectMeta = metav1.ObjectMeta{
-		Name:        pvc.Name,
-		Labels:      normalizeStringMap(pvc.Labels),
-		Annotations: normalizeStringMap(pvc.Annotations),
-	}
-	pvc.Status = corev1.PersistentVolumeClaimStatus{}
-	if pvc.Spec.VolumeMode == nil {
-		volumeMode := corev1.PersistentVolumeFilesystem
-		pvc.Spec.VolumeMode = &volumeMode
-	}
-	return pvc
-}
-
-func normalizeStringMap(m map[string]string) map[string]string {
-	if len(m) == 0 {
-		return nil
-	}
-	normalized := make(map[string]string, len(m))
-	for k, v := range m {
-		normalized[k] = v
-	}
-	return normalized
+	return true
 }
 
 // initial compute group status before sync resources. status changing with sync steps, and generate the last status by classify pods.

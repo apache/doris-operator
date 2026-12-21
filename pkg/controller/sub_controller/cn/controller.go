@@ -125,9 +125,8 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	if err := runtimeuser.AdmitHelper(ctx, cn.K8sclient, cn.K8srecorder, dcr, cnStatefulSet); err != nil {
 		return err
 	}
-	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {
-		klog.Infof("cn controller sync preparing resource for reconciling namespace %s name %s!", dcr.Namespace, dcr.Name)
-		return nil
+	if err := cn.PrepareClaims(ctx, dcr, cnStatefulSet); err != nil {
+		return err
 	}
 
 	reader := cn.Reader

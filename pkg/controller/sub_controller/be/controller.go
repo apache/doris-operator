@@ -116,9 +116,8 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
 	}
-	if !be.PrepareReconcileResources(ctx, dcr, v1.Component_BE) {
-		klog.Infof("be controller sync preparing resource for reconciling namespace %s name %s!", dcr.Namespace, dcr.Name)
-		return nil
+	if err := be.PrepareClaims(ctx, dcr, st); err != nil {
+		return err
 	}
 
 	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual); err != nil {

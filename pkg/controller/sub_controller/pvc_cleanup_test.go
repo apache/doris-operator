@@ -110,6 +110,9 @@ func TestReconcilePVCRecoversTerminatingClaim(t *testing.T) {
 		}},
 	}}
 	scheme := runtime.NewScheme()
+	if err := appv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
@@ -129,12 +132,12 @@ func TestReconcilePVCRecoversTerminatingClaim(t *testing.T) {
 		t.Fatal(err)
 	}
 	sts := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cg1", Namespace: "default"},
-		Spec: appv1.StatefulSetSpec{Selector: &metav1.LabelSelector{MatchLabels: labels}}}
+		Spec: appv1.StatefulSetSpec{Replicas: &replicas, VolumeClaimTemplates: templates, Selector: &metav1.LabelSelector{MatchLabels: labels}}}
 	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "default"}}
-	if _, err := d.ReconcilePVC(ctx, ddc, nil, dv1.DisaggregatedBE, sts, cg); err == nil {
+	if err := d.PrepareClaims(ctx, ddc, sts); err == nil {
 		t.Fatal("expected retry while deleting old claim")
 	}
-	if _, err := d.ReconcilePVC(ctx, ddc, nil, dv1.DisaggregatedBE, sts, cg); err != nil {
+	if err := d.PrepareClaims(ctx, ddc, sts); err != nil {
 		t.Fatal(err)
 	}
 	var got corev1.PersistentVolumeClaim
