@@ -55,19 +55,32 @@ def plan(cluster):
     forward = [identity, {"op": "test", "path": "/metadata/generation", "value": meta["generation"]}]
     rollback = [identity]
     actions = []
+    spec = cluster.get("spec")
+    if spec is None:
+        return actions, forward, rollback
+    if not isinstance(spec, dict):
+        raise ValueError("spec")
     for component, key, target, weight in OPTIONS:
-        current = cluster["spec"].get(component, {})
+        current = spec.get(component)
+        if current is None:
+            continue
+        if not isinstance(current, dict):
+            raise ValueError(f"spec.{component}")
         if key not in current:
             continue
         path = f"/spec/{component}"
         migrated = copy.deepcopy(current)
         enabled = migrated.pop(key)
         if type(enabled) is not bool:
-            raise ValueError(f"expected a boolean for {component}.{key}")
+            raise ValueError(f"spec.{component}.{key}")
         forward.append({"op": "remove", "path": f"{path}/{key}"})
         if enabled:
             affinity = migrated.setdefault("affinity", {})
-            terms = affinity.setdefault("podAffinity", {}).setdefault(PREFERRED, [])
+            if not isinstance(affinity, dict) or not isinstance(affinity.setdefault("podAffinity", {}), dict):
+                raise ValueError(f"{path}/affinity/podAffinity")
+            terms = affinity["podAffinity"].setdefault(PREFERRED, [])
+            if not isinstance(terms, list):
+                raise ValueError(f"{path}/affinity/podAffinity/{PREFERRED}")
             term = preference(meta["name"], target, weight)
             if term not in terms:
                 terms.append(term)
@@ -103,10 +116,13 @@ def check(directory):
     clusters = json.loads(subprocess.check_output(["kubectl", "get", RESOURCE, "-A", "-o", "json"]))
     affected = 0
     for cluster in clusters["items"]:
-        actions, forward, rollback = plan(cluster)
+        meta = cluster["metadata"]
+        try:
+            actions, forward, rollback = plan(cluster)
+        except ValueError as field:
+            sys.exit(f'{meta["namespace"]}/{meta["name"]} invalid {field}. Stop and check the source manifest.')
         if not actions:
             continue
-        meta = cluster["metadata"]
         print(f'{meta["namespace"]}/{meta["name"]}  ' + ", ".join(actions))
         affected += 1
         if directory:

@@ -33,7 +33,7 @@ spec:
     - uniqueId: cg1
       replicas: 3
       image: apache/doris:be-3.0.3
-      # Apply only the following placement rules to this compute group.
+      # Prefer zone spread without adding a separate hostname score.
       enableDefaultAffinity: false
       affinity:
         nodeAffinity:
@@ -53,9 +53,3 @@ spec:
                     app.doris.disaggregated.cluster: test-disaggregated-cluster
                     app.doris.disaggregated.cg-uniqueid: cg1
                 topologyKey: topology.kubernetes.io/zone
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector:
-                matchLabels:
-                  app.doris.disaggregated.cluster: test-disaggregated-cluster
-                  app.doris.disaggregated.cg-uniqueid: cg1
-              topologyKey: kubernetes.io/hostname

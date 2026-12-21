@@ -18,6 +18,10 @@
 package resource
 
 import (
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	appsv1 "k8s.io/api/apps/v1"
@@ -34,7 +38,19 @@ const AffinityPolicyAnnotation = "doris.apache.org/affinity-policy-version"
 // policy. Explicit user-only placement opts in even if the Pod spec happens
 // to equal an older Operator's default.
 func AdoptAffinityPolicy(st *appsv1.StatefulSet) {
-	metav1.SetMetaDataAnnotation(&st.ObjectMeta, AffinityPolicyAnnotation, "2")
+	metav1.SetMetaDataAnnotation(&st.ObjectMeta, AffinityPolicyAnnotation, affinityPolicyStamp(st))
+}
+
+// An older controller can restore its defaults on rollback without removing
+// our annotation. Bind the version to the preferred terms it actually owns.
+// Use the JSON representation so omitted empty fields survive API round trips.
+func affinityPolicyStamp(st *appsv1.StatefulSet) string {
+	var terms []corev1.WeightedPodAffinityTerm
+	if a := st.Spec.Template.Spec.Affinity; a != nil && a.PodAntiAffinity != nil && len(a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) > 0 {
+		terms = a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+	}
+	data, _ := json.Marshal(terms)
+	return fmt.Sprintf("2:%x", sha256.Sum256(data))
 }
 
 func spreadTerm(key, value string, scope map[string]string) corev1.WeightedPodAffinityTerm {
@@ -90,7 +106,7 @@ func PreserveLegacySpread(desired, live *appsv1.StatefulSet, componentKey string
 		return
 	}
 	AdoptAffinityPolicy(desired)
-	if live.Annotations[AffinityPolicyAnnotation] != "" || desired.Spec.Selector == nil {
+	if desired.Spec.Selector == nil || live.Annotations[AffinityPolicyAnnotation] == affinityPolicyStamp(live) {
 		return
 	}
 	component := desired.Spec.Selector.MatchLabels[componentKey]
@@ -120,9 +136,11 @@ func PreserveLegacySpread(desired, live *appsv1.StatefulSet, componentKey string
 	if retired {
 		anti.PreferredDuringSchedulingIgnoredDuringExecution = append(anti.PreferredDuringSchedulingIgnoredDuringExecution, *old[len(old)-1].DeepCopy())
 	}
-	// A graceful controller may change the update strategy independently.
-	candidate.Spec.UpdateStrategy = live.Spec.UpdateStrategy
-	if StatefulSetDeepEqual(candidate, live, true) {
+	// Repair StatefulSet labels or strategy independently. Only a real Pod
+	// change should retire the previous preference.
+	preserveLegacyContainerDefaults(candidate, live)
+	if podTemplatesEqual(candidate, live) {
+		desired.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
 		next.PodAntiAffinity = anti
 		// A scale-only write still uses the old template. Mark it only when
 		// a planned change actually replaces the old rules.

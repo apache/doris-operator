@@ -29,13 +29,10 @@ import (
 	"sigs.k8s.io/yaml"
 )
 
-// Exercise the upgrade guard with a served v1 schema that still exposes
-// the old fields. Only write to the test API server created by setupInstaller.
-func TestAffinityMigrationBeforeCRDUpgrade(t *testing.T) {
-	run := setupInstaller(t)
-	dir := t.TempDir()
-	legacy := filepath.Join(dir, "old-crd.json")
-	raw, err := os.ReadFile("crd/bases/doris.selectdb.com_dorisclusters.yaml")
+// Build a previous-version schema without checking in another CRD bundle.
+func legacyClusterSchema(t *testing.T, source string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(source)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -44,24 +41,44 @@ func TestAffinityMigrationBeforeCRDUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	fields := crd.Spec.Versions[0].Schema.OpenAPIV3Schema.Properties["spec"].Properties
-	for role, key := range map[string]string{"beSpec": "enableFeAffinity", "brokerSpec": "kickOffAffinityBe"} {
-		props := fields[role].Properties
-		delete(props, "enableDefaultAffinity")
-		props[key] = ext.JSONSchemaProps{Type: "boolean"}
+	for role, spec := range fields {
+		if role == "computeGroups" {
+			spec = *spec.Items.Schema
+		}
+		delete(spec.Properties, "enableDefaultAffinity")
+	}
+	if crd.Name == dorisClusterResource {
+		fields["beSpec"].Properties["enableFeAffinity"] = ext.JSONSchemaProps{Type: "boolean"}
+		fields["brokerSpec"].Properties["kickOffAffinityBe"] = ext.JSONSchemaProps{Type: "boolean"}
 	}
 	data, err := json.Marshal(crd)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err = os.WriteFile(legacy, data, 0600); err != nil {
+	return data
+}
+
+func TestAffinityMigrationBeforeCRDUpgrade(t *testing.T) {
+	run := setupInstaller(t)
+	dir := t.TempDir()
+	legacy := filepath.Join(dir, "old-crd.json")
+	if err := os.WriteFile(legacy, legacyClusterSchema(t, "crd/bases/doris.selectdb.com_dorisclusters.yaml"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	installLegacy := func() { run("kubectl", "apply", "--server-side", "-f", legacy) }
 	installLegacy()
 	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource)
+	// The old schema allows a CR without a spec. It must not block the
+	// upgrade or prevent the scanner from finding other affected clusters.
+	empty := filepath.Join(dir, "empty.yaml")
+	if err := os.WriteFile(empty, []byte("apiVersion: doris.selectdb.com/v1\nkind: DorisCluster\nmetadata: {name: empty}\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("kubectl", "create", "-f", empty)
+	run("python3", "tools/affinity-migrate.py")
 	run("kubectl", "create", "namespace", "east")
 	sample := filepath.Join(dir, "sample.yaml")
-	if err = os.WriteFile(sample, []byte(`apiVersion: doris.selectdb.com/v1
+	if err := os.WriteFile(sample, []byte(`apiVersion: doris.selectdb.com/v1
 kind: DorisCluster
 metadata: {name: db, namespace: east}
 spec:
@@ -113,5 +130,53 @@ spec:
 	patch("rollback.json")
 	if spec() != original {
 		t.Fatal("rollback changed the original spec")
+	}
+}
+
+// A CRD installed by Helm has a different field manager than a kubectl
+// install. A conflict on one CRD must not leave others partially upgraded.
+func TestHelmOwnedCRDUpgrade(t *testing.T) {
+	if _, err := exec.LookPath("helm"); err != nil {
+		t.Skip("helm is required")
+	}
+	run := setupInstaller(t)
+	chart := filepath.Join(t.TempDir(), "operator")
+	if err := os.CopyFS(chart, os.DirFS("../helm-charts/doris-operator")); err != nil {
+		t.Fatal(err)
+	}
+	meta := filepath.Join(chart, "Chart.yaml")
+	data, err := os.ReadFile(meta)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(meta, []byte(strings.ReplaceAll(string(data), "{operatorVersion}", "0.0.0-ci")), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"doris.apache.com_dorisclusters.yaml", "disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml"} {
+		file := filepath.Join(chart, "crds", name)
+		if err := os.WriteFile(file, legacyClusterSchema(t, file), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Leave a third definition absent to prove that the failed dry run
+	// cannot accidentally install part of the bundle.
+	if err := os.Remove(filepath.Join(chart, "crds", "autoscaling.doris.apache.org_dorisscaletargets.yaml")); err != nil {
+		t.Fatal(err)
+	}
+	run("helm", "install", "operator", chart, "--kubeconfig", os.Getenv("KUBECONFIG"), "--namespace", "default")
+	cmd := exec.Command("make", "-o", "manifests", "install")
+	cmd.Dir = ".."
+	cmd.Env = append(os.Environ(), "CRD_FIELD_MANAGER=")
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "helm") || !strings.Contains(string(out), ".spec.versions") {
+		t.Fatalf("expected Helm ownership conflict, got %v %s", err, out)
+	}
+	if out := run("kubectl", "get", "crd", scaleResource, "--ignore-not-found", "-o", "name"); strings.TrimSpace(out) != "" {
+		t.Fatalf("partial CRD update: %s", out)
+	}
+	run("make", "-o", "manifests", "install", "CRD_FIELD_MANAGER=helm")
+	for _, name := range []string{dorisClusterResource, disaggregatedClusterResource} {
+		if got := run("kubectl", "get", "crd", name, "-o", "jsonpath={.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.feSpec.properties.enableDefaultAffinity.default}"); got != "true" {
+			t.Fatalf("missing affinity default on %s", name)
+		}
 	}
 }

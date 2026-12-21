@@ -71,6 +71,37 @@ controller first can remove the preferences from running workloads. Installing
 the CRD first can hide the old fields, and even a status update can then
 persist that loss. Strict validation rejects old manifests.
 
+### Check CRD ownership before migration
+
+Use the target release bundle for these checks. Helm installs CRDs but leaves
+existing definitions in place on upgrades. Even a cluster without any
+DorisCluster objects can hit a conflict on `.spec.versions`.
+
+```sh
+kubectl config current-context
+bundle=config/crd/bases/crds.yaml
+kubectl get crd dorisclusters.doris.selectdb.com \
+  dorisdisaggregatedclusters.disaggregated.cluster.doris.com \
+  --ignore-not-found --show-managed-fields -o yaml
+kubectl apply --server-side --dry-run=server -f "$bundle"
+```
+
+If the dry run reports a conflict, stop before changing workloads. Inspect
+`metadata.managedFields` for the owner of `f:spec/f:versions` on each CRD and
+review any local schema changes. If Helm installed these CRDs, the manager is
+`helm` and you are authorized to continue managing those same definitions,
+repeat the dry run under that manager.
+
+```sh
+kubectl apply --server-side --field-manager=helm --dry-run=server -f "$bundle"
+```
+
+Use the same manager for the real apply **after migration**. With mixed
+owners or customized schemas, coordinate with their owners and validate
+each definition separately. Do not force conflicts. Server-side dry runs
+catch existing conflicts before any writes. They cannot lock the resources
+against concurrent edits.
+
 ### Check and back up
 
 Run the read-only tool in the release source tree with Python 3 and kubectl
@@ -79,7 +110,6 @@ exist in its schema, lists DorisClusters across **all** namespaces. A CRD
 upgrade affects the whole Kubernetes cluster even with a namespaced Operator.
 
 ```sh
-kubectl config current-context
 python3 tools/affinity-migrate.py
 ```
 
@@ -89,9 +119,17 @@ kubectl and Helm operations bypass the check. Run it explicitly before those
 upgrades. If the schema has already lost the fields, the live API alone cannot
 confirm migration. Check your saved manifests and backups.
 
-If objects are listed, pause competing edits and GitOps reconciliation. Keep
-the old controller running to reconcile the migration. Choose a **new** backup
-directory outside the repository. It can contain credentials from the CR.
+If objects are listed, pause competing edits and GitOps reconciliation.
+Choose a **new** backup directory outside the repository. It can contain
+credentials from the CR.
+
+Check for custom Pod labels with `kubectl get pods -A -l kubernetes.io/hostname=fe`.
+Normally the old controller can reconcile the migration. If this selector
+matches Pods in the affected namespace, removing `enableFeAffinity: true`
+can activate its old weight-80 penalty and outweigh the new preference.
+In that case, pause the old controller before patching and start the new
+one only after migrating the resources and updating the CRDs. Schedule
+the resulting rollout and verify placement before resuming other changes.
 
 ```sh
 python3 tools/affinity-migrate.py --plan "$HOME/doris-affinity-backup"
@@ -121,10 +159,15 @@ kubectl -n "$ns" patch dorisclusters.doris.selectdb.com "$name" --type=json \
 ```
 
 Converting a preference can roll BE or Broker Pods. Schedule a maintenance
-window, wait for each affected StatefulSet to finish updating, and verify
-Doris health. Check that GitOps cannot reintroduce the old keys. Rerun the
-check and upgrade only after all affected objects have been migrated. Do not
-set `enableDefaultAffinity` until the new CRD and controller are installed.
+window. If the old controller is running, wait for each affected StatefulSet
+to finish updating and verify Doris health. Check that GitOps cannot
+reintroduce the old keys. Rerun the migration check. Once it succeeds,
+apply the CRDs under the manager verified above and upgrade the Operator.
+For the verified Helm case use `kubectl apply --server-side --field-manager=helm -f "$bundle"`
+or `make install CRD_FIELD_MANAGER=helm`. Otherwise use the manager
+from your successful dry run. Source installs repeat the server dry run
+and migration check. Set `enableDefaultAffinity` only after the new CRD
+and controller are installed. The charts omit the field unless configured.
 
 For example, the two old switches set to true in cluster `east` become the
 following rules. Merge the terms into any existing `podAffinity` lists.
@@ -166,8 +209,9 @@ planned template edit such as an image update retires those defaults. Setting
 the desired template. A template change may roll Pods. Existing Pods can
 still influence the scheduler until replaced. The Operator marks adopted
 templates on StatefulSet metadata with `doris.apache.org/affinity-policy-version`.
-User rules that resemble retired defaults can then be edited or removed.
-The marker is not a user setting.
+The marker identifies the preferred anti-affinity terms that the Operator
+observed. If an older controller changes those terms on rollback, the next
+upgrade rechecks the live template. Do not edit the marker manually.
 
 ### Rollback
 

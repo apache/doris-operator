@@ -189,6 +189,7 @@ func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.St
 		updated.Annotations = map[string]string{}
 	}
 	delete(updated.Annotations, resource.ManagedPodLabelKeys)
+	delete(updated.Annotations, resource.AffinityPolicyAnnotation)
 	for key, value := range st.Annotations {
 		updated.Annotations[key] = value
 	}

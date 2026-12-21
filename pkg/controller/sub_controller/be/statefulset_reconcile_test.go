@@ -233,8 +233,8 @@ func TestBEUpgradeOnlyRetiresObsoletePreferenceOnTemplateChange(t *testing.T) {
 		if got.Annotations[resource.AffinityPolicyAnnotation] == "" || len(terms) != 1 || terms[0].Weight != 20 || terms[0].PodAffinityTerm.LabelSelector.MatchLabels[dorisv1.OwnerReference] != "doris-be" {
 			t.Fatal("planned rollout did not retire the old rule")
 		}
-		resource.AdoptAffinityPolicy(desired)
 		desired.Spec.Template.Spec.Affinity = nil
+		resource.AdoptAffinityPolicy(desired)
 		if got := apply(desired); got.Spec.Template.Spec.Affinity != nil {
 			t.Fatal("could not disable default affinity")
 		}
@@ -311,6 +311,57 @@ func TestAffinityPolicyKeepsUserEditsAuthoritative(t *testing.T) {
 				want := newBEReplicaTestStatefulSet(t, n)
 				if !equality.Semantic.DeepEqual(actual.Spec.Template.Spec.Affinity, want.Spec.Template.Spec.Affinity) {
 					t.Fatalf("deleted user rule survived reconciliation at %d replicas", n)
+				}
+			}
+		})
+	}
+}
+
+// Rollback restores the old preference but preserves metadata the old binary
+// does not recognize. A later upgrade must not roll Pods to remove it again.
+func TestLegacyBESpreadSurvivesMetadataRepairAndReupgrade(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		repair, rollback bool
+		replicas         int32
+	}{
+		{"metadata repair", true, false, 2},
+		{"re-upgrade", false, true, 2},
+		{"re-upgrade and scale", false, true, 3},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			old := newBEReplicaTestStatefulSet(t, 2)
+			if tc.rollback {
+				resource.AdoptAffinityPolicy(old)
+			}
+			if tc.repair {
+				delete(old.Labels, dorisv1.ComponentLabelKey)
+			}
+			anti := old.Spec.Template.Spec.Affinity.PodAntiAffinity
+			anti.PreferredDuringSchedulingIgnoredDuringExecution = append(anti.PreferredDuringSchedulingIgnoredDuringExecution, corev1.WeightedPodAffinityTerm{
+				Weight: 80, PodAffinityTerm: corev1.PodAffinityTerm{TopologyKey: resource.NODE_TOPOLOGYKEY, LabelSelector: &metav1.LabelSelector{
+					MatchLabels: map[string]string{resource.NODE_TOPOLOGYKEY: "fe"},
+				}},
+			})
+			api := fake.NewClientBuilder().WithObjects(old).Build()
+			for range 2 {
+				desired := newBEReplicaTestStatefulSet(t, tc.replicas)
+				if err := k8s.ApplyStatefulSet(ctx, api, desired, (&Controller{}).statefulSetsEqual); err != nil {
+					t.Fatal(err)
+				}
+				var got appsv1.StatefulSet
+				if err := api.Get(ctx, types.NamespacedName{Namespace: old.Namespace, Name: old.Name}, &got); err != nil {
+					t.Fatal(err)
+				}
+				if got.Labels[dorisv1.ComponentLabelKey] != "be" || *got.Spec.Replicas != tc.replicas {
+					t.Fatal("failed to reconcile metadata or replicas")
+				}
+				if !equality.Semantic.DeepEqual(got.Spec.Template, old.Spec.Template) {
+					t.Fatal("unexpected BE rollout")
+				}
+				if got.Annotations[resource.AffinityPolicyAnnotation] != "" {
+					t.Fatal("stale ownership marker survived rollback")
 				}
 			}
 		})

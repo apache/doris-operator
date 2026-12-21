@@ -341,6 +341,15 @@ func TestHelmConfigRestart(t *testing.T) {
 	}
 }
 
+func TestDefaultChartsLeaveAffinitySwitchToCRD(t *testing.T) {
+	for chart, manifest := range map[string]string{"doris": "doriscluster", "doris-disaggregated": "dorisdisaggregatedcluster"} {
+		out := renderTemplate(t, chart, "templates/"+manifest+".yaml", "")
+		if bytes.Contains(out, []byte("enableDefaultAffinity:")) {
+			t.Fatalf("%s emits a new field even for unchanged defaults", chart)
+		}
+	}
+}
+
 func TestEnableDefaultAffinity(t *testing.T) {
 	data := renderTemplate(t, "doris", "templates/doriscluster.yaml", `
 dorisCluster: {enabledCn: true, enabledBroker: true}

@@ -75,8 +75,8 @@ msSpec:
   # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
   priorityClassName: ""
   tolerations: []
-  # Set false to use only the Kubernetes affinity rules below.
-  enableDefaultAffinity: true
+  # Defaults to true. Set false to use only the Kubernetes affinity rules below.
+  # enableDefaultAffinity: true
   affinity: {}
 
 # describe the fe specification for deploying.
@@ -146,8 +146,8 @@ feSpec:
   # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
   priorityClassName: ""
   tolerations: []
-  # Set false to use only the Kubernetes affinity rules below.
-  enableDefaultAffinity: true
+  # Defaults to true. Set false to use only the Kubernetes affinity rules below.
+  # enableDefaultAffinity: true
   affinity: {}
 
 # specify the names of compute groups. this is required. if config
@@ -226,6 +226,6 @@ computeSpec:
   # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
   priorityClassName: ""
   tolerations: []
-  # Set false to use only the Kubernetes affinity rules below.
-  enableDefaultAffinity: true
+  # Defaults to true. Set false to use only the Kubernetes affinity rules below.
+  # enableDefaultAffinity: true
   affinity: {}
