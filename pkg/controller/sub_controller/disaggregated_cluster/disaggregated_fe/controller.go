@@ -64,7 +64,7 @@ func New(mgr ctrl.Manager) *DisaggregatedFEController {
 	}
 }
 
-func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Object) error {
+func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Object, volumes *sc.ExpansionReport) error {
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
 	conflicts := ddc.ServiceNameConflicts(nil)
 	if err := conflicts[ddc.GetFEInternalServiceName()]; err != nil {
@@ -75,8 +75,7 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	}
 	//deploying fe when ms is available.
 	if !dfc.msAvailable(ddc) {
-		dfc.K8srecorder.Event(ddc, string(sc.EventNormal), string(sc.WaitMetaServiceAvailable), "meta service have not ready.")
-		return nil
+		return condition.Wait(string(sc.WaitMetaServiceAvailable), fmt.Errorf("waiting for a ready Meta Service endpoint before checking FE"))
 	}
 
 	dfc.CheckSecretMountPath(ddc, ddc.Spec.FeSpec.Secrets)
@@ -144,6 +143,9 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	if grace := st.Spec.Template.Spec.TerminationGracePeriodSeconds; grace != nil && *grace < resource.DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS {
 		dfc.K8srecorder.Eventf(ddc, corev1.EventTypeWarning, "ShortFEGracePeriod", "FE termination grace of %ds is below the default %ds and may interrupt running queries", *grace, resource.DEFAULT_FE_TERMINATION_GRACE_PERIOD_SECONDS)
 	}
+	if err := volumes.Collect(dfc.PrepareClaims(ctx, ddc, st)); err != nil {
+		return err
+	}
 	event, err = dfc.reconcileStatefulset(ctx, st, ddc)
 	if _, held := condition.From(err); held {
 		return err
@@ -154,11 +156,6 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 		}
 		klog.Errorf("disaggregatedFEController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return err
-	}
-
-	event, err = dfc.ReconcilePVC(ctx, ddc, confMap, v1.DisaggregatedFE, st, nil)
-	if err != nil {
-		klog.Errorf("FE Sync ReconcilePVC failed, namespace: %s, ddc name %s, error=%s!", ddc.Namespace, ddc.Name, err.Error())
 	}
 
 	return nil

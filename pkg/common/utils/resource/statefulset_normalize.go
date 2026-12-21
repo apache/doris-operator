@@ -19,12 +19,15 @@ package resource
 
 import (
 	"encoding/json"
+	"slices"
+	"strings"
+
+	v1 "github.com/apache/doris-operator/api/doris/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
-	"strings"
 )
 
 func statefulSetStrategyEqual(desired, actual appsv1.StatefulSetUpdateStrategy) bool {
@@ -208,11 +211,35 @@ func normalizedClaimTemplates(claims []corev1.PersistentVolumeClaim) []corev1.Pe
 	for i := range claims {
 		result[i] = *claims[i].DeepCopy()
 		result[i].TypeMeta = metav1.TypeMeta{}
-		result[i].ObjectMeta = metav1.ObjectMeta{Name: claims[i].Name, Labels: claims[i].Labels, Annotations: claims[i].Annotations}
+		result[i].ObjectMeta = metav1.ObjectMeta{Name: claims[i].Name, Labels: result[i].Labels, Annotations: result[i].Annotations}
 		result[i].Status = corev1.PersistentVolumeClaimStatus{}
 		if result[i].Spec.VolumeMode == nil {
 			result[i].Spec.VolumeMode = ptr.To(corev1.PersistentVolumeFilesystem)
 		}
 	}
 	return result
+}
+
+// ClaimTemplatesMatchExceptStorage compares the immutable template contract
+// before any capacity request is sent. The caller checks growth separately.
+func ClaimTemplatesMatchExceptStorage(desired, live []corev1.PersistentVolumeClaim) bool {
+	if len(desired) != len(live) {
+		return false
+	}
+	a, b := normalizedClaimTemplates(desired), normalizedClaimTemplates(live)
+	for _, templates := range [][]corev1.PersistentVolumeClaim{a, b} {
+		slices.SortFunc(templates, func(a, b corev1.PersistentVolumeClaim) int { return strings.Compare(a.Name, b.Name) })
+		for i := range templates {
+			v := &templates[i]
+			if i > 0 && templates[i-1].Name == v.Name {
+				return false
+			}
+			delete(v.Spec.Resources.Requests, corev1.ResourceStorage)
+			if v.Annotations[PVCManagerAnnotationLegacy] == "operator" || v.Annotations[PVCManagerAnnotationApache] == "operator" {
+				delete(v.Annotations, v1.ComponentResourceHash)
+			}
+			delete(v.Annotations, PVCExpansionOwner)
+		}
+	}
+	return equality.Semantic.DeepEqual(a, b)
 }

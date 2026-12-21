@@ -73,10 +73,13 @@ func buildFePVC(name string) *corev1.PersistentVolumeClaim {
 
 // Scaling fe down leaves pvcs above the new replica count behind, so ClearResources recycles them.
 func Test_ClearResources(t *testing.T) {
-	fc, k8sclient := newFeController(t, buildFePVC("test-fe-0"), buildFePVC("test-fe-1"), buildFePVC("test-fe-2"))
+	retiring := buildFePVC("test-fe-2")
+	retiring.Annotations = map[string]string{resource.PVCExpansionOwner: "cluster"}
+	live := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{Name: "test", UID: "cluster"}}}, Spec: appv1.StatefulSetSpec{Replicas: resource.GetInt32Pointer(2)}}
+	fc, k8sclient := newFeController(t, buildFePVC("test-fe-0"), buildFePVC("test-fe-1"), retiring, live)
 	cluster := &v1.DorisCluster{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "test",
+			Name: "test", UID: "cluster",
 			Namespace: "default",
 		},
 		Spec: v1.DorisClusterSpec{
@@ -135,7 +138,7 @@ func TestFrontendUpgradeWaitRepairsServices(t *testing.T) {
 	}}
 	fe := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "default"}, Spec: appv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Image: "fe:old"}}}}}}
 	fc, c := newFeController(t, fe)
-	if err := fc.Sync(context.Background(), cluster); !sc.IsBackendUpgradePending(err) {
+	if err := fc.Sync(context.Background(), cluster, nil); !sc.IsBackendUpgradePending(err) {
 		t.Fatalf("expected backend wait, got %v", err)
 	}
 	for _, name := range []string{v1.GenerateExternalServiceName(cluster, v1.Component_FE), v1.GenerateInternalCommunicateServiceName(cluster, v1.Component_FE)} {
@@ -203,7 +206,7 @@ func TestSyncRejectsIPModeForNewCluster(t *testing.T) {
 			ConfigMapInfo: v1.ConfigMapInfo{ConfigMapName: "fe-conf", ResolveKey: "fe.conf"}}},
 	}}
 	fc, c := newFeController(t, cm)
-	err := fc.Sync(context.Background(), cluster)
+	err := fc.Sync(context.Background(), cluster, nil)
 	if held, ok := condition.From(err); !ok || held.Reason != condition.ReasonFQDNModeRequired {
 		t.Fatalf("expected a FQDNModeRequired block, got %v", err)
 	}

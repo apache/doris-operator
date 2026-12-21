@@ -144,7 +144,7 @@ func TestSyncKeepsStatefulSetWhenFDBConfigMapIsInvalid(t *testing.T) {
 		K8srecorder: record.NewFakeRecorder(1),
 	}}
 
-	if err := dms.Sync(context.Background(), ddc); err == nil {
+	if err := dms.Sync(context.Background(), ddc, nil); err == nil {
 		t.Fatal("Sync should fail when cluster-file is missing")
 	}
 	var live appv1.StatefulSet
@@ -226,7 +226,7 @@ func TestSyncUsesAPIReaderForExternalFDBAndRefreshesEndpoint(t *testing.T) {
 		}
 		t.Fatal("missing FDB endpoint")
 	}
-	if err := dms.Sync(ctx, ddc); err != nil {
+	if err := dms.Sync(ctx, ddc, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertEndpoint(cm.Data[FDBClusterFileKey])
@@ -237,14 +237,14 @@ func TestSyncUsesAPIReaderForExternalFDBAndRefreshesEndpoint(t *testing.T) {
 	if err := live.Update(ctx, cm); err != nil {
 		t.Fatal(err)
 	}
-	if err := dms.Sync(ctx, ddc); err != nil {
+	if err := dms.Sync(ctx, ddc, nil); err != nil {
 		t.Fatal(err)
 	}
 	assertEndpoint(cm.Data[FDBClusterFileKey])
 	// APIReader must not bypass authorization or overwrite a working workload
 	// when the reference becomes inaccessible or disappears.
 	dms.APIReader = forbiddenFDBReader{Reader: live}
-	if err := dms.Sync(ctx, ddc); !apierrors.IsForbidden(err) {
+	if err := dms.Sync(ctx, ddc, nil); !apierrors.IsForbidden(err) {
 		t.Fatalf("expected forbidden, got %v", err)
 	}
 	assertEndpoint(cm.Data[FDBClusterFileKey])
@@ -252,7 +252,7 @@ func TestSyncUsesAPIReaderForExternalFDBAndRefreshesEndpoint(t *testing.T) {
 	if err := live.Delete(ctx, cm); err != nil {
 		t.Fatal(err)
 	}
-	if err := dms.Sync(ctx, ddc); !apierrors.IsNotFound(err) {
+	if err := dms.Sync(ctx, ddc, nil); !apierrors.IsNotFound(err) {
 		t.Fatalf("expected not found, got %v", err)
 	}
 	assertEndpoint(cm.Data[FDBClusterFileKey])

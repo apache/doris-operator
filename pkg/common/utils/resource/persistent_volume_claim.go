@@ -31,6 +31,8 @@ import (
 )
 
 const (
+	// PVCExpansionOwner marks native templates created with in-place expansion support.
+	PVCExpansionOwner          = "doris.apache.org/pvc-expansion-owner"
 	PVCCreatedForCluster       = "doris.apache.org/pvc-created-for-cluster"
 	PVCFinalizerLegacy         = "selectdb.doris.com/pvc-finalizer"
 	PVCManagerAnnotationLegacy = "selectdb.doris.com/pvc-manager"
@@ -94,31 +96,35 @@ func BuildDisaggregatedPVC(
 	return pvc
 }
 
-// finalAnnotations is a combination of user annotations and operator default annotations
+// Management and identity markers must come from the provisioning path.
+// User annotations must not silently turn a native claim into a managed one.
+func claimAnnotations(user map[string]string) Annotations {
+	annotations := NewAnnotations(user)
+	delete(annotations, PVCManagerAnnotationLegacy)
+	delete(annotations, PVCManagerAnnotationApache)
+	delete(annotations, PVCCreatedForCluster)
+	delete(annotations, PVCExpansionOwner)
+	return annotations
+}
+
 func buildPVCAnnotations(volume dorisv1.PersistentVolume) Annotations {
-	annotations := Annotations{}
+	annotations := claimAnnotations(volume.Annotations)
 	if volume.PVCProvisioner == dorisv1.PVCProvisionerOperator {
 		annotations.Add(PVCManagerAnnotationLegacy, "operator")
 		annotations.Add(dorisv1.ComponentResourceHash, hash.HashObject(volume.PersistentVolumeClaimSpec))
 	}
 
-	if volume.Annotations != nil && len(volume.Annotations) > 0 {
-		annotations.AddAnnotation(volume.Annotations)
-	}
 	return annotations
 }
 
 // BuildDisaggregatedPVCAnnotations finalAnnotations is a combination of user annotations and operator default annotations
 func BuildDisaggregatedPVCAnnotations(volume dv1.PersistentVolume) Annotations {
-	annotations := Annotations{}
+	annotations := claimAnnotations(volume.Annotations)
 	if volume.PVCProvisioner == dv1.PVCProvisionerOperator {
 		annotations.Add(PVCManagerAnnotationApache, "operator")
 		annotations.Add(dorisv1.ComponentResourceHash, hash.HashObject(volume.PersistentVolumeClaimSpec))
 	}
 
-	if volume.Annotations != nil && len(volume.Annotations) > 0 {
-		annotations.AddAnnotation(volume.Annotations)
-	}
 	return annotations
 }
 

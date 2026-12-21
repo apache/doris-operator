@@ -380,7 +380,7 @@ func TestComputeGroupExpandsPVCsThenScalesUp(t *testing.T) {
 			dcgs := &DisaggregatedComputeGroupsController{DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 				K8sclient: c, APIReader: c, K8srecorder: record.NewFakeRecorder(30),
 			}}
-			sync := func() error { _, err := dcgs.computeGroupSync(ctx, ddc, cg); return err }
+			sync := func() error { _, err := dcgs.computeGroupSync(ctx, ddc, cg, nil); return err }
 			if err := sync(); err != nil {
 				t.Fatal(err)
 			}
@@ -456,8 +456,14 @@ func TestComputeGroupExpandsPVCsThenScalesUp(t *testing.T) {
 			}
 			assertState(3)
 			cg.PersistentVolumes[0].Resources.Requests[corev1.ResourceStorage] = resource.MustParse("24Gi")
-			if err := sync(); err == nil {
-				t.Fatal("shrinking an already expanded claim should fail even though it exceeds the original 20Gi template")
+			var report sc.ExpansionReport
+			if _, err := dcgs.computeGroupSync(ctx, ddc, cg, &report); err != nil {
+				t.Fatal(err)
+			}
+			var conditions []metav1.Condition
+			report.Update(&conditions, 1, &metav1.Condition{Status: metav1.ConditionTrue})
+			if len(conditions) != 1 || conditions[0].Reason != "ExpansionBlocked" {
+				t.Fatal("expected resize refusal without blocking the entire workload")
 			}
 			assertState(3)
 		})

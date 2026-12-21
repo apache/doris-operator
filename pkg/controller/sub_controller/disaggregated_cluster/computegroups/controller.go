@@ -31,7 +31,6 @@ import (
 	"sync"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
-	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
@@ -43,7 +42,6 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
@@ -75,7 +73,7 @@ func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	}
 }
 
-func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj client.Object) error {
+func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj client.Object, volumes *sc.ExpansionReport) error {
 	ddc := obj.(*dv1.DorisDisaggregatedCluster)
 	if len(ddc.Spec.ComputeGroups) == 0 {
 		klog.Errorf("disaggregatedComputeGroupsController sync disaggregatedDorisCluster namespace=%s,name=%s have not compute group spec.", ddc.Namespace, ddc.Name)
@@ -90,8 +88,7 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 		if len(conflicts) != 0 {
 			return condition.Block(condition.ReasonInvalidConfiguration, conflicts.First())
 		}
-		dcgs.K8srecorder.Event(ddc, string(sc.EventNormal), string(sc.WaitFEAvailable), "fe have not ready.")
-		return nil
+		return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready FE endpoint before checking compute groups"))
 	}
 
 	// validating compute group information.
@@ -110,7 +107,7 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 				Err: condition.Block(condition.ReasonInvalidConfiguration, err)})
 			continue
 		}
-		if event, err := dcgs.computeGroupSync(ctx, ddc, group); err != nil {
+		if event, err := dcgs.computeGroupSync(ctx, ddc, group, volumes); err != nil {
 			if event != nil {
 				dcgs.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
 			}
@@ -159,7 +156,7 @@ func (dcgs *DisaggregatedComputeGroupsController) feAvailable(ddc *dv1.DorisDisa
 	return false
 }
 
-func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (*sc.Event, error) {
+func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, volumes *sc.ExpansionReport) (*sc.Event, error) {
 	if cg.Replicas == nil {
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
@@ -183,26 +180,10 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
 	}
 
-	pool := scaling.Find(ddc.Status.Elasticity, "cg/"+cg.UniqueId)
-	if pool != nil && pool.Action != nil && pool.Action.Stage == "Adding" {
-		// Prepare operator-managed claims before allowing the next ordinal.
-		if event, err := dcgs.ReconcilePVC(ctx, ddc, cvs, dv1.DisaggregatedBE, st, cg); err != nil {
-			return event, err
-		}
-		return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
+	if err := volumes.Collect(dcgs.PrepareClaims(ctx, ddc, st)); err != nil {
+		return nil, err
 	}
-	event, err := dcgs.reconcileStatefulset(ctx, st, ddc, cg)
-	if err != nil {
-		klog.Errorf("disaggregatedComputeGroupsController reconcile statefulset namespace %s name %s failed, err=%s", st.Namespace, st.Name, err.Error())
-		return event, err
-	}
-
-	event, err = dcgs.ReconcilePVC(ctx, ddc, cvs, dv1.DisaggregatedBE, st, cg)
-	if err != nil {
-		klog.Errorf("computeGroupSync ReconcilePVC failed, namespace: %s, ddc name %s, cgName: %s, error=%s!", ddc.Namespace, ddc.Name, cg.UniqueId, err.Error())
-	}
-
-	return event, err
+	return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
 }
 
 // A pre-split compute group has a single non-headless Service. Its ClusterIP
@@ -324,7 +305,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	}
 
 	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
-		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases for operator-managed PVCs are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)
+		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases handled by the PVC reconciler are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)
 		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset immutable storage template changed, namespace=%s name=%s, err=%s", st.Namespace, st.Name, msg)
 		// The Operator's own text names the problem; it holds this group
 		// until the spec changes instead of failing the reconcile.
@@ -430,60 +411,24 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileGracefulStatefulSet(
 	return skipApply
 }
 
+// Native growth must go through PrepareClaims, which preserves the live
+// template. Retain the check for callers that compare rendered workloads.
 func volumeClaimTemplatesEqual(new, old []corev1.PersistentVolumeClaim) bool {
-	if len(new) != len(old) {
+	if !resource.ClaimTemplatesMatchExceptStorage(new, old) {
 		return false
 	}
-
-	normalizedNew := make([]corev1.PersistentVolumeClaim, len(new))
-	normalizedOld := make([]corev1.PersistentVolumeClaim, len(old))
+	byName := make(map[string]corev1.PersistentVolumeClaim, len(old))
+	for _, t := range old {
+		byName[t.Name] = t
+	}
 	for i := range new {
-		normalizedNew[i] = normalizeVolumeClaimTemplate(new[i])
-		normalizedOld[i] = normalizeVolumeClaimTemplate(old[i])
-		// The StatefulSet template remains immutable, but operator-managed
-		// claims are expanded separately by ReconcilePVC using the CR spec.
-		// Ignore only non-decreasing capacity and its generated spec hash.
-		n, o := &normalizedNew[i], &normalizedOld[i]
-		if n.Annotations[resource.PVCManagerAnnotationApache] == string(dv1.PVCProvisionerOperator) &&
-			o.Annotations[resource.PVCManagerAnnotationApache] == string(dv1.PVCProvisionerOperator) {
-			requested := n.Spec.Resources.Requests[corev1.ResourceStorage]
-			existing := o.Spec.Resources.Requests[corev1.ResourceStorage]
-			if existing.Sign() > 0 && requested.Cmp(existing) >= 0 {
-				n.Spec.Resources.Requests[corev1.ResourceStorage] = existing.DeepCopy()
-				delete(n.Annotations, dorisv1.ComponentResourceHash)
-				delete(o.Annotations, dorisv1.ComponentResourceHash)
-			}
+		target := new[i].Spec.Resources.Requests[corev1.ResourceStorage]
+		base := byName[new[i].Name].Spec.Resources.Requests[corev1.ResourceStorage]
+		if !target.Equal(base) && (base.Sign() <= 0 || target.Cmp(base) < 0 || new[i].Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator)) {
+			return false
 		}
 	}
-
-	return equality.Semantic.DeepEqual(normalizedNew, normalizedOld)
-}
-
-func normalizeVolumeClaimTemplate(pvc corev1.PersistentVolumeClaim) corev1.PersistentVolumeClaim {
-	pvc = *pvc.DeepCopy()
-	pvc.TypeMeta = metav1.TypeMeta{}
-	pvc.ObjectMeta = metav1.ObjectMeta{
-		Name:        pvc.Name,
-		Labels:      normalizeStringMap(pvc.Labels),
-		Annotations: normalizeStringMap(pvc.Annotations),
-	}
-	pvc.Status = corev1.PersistentVolumeClaimStatus{}
-	if pvc.Spec.VolumeMode == nil {
-		volumeMode := corev1.PersistentVolumeFilesystem
-		pvc.Spec.VolumeMode = &volumeMode
-	}
-	return pvc
-}
-
-func normalizeStringMap(m map[string]string) map[string]string {
-	if len(m) == 0 {
-		return nil
-	}
-	normalized := make(map[string]string, len(m))
-	for k, v := range m {
-		normalized[k] = v
-	}
-	return normalized
+	return true
 }
 
 // initial compute group status before sync resources. status changing with sync steps, and generate the last status by classify pods.

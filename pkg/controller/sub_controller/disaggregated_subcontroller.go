@@ -21,7 +21,6 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"maps"
 	"path"
 	"path/filepath"
 	"strconv"
@@ -37,7 +36,6 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/set"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
@@ -65,8 +63,8 @@ const (
 )
 
 type DisaggregatedSubController interface {
-	//Sync reconcile for sub controller. bool represent the component have updated.
-	Sync(ctx context.Context, obj client.Object) error
+	// Sync reports storage progress independently of errors that hold back the workload.
+	Sync(ctx context.Context, obj client.Object, volumes *ExpansionReport) error
 	//clear all resource about sub-component.
 	ClearResources(ctx context.Context, obj client.Object) (bool, error)
 
@@ -301,12 +299,8 @@ func PreserveLegacyPodSelector(desired, live *appv1.StatefulSet) error {
 	return nil
 }
 
-// RestrictConditionsEqual adds two StatefulSet,
-// It is used to control the conditions for comparing.
+// RestrictConditionsEqual preserves the live claim templates during rollouts.
 func (d *DisaggregatedSubDefaultController) RestrictConditionsEqual(new *appv1.StatefulSet, old *appv1.StatefulSet) {
-	//shield persistent volume update when the pvcProvider=Operator
-	//in webhook should intercept the volume spec updated when use statefulset pvc.
-	// TODO: updates to statefulset spec for fields other than 'replicas', 'template', 'updateStrategy', 'persistentVolumeClaimRetentionPolicy' and 'minReadySeconds' are forbidden
 	if len(old.Spec.VolumeClaimTemplates) != 0 {
 		new.Spec.VolumeClaimTemplates = old.Spec.VolumeClaimTemplates
 	}
@@ -403,108 +397,6 @@ func (d *DisaggregatedSubDefaultController) ObserveRollout(ddc *v1.DorisDisaggre
 		result.Pending = "waiting for StatefulSet replicas and revision"
 	}
 	return result, nil
-}
-
-func (d *DisaggregatedSubDefaultController) ReconcilePVC(
-	ctx context.Context,
-	ddc *v1.DorisDisaggregatedCluster,
-	cm map[string]interface{},
-	componentType v1.DisaggregatedComponentType,
-	sts *appv1.StatefulSet,
-	cg *v1.ComputeGroup,
-) (*Event, error) {
-
-	var commonSpec *v1.CommonSpec
-	switch componentType {
-	case v1.DisaggregatedMS:
-		commonSpec = &ddc.Spec.MetaService.CommonSpec
-	case v1.DisaggregatedFE:
-		commonSpec = &ddc.Spec.FeSpec.CommonSpec
-	case v1.DisaggregatedBE:
-		commonSpec = &cg.CommonSpec
-	default:
-	}
-
-	_, _, pvcTemplates := d.BuildVolumesVolumeMountsAndPVCs(cm, componentType, commonSpec)
-
-	oldPvcList := corev1.PersistentVolumeClaimList{}
-	selector := sts.Spec.Selector.MatchLabels
-	if err := d.K8sclient.List(ctx, &oldPvcList, client.InNamespace(ddc.Namespace), client.MatchingLabels(selector)); err != nil {
-		message := fmt.Sprintf("ReconcilePVC list pvc failed, namespace: %s, name: %s, error: %s", ddc.Namespace, ddc.Name, err.Error())
-		klog.Error(message)
-		return &Event{Type: EventWarning, Reason: PVCListFailed, Message: message}, err
-	}
-
-	for i := range pvcTemplates {
-		manager := pvcTemplates[i].Annotations[resource.PVCManagerAnnotationApache]
-		if manager != string(v1.PVCProvisionerOperator) {
-			continue
-		}
-		for ordinal := range *commonSpec.Replicas {
-			pvc := resource.BuildDisaggregatedPVC(pvcTemplates[i], selector, ddc.Namespace, sts.Name, strconv.FormatInt(int64(ordinal), 10))
-			oldPvc := getPvc(oldPvcList, pvc.Name)
-
-			// need add new pvc,
-			// however, this feature seems to have some additional limitations and may require recreating the statefulset.
-			// The impact of this behavior on the stability of the Doris cluster is still under investigation;
-			// therefore, the recreating statefulset needs to be performed manually.
-			if oldPvc == nil {
-				pvc.Annotations = maps.Clone(pvc.Annotations)
-				pvc.Annotations[resource.PVCCreatedForCluster] = string(ddc.UID)
-				if err := d.K8sclient.Create(ctx, &pvc); err != nil && !apierrors.IsAlreadyExists(err) {
-					message := fmt.Sprintf("ReconcilePVC create pvc failed, namespace: %s, name: %s create pvc %s, error %s.", ddc.Namespace, ddc.Name, pvc.Name, err.Error())
-					//d.K8srecorder.Event(ddc, string(EventWarning), PVCCreateFailed, message)
-					klog.Error(message)
-					return &Event{Type: EventWarning, Reason: PVCCreateFailed, Message: message}, err
-				}
-				message := fmt.Sprintf("ReconcilePVC create pvc, namespace: %s, name: %s create pvc %s .", ddc.Namespace, ddc.Name, pvc.Name)
-				klog.Infof(message)
-				d.K8srecorder.Event(ddc, string(EventNormal), PVCCreate, message)
-				continue
-			}
-
-			if !oldPvc.DeletionTimestamp.IsZero() {
-				if err := d.FinishPVCDeletion(ctx, oldPvc); err != nil {
-					return &Event{Type: EventWarning, Reason: PVCDeleteFailed, Message: err.Error()}, err
-				}
-				return nil, fmt.Errorf("waiting for deleting PVC %s/%s before recreating it", oldPvc.Namespace, oldPvc.Name)
-			}
-
-			oldQuantity := oldPvc.Spec.Resources.Requests[corev1.ResourceStorage]
-			newQuantity := pvc.Spec.Resources.Requests[corev1.ResourceStorage]
-			//if !oldQuantity.Equal(newQuantity){
-			if oldQuantity.Cmp(newQuantity) == -1 {
-				// pvc need update
-				oldPvc.Spec.Resources.Requests[corev1.ResourceStorage] = newQuantity
-				if err := d.K8sclient.Patch(ctx, oldPvc, client.Merge); err != nil {
-					message := fmt.Sprintf("ReconcilePVC patch pvc failed, namespace: %s, ddc name: %s, patch pvc %s, error: %s", ddc.Namespace, ddc.Name, pvc.Name, err.Error())
-					klog.Errorf(message)
-					return &Event{Type: EventWarning, Reason: PVCUpdateFailed, Message: message}, err
-				}
-				message := fmt.Sprintf("ReconcilePVC patch pvc, namespace: %s, ddc name: %s update pvc %s .", ddc.Namespace, ddc.Name, pvc.Name)
-				klog.Infof(message)
-				d.K8srecorder.Event(ddc, string(EventNormal), PVCUpdate, message)
-			}
-
-			if oldQuantity.Cmp(newQuantity) == 1 {
-				message := fmt.Sprintf("ReconcilePVC pvc resize is rejected, PVC shrinking is not supported. namespace: %s, ddc name: %s, resize pvc %s", ddc.Namespace, ddc.Name, pvc.Name)
-				klog.Warningf(message)
-				return &Event{Type: EventWarning, Reason: PVCUpdateFailed, Message: message}, fmt.Errorf("%s", message)
-			}
-
-		}
-	}
-
-	return nil, nil
-}
-
-func getPvc(pvcs corev1.PersistentVolumeClaimList, pvcName string) *corev1.PersistentVolumeClaim {
-	for _, pvc := range pvcs.Items {
-		if pvc.Name == pvcName {
-			return &pvc
-		}
-	}
-	return nil
 }
 
 func (d *DisaggregatedSubDefaultController) BuildVolumesVolumeMountsAndPVCs(confMap map[string]interface{}, componentType v1.DisaggregatedComponentType, commonSpec *v1.CommonSpec) ([]corev1.Volume, []corev1.VolumeMount, []corev1.PersistentVolumeClaim) {

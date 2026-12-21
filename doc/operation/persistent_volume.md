@@ -408,3 +408,47 @@ data:
 ```
 When using multiple disks, the path in the corresponding value of `storage_root_path` in `ConfigMap` should correspond to each mounting path of `persistentVolume` in `doriscluster`. [`storage_root_path`](https://doris.apache.org/docs/dev/admin-manual/config/be-config/#storage_root_path) For the corresponding writing rules, please refer to the document in the link.
 When using cloud disks, the media is uniformly `SSD`.
+
+## Increase the size of a persistent volume
+
+Increase `persistentVolumeClaimSpec.resources.requests.storage` on the existing volume in the cluster resource. Keep its name, mount path, provisioner, StorageClass and access modes unchanged. Confirm the storage class has `allowVolumeExpansion: true` and the CSI driver supports [volume expansion](https://kubernetes.io/docs/concepts/storage/persistent-volumes/#expanding-persistent-volumes-claims). Check quota and cost for all replicas first. An increase can incur charges and cannot be undone by requesting a smaller size.
+
+For example, to grow the first BE volume of a DorisCluster called warehouse from 40Gi to 80Gi, verify its name and current request before applying the change.
+
+```sh
+kubectl patch doriscluster warehouse --type=json -p='[
+  {"op":"test","path":"/spec/beSpec/persistentVolumes/0/name","value":"data"},
+  {"op":"test","path":"/spec/beSpec/persistentVolumes/0/persistentVolumeClaimSpec/resources/requests/storage","value":"40Gi"},
+  {"op":"replace","path":"/spec/beSpec/persistentVolumes/0/persistentVolumeClaimSpec/resources/requests/storage","value":"80Gi"}
+]'
+```
+
+New StatefulSet templates and Operator-provisioned volumes support this directly. For a native StatefulSet template created before this feature, review **all** outstanding volume requests on the cluster. Older Operators may have ignored size edits. To authorize those and subsequent increases, keep this annotation on the cluster resource. For a DorisDisaggregatedCluster, replace `doriscluster` with `dorisdisaggregatedcluster` and use the appropriate resource name.
+
+```sh
+kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
+```
+
+A larger existing request is never reduced. An unapproved size edit or a larger existing claim is reported separately and does not prevent an independent image update. Scale-out that would provision a refused size remains blocked. Reordering named volumes does not change their identity. Nonzero StatefulSet start ordinals are unsupported.
+
+When a retained native claim has no cluster marker, the StatefulSet can restore the missing Pod at its existing capacity. The Operator checks the Pod's claim reference before expanding it. Integrated FE scale-in leaves unmarked, shared, referenced or noncontiguous claims in place. Review retained claims before manually reclaiming storage.
+
+The Operator verifies the workload and individual claims. When a legacy native claim has no cluster identity marker, its current StatefulSet Pod must reference it. Shared claims are excluded. Avoid editing a PV directly or changing the provisioner to trigger expansion.
+
+The StatefulSet's immutable claim templates retain the original size. The Operator updates each PVC in place and prepares claims for new replicas at the requested size before scaling out. It does not delete Pods to force a remount. Successful requests cannot be rolled back if another request later fails. Correct the underlying problem and the Operator will retry the outstanding work.
+
+```sh
+kubectl get doriscluster warehouse -o jsonpath='{.status.conditions[?(@.type=="VolumeExpansion")]}'
+kubectl get pvc -o custom-columns='NAME:.metadata.name,REQUEST:.spec.resources.requests.storage,CAPACITY:.status.capacity.storage'
+```
+
+Check the condition's observed generation against the current resource generation. Pod availability and successful submission of a storage request do not establish that the filesystem has grown.
+
+| VolumeExpansion reason | What to check |
+|---|---|
+| Expanding | Wait for the PVC capacity to reach the target. |
+| FileSystemResizePending | Check driver instructions. If a remount is necessary, plan a safe rolling restart with sufficient healthy replicas. |
+| ExpansionBlocked | Read the message for an ownership, opt-in, shrink, immutable field or admission problem. |
+| ExpansionFailed | Inspect PVC events and storage driver errors. |
+| ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
+| Expanded | The observed claims reached their targets with no pending resize conditions. |

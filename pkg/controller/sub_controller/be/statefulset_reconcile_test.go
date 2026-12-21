@@ -124,7 +124,7 @@ func TestBERemovesDefaultInitWhenNodesArePrepared(t *testing.T) {
 	api := fake.NewClientBuilder().WithObjects(endpoints).Build()
 	controller := New(api, record.NewFakeRecorder(10))
 	key := types.NamespacedName{Name: dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_BE), Namespace: dcr.Namespace}
-	if err := controller.Sync(ctx, dcr); err != nil {
+	if err := controller.Sync(ctx, dcr, nil); err != nil {
 		t.Fatal(err)
 	}
 	var old appsv1.StatefulSet
@@ -136,7 +136,7 @@ func TestBERemovesDefaultInitWhenNodesArePrepared(t *testing.T) {
 	}
 	dcr.Spec.BeSpec.SystemInitMode = ptr.To(resource.SystemInitNodePrepared)
 	dcr.Spec.BeSpec.SkipDefaultSystemInit = true
-	if err := controller.Sync(ctx, dcr); err == nil || !strings.Contains(err.Error(), "skipDefaultSystemInit") {
+	if err := controller.Sync(ctx, dcr, nil); err == nil || !strings.Contains(err.Error(), "skipDefaultSystemInit") {
 		t.Fatalf("expected a configuration conflict, got %v", err)
 	}
 	var live appsv1.StatefulSet
@@ -147,7 +147,7 @@ func TestBERemovesDefaultInitWhenNodesArePrepared(t *testing.T) {
 		t.Fatal("conflict changed the StatefulSet")
 	}
 	dcr.Spec.BeSpec.SkipDefaultSystemInit = false
-	if err := controller.Sync(ctx, dcr); err != nil {
+	if err := controller.Sync(ctx, dcr, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := api.Get(ctx, key, &live); err != nil {
@@ -177,7 +177,7 @@ func TestBEWarnsWhenSystemInitializationRunsAsNonRoot(t *testing.T) {
 			Subsets:    []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "192.0.2.1"}}}},
 		}
 		recorder := record.NewFakeRecorder(100)
-		if err := New(fake.NewClientBuilder().WithObjects(endpoints).Build(), recorder).Sync(ctx, dcr); err != nil {
+		if err := New(fake.NewClientBuilder().WithObjects(endpoints).Build(), recorder).Sync(ctx, dcr, nil); err != nil {
 			t.Fatal(err)
 		}
 		close(recorder.Events)

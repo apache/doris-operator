@@ -526,7 +526,7 @@ func TestFEGraceOverrideWarning(t *testing.T) {
 	f.must(f.api.Create(context.Background(), endpoints))
 	f.must(f.api.Create(context.Background(), conf))
 	f.must(f.api.Delete(context.Background(), f.live()))
-	f.must(f.c.Sync(context.Background(), f.ddc))
+	f.must(f.c.Sync(context.Background(), f.ddc, nil))
 	if grace := ptr.Deref(f.live().Spec.Template.Spec.TerminationGracePeriodSeconds, 0); grace != 60 {
 		t.Fatalf("grace override was changed to %d", grace)
 	}

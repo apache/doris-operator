@@ -177,7 +177,7 @@ type scriptedDcrController struct {
 	clears *int
 }
 
-func (f scriptedDcrController) Sync(context.Context, *dorisv1.DorisCluster) error {
+func (f scriptedDcrController) Sync(context.Context, *dorisv1.DorisCluster, *sc.ExpansionReport) error {
 	*f.calls++
 	return *f.err
 }
@@ -340,7 +340,9 @@ type scriptedDdcController struct {
 	clears *int
 }
 
-func (f scriptedDdcController) Sync(context.Context, client.Object) error { return *f.err }
+func (f scriptedDdcController) Sync(context.Context, client.Object, *sc.ExpansionReport) error {
+	return *f.err
+}
 func (f scriptedDdcController) ClearResources(context.Context, client.Object) (bool, error) {
 	*f.clears++
 	return true, nil
@@ -555,7 +557,7 @@ type recordingDcrController struct {
 	hash    string
 }
 
-func (f recordingDcrController) Sync(context.Context, *dorisv1.DorisCluster) error {
+func (f recordingDcrController) Sync(context.Context, *dorisv1.DorisCluster, *sc.ExpansionReport) error {
 	*f.order = append(*f.order, f.name)
 	return *f.err
 }

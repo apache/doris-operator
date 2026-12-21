@@ -60,7 +60,7 @@ func New(k8sclient client.Client, k8srecorder record.EventRecorder) *Controller 
 	}
 }
 
-func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error {
+func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volumes *sub_controller.ExpansionReport) error {
 	if dcr.Spec.CnSpec != nil && dcr.Spec.CnSpec.AutoScalingPolicy != nil && (dcr.Spec.CnSpec.Elasticity != nil || scaling.Find(dcr.Status.Elasticity, "cn") != nil) {
 		return nil
 	}
@@ -125,9 +125,8 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster) error
 	if err := runtimeuser.AdmitHelper(ctx, cn.K8sclient, cn.K8srecorder, dcr, cnStatefulSet); err != nil {
 		return err
 	}
-	if !cn.PrepareReconcileResources(ctx, dcr, dorisv1.Component_CN) {
-		klog.Infof("cn controller sync preparing resource for reconciling namespace %s name %s!", dcr.Namespace, dcr.Name)
-		return nil
+	if err := volumes.Collect(cn.PrepareClaims(ctx, dcr, cnStatefulSet)); err != nil {
+		return err
 	}
 
 	reader := cn.Reader
