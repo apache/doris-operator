@@ -260,6 +260,9 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 	}
 	rows, err := dfc.readFrontends(ctx, ddc, config)
 	if err != nil {
+		if held, ok := condition.From(err); ok && held.Reason == condition.ReasonManagementLoginFailed {
+			return err
+		}
 		klog.Warningf("Cannot read FE membership for %s/%s: %v", ddc.Namespace, ddc.Name, err)
 		return waitFE("cannot read SHOW FRONTENDS from the current master, check FE connectivity and credentials")
 	}

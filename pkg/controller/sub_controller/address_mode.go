@@ -96,6 +96,12 @@ func checkFrontendIPMode(s ipModeSetting, c ipModeCluster) (string, error) {
 	}
 	if err != nil {
 		klog.Infof("%s: cannot read how the frontends are registered to check IP mode: %s", c.name, err.Error())
+		if held, ok := condition.From(err); ok && held.Reason == condition.ReasonManagementLoginFailed {
+			if !s.explicit {
+				return "", err
+			}
+			return fmt.Sprintf("%s. FE rejected the management login (MySQL 1045), so the Operator cannot verify the current registration mode. %s", s.text, ipModeDeprecation), nil
+		}
 		if !s.explicit {
 			return "", condition.Block(condition.ReasonFQDNModeRequired, fmt.Errorf(
 				"%s, so FE would run in IP mode, and the Operator cannot check how the frontends of this cluster are registered (see the Operator log). Set enable_fqdn_mode = true in that fe.conf, or, if the cluster runs in IP mode on purpose, for example with static Pod IPs, set enable_fqdn_mode = false",

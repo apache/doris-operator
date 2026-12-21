@@ -37,20 +37,36 @@ import (
 
 const managementMountRoot = "/var/run/doris-operator/management"
 
-// ManagementClass returns the cluster kind and validated node class without
-// reading credentials. The kind comes from the concrete type, never TypeMeta.
-func ManagementClass(cluster client.Object) (kind, class string, err error) {
+// ManagementSource describes the configured source without fetching a Secret.
+// Kind comes from the concrete type, never user-provided TypeMeta.
+type ManagementSource struct {
+	kind, class string
+	Secret      string
+	Inline      *dorisv1.AdminUser
+}
+
+func (src ManagementSource) UsesCSI() bool { return src.class != "" }
+
+func ManagementSourceFor(cluster client.Object) (ManagementSource, error) {
+	var src ManagementSource
 	switch c := cluster.(type) {
 	case *dorisv1.DorisCluster:
-		kind, class = "DorisCluster", c.Spec.AuthSecretProviderClass
-		err = dorisv1.ValidateAuthSecretProviderClass(class, c.Spec.AuthSecret, c.Spec.AdminUser != nil)
+		src = ManagementSource{kind: "DorisCluster", class: c.Spec.AuthSecretProviderClass, Secret: c.Spec.AuthSecret, Inline: c.Spec.AdminUser}
 	case *dv1.DorisDisaggregatedCluster:
-		kind, class = "DorisDisaggregatedCluster", c.Spec.AuthSecretProviderClass
-		err = dorisv1.ValidateAuthSecretProviderClass(class, c.Spec.AuthSecret, c.Spec.AdminUser != nil)
+		src = ManagementSource{kind: "DorisDisaggregatedCluster", class: c.Spec.AuthSecretProviderClass, Secret: c.Spec.AuthSecret, Inline: (*dorisv1.AdminUser)(c.Spec.AdminUser)}
 	default:
-		err = fmt.Errorf("unsupported cluster type for spec.authSecretProviderClass")
+		return src, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("unsupported management cluster type %T", cluster))
 	}
-	return kind, class, condition.Block(condition.ReasonInvalidConfiguration, err)
+	err := dorisv1.ValidateAuthSecretProviderClass(src.class, src.Secret, src.Inline != nil)
+	if err != nil {
+		return ManagementSource{}, condition.Block(condition.ReasonInvalidConfiguration, err)
+	}
+	return src, nil
+}
+
+func ManagementClass(cluster client.Object) (string, string, error) {
+	src, err := ManagementSourceFor(cluster)
+	return src.kind, src.class, err
 }
 
 // ReadManagementCSI reads the administrator's binding afresh for each SQL
@@ -60,10 +76,20 @@ func ReadManagementCSI(cluster client.Object) (string, string, error) {
 }
 
 func readManagementCSI(root string, cluster client.Object) (string, string, error) {
-	kind, class, err := ManagementClass(cluster)
+	src, err := ManagementSourceFor(cluster)
 	if err != nil {
 		return "", "", err
 	}
+	return src.readCSI(root, cluster)
+}
+
+// ReadCSI resolves the current files after validating the source once.
+func (src ManagementSource) ReadCSI(cluster client.Object) (string, string, error) {
+	return src.readCSI(managementMountRoot, cluster)
+}
+
+func (src ManagementSource) readCSI(root string, cluster client.Object) (string, string, error) {
+	kind, class := src.kind, src.class
 	ns, name := cluster.GetNamespace(), cluster.GetName()
 	if class == "" || len(validation.IsDNS1123Label(ns)) != 0 || len(validation.IsDNS1123Subdomain(name)) != 0 {
 		return "", "", fmt.Errorf("invalid cluster identity or missing spec.authSecretProviderClass")
@@ -73,7 +99,7 @@ func readManagementCSI(root string, cluster client.Object) (string, string, erro
 		return "", "", condition.Block(condition.ReasonInvalidConfiguration,
 			fmt.Errorf("Operator management CSI binding for %s %s/%s (authSecretProviderClass %s): %s", kind, ns, name, class, reason))
 	}
-	root, err = filepath.EvalSymlinks(root)
+	root, err := filepath.EvalSymlinks(root)
 	if err != nil {
 		return fail("missing or inaccessible mount")
 	}

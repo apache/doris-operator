@@ -34,32 +34,41 @@ import (
 // ManagementCredentials reads the current login on each management operation.
 // Never fall back to inline credentials if an explicit source cannot be read.
 func ManagementCredentials(ctx context.Context, c client.Client, cluster client.Object) (string, string, error) {
-	_, class, err := resource.ManagementClass(cluster)
+	src, err := resource.ManagementSourceFor(cluster)
 	if err != nil {
 		return "", "", err
 	}
-	if class != "" {
-		return resource.ReadManagementCSI(cluster)
+	if src.UsesCSI() {
+		return src.ReadCSI(cluster)
 	}
-	var name string
-	var admin *v1.AdminUser
-	switch d := cluster.(type) {
-	case *v1.DorisCluster:
-		name, admin = d.Spec.AuthSecret, d.Spec.AdminUser
-	case *dv1.DorisDisaggregatedCluster:
-		name, admin = d.Spec.AuthSecret, (*v1.AdminUser)(d.Spec.AdminUser)
-	}
-	secret, err := k8s.GetManagementSecret(ctx, c, cluster.GetNamespace(), name)
+	secret, err := k8s.GetManagementSecret(ctx, c, cluster.GetNamespace(), src.Secret)
 	if err != nil {
 		return "", "", err
 	}
-	user, password := v1.ManagementLogin(admin, secret)
+	user, password := v1.ManagementLogin(src.Inline, secret)
 	return user, password, nil
 }
 
-// WarnManagementConflicts keeps existing mixed configurations working. Report
-// field names only. Values and references can contain sensitive information.
-func WarnManagementConflicts(rec record.EventRecorder, cluster client.Object) {
+// CheckManagementSource preserves the CSI binding requirement. Legacy source
+// conflicts and missing Secret keys are advisory during rendering. A real SQL
+// operation always reads and validates the Secret again.
+func CheckManagementSource(ctx context.Context, c client.Client, rec record.EventRecorder, cluster client.Object) error {
+	src, err := resource.ManagementSourceFor(cluster)
+	if err != nil {
+		return err
+	}
+	if src.UsesCSI() {
+		_, _, err = src.ReadCSI(cluster)
+		return err
+	}
+	if rec == nil || (src.Secret == "" && src.Inline == nil) {
+		return nil
+	}
+	if src.Secret != "" {
+		if _, err := k8s.GetManagementSecret(ctx, c, cluster.GetNamespace(), src.Secret); err != nil {
+			rec.Event(cluster, core.EventTypeWarning, "ManagementSecretUnavailable", "Cannot read spec.authSecret or its password key. Verify the Secret and access in the cluster namespace before node registration or management SQL.")
+		}
+	}
 	var conflicts []string
 	check := func(field string, envs []core.EnvVar) {
 		for _, env := range envs {
@@ -68,11 +77,8 @@ func WarnManagementConflicts(rec record.EventRecorder, cluster client.Object) {
 			}
 		}
 	}
-	var secret string
-	var inline bool
 	switch d := cluster.(type) {
 	case *v1.DorisCluster:
-		secret, inline = d.Spec.AuthSecret, d.Spec.AdminUser != nil
 		if d.Spec.FeSpec != nil {
 			check("spec.feSpec", d.Spec.FeSpec.EnvVars)
 		}
@@ -86,19 +92,20 @@ func WarnManagementConflicts(rec record.EventRecorder, cluster client.Object) {
 			check("spec.brokerSpec", d.Spec.BrokerSpec.EnvVars)
 		}
 	case *dv1.DorisDisaggregatedCluster:
-		secret, inline = d.Spec.AuthSecret, d.Spec.AdminUser != nil
 		check("spec.feSpec", d.Spec.FeSpec.EnvVars)
 		for i := range d.Spec.ComputeGroups {
 			check(fmt.Sprintf("spec.computeGroups[%d]", i), d.Spec.ComputeGroups[i].EnvVars)
 		}
 	}
-	if secret == "" && !inline {
-		return
-	}
-	if secret != "" && inline {
+	if src.Secret != "" && src.Inline != nil {
 		conflicts = append(conflicts, "spec.adminUser with spec.authSecret")
 	}
-	if len(conflicts) > 0 && rec != nil {
-		rec.Event(cluster, core.EventTypeWarning, "ManagementCredentialConflict", "Multiple sources can give the Operator and nodes different logins. Configure only one management source and remove duplicate settings: "+strings.Join(conflicts, ", "))
+	if len(conflicts) > 0 {
+		advice := "Use one management source."
+		if src.Secret != "" {
+			advice = "First set the intended username and password in spec.authSecret and verify the login. Without username, management SQL defaults to root while a node can retain USER. Then remove duplicate settings."
+		}
+		rec.Event(cluster, core.EventTypeWarning, "ManagementCredentialConflict", "Conflicting fields: "+strings.Join(conflicts, ", ")+". "+advice)
 	}
+	return nil
 }

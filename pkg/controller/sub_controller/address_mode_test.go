@@ -329,3 +329,14 @@ func TestCheckDisaggregatedFEAddressMode(t *testing.T) {
 		})
 	}
 }
+
+func TestIPModeWithRejectedManagementLogin(t *testing.T) {
+	denied := condition.Block(condition.ReasonManagementLoginFailed, errors.New("login rejected (1045)"))
+	c := ipModeCluster{created: true, frontends: func() ([]*mysql.Frontend, error) { return nil, denied }}
+	if _, err := checkFrontendIPMode(ipModeSetting{}, c); !errors.Is(err, denied) {
+		t.Fatalf("lost login failure: %v", err)
+	}
+	if warning, err := checkFrontendIPMode(ipModeSetting{explicit: true}, c); err != nil || !strings.Contains(warning, "1045") {
+		t.Fatalf("explicit IP mode lost its advisory behavior: %q %v", warning, err)
+	}
+}
