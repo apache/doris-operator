@@ -294,7 +294,7 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, owner client.Obj
 // dry-run Pod of the helper admission check.
 const helperCheckName = "doris-helper-check"
 
-var generatedCheckName = regexp.MustCompile(`(` + regexp.QuoteMeta(helperCheckName) + `|` + regexp.QuoteMeta(migrationCheckName) + `)-[a-z0-9]+`)
+var generatedCheckName = regexp.MustCompile(`(` + regexp.QuoteMeta(helperCheckName) + `|` + regexp.QuoteMeta(migrationCheckName) + `|` + regexp.QuoteMeta(priorityCheckName) + `)-[a-z0-9]+`)
 
 // withoutGeneratedName removes the generated name of a dry-run Pod from an
 // API error. The same rejection then has the same message on every reconcile,

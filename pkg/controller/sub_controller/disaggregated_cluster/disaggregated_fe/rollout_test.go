@@ -365,6 +365,45 @@ func TestRolloutRejectsDisruptions(t *testing.T) {
 	}
 }
 
+func TestPriorityCorrectionForMissingFE(t *testing.T) {
+	f := newRollout(t, 3, 1)
+	f.ddc.Spec.FeSpec.PriorityClassName = "deleted"
+	f.desired = f.c.NewStatefulset(f.ddc, nil)
+	live := f.live()
+	live.Spec = *f.desired.Spec.DeepCopy()
+	f.must(f.api.Update(context.Background(), live))
+	f.step(0)
+	f.step(1)
+	selected := f.action()
+	// No Pod exists to carry ImagePullBackOff or another startup error.
+	// A simultaneous image change must wait for the missing ordinal to rejoin.
+	f.ddc.Spec.FeSpec.PriorityClassName = ""
+	f.ddc.Spec.FeSpec.Image = "fe:queued"
+	f.desired = f.c.NewStatefulset(f.ddc, nil)
+	f.step(1)
+	live = f.live()
+	if live.Spec.Template.Spec.PriorityClassName != "" || live.Spec.Template.Spec.Containers[0].Image != "fe:new" {
+		t.Fatal("expected a priority-only correction")
+	}
+	a := f.action()
+	if a == nil || a.UID != selected.UID || a.Journal != selected.Journal || a.ClusterID != selected.ClusterID {
+		t.Fatal("lost rejoin baseline")
+	}
+	live.Status.UpdateRevision = "corrected"
+	f.must(f.api.Status().Update(context.Background(), live))
+	f.step(1)
+	f.replace(2, "corrected", true)
+	f.step(1)
+	if a := f.action(); a == nil || a.Pod != selected.Pod {
+		t.Fatal("advanced without SQL rejoin")
+	}
+	f.rows[2].LastStartTime = ptr.To("2026-10-01 10:01:00")
+	f.step(1)
+	if a := f.action(); a == nil || a.Pod == selected.Pod {
+		t.Fatal("replacement did not rejoin")
+	}
+}
+
 func TestPendingSpecAndFailedImageRollback(t *testing.T) {
 	f := newRollout(t, 4, 1)
 	f.step(0)

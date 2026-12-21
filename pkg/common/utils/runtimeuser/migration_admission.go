@@ -81,6 +81,30 @@ func admitMigration(ctx context.Context, c client.Client, owner client.Object, o
 	return nil
 }
 
+const priorityCheckName = "doris-priority-check"
+
+// AdmitPriorityClass asks admission using the same representative Pod as
+// migration checks. No cluster-scoped access to PriorityClasses is required.
+func AdmitPriorityClass(ctx context.Context, c client.Client, owner client.Object, old, st *appsv1.StatefulSet) error {
+	name := st.Spec.Template.Spec.PriorityClassName
+	if name == "" {
+		return nil
+	}
+	pod := admissionCheckPod(c, owner, old, st, priorityCheckName)
+	err := c.Create(ctx, pod, client.DryRunAll)
+	if err == nil {
+		return nil
+	}
+	// A replacement releases the old Pod's quota before being admitted.
+	if old != nil && old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
+		return nil
+	}
+	if !rejectedByAPI(err) {
+		return err
+	}
+	return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("Pod admission failed for %s with priorityClassName %q: %w", st.Name, name, withoutGeneratedName(err)))
+}
+
 // admissionCheckPod builds the dry-run Pod of an admission check from the
 // template, as the StatefulSet controller builds the Pod of the first ordinal:
 // it refers to the ordinal's claims and is controlled by the StatefulSet, or

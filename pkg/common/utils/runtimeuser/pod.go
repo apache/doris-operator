@@ -154,6 +154,14 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		return err
 	}
 
+	// Pod admission checks the referenced class. A StatefulSet update alone
+	// can succeed even when none of its replacement Pods can be admitted.
+	if p.PriorityClassName != "" && p.PriorityClassName != old.Spec.Template.Spec.PriorityClassName {
+		if checkErr := AdmitPriorityClass(ctx, c, owner, &old, st); checkErr != nil {
+			return checkErr
+		}
+	}
+
 	var previous *corev1.Container
 	var oldConfig corev1.SecurityContext
 	var recorded *identity
