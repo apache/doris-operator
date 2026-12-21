@@ -148,6 +148,8 @@ feSpec:
     #   memory: 32Gi
   # If specified, the pod's nodeSelector，displayName="Map of nodeSelectors to match when scheduling pods on nodes"
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
@@ -343,6 +345,8 @@ beSpec:
     #   memory: 32Gi
   # If specified, the pod's nodeSelector，displayName="Map of nodeSelectors to match when scheduling pods on nodes"
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
@@ -539,6 +543,8 @@ cnSpec:
     #   memory: 32Gi
   # If specified, the pod's nodeSelector，displayName="Map of nodeSelectors to match when scheduling pods on nodes"
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
@@ -717,6 +723,8 @@ brokerSpec:
     #   memory: 32Gi
   # If specified, the pod's nodeSelector，displayName="Map of nodeSelectors to match when scheduling pods on nodes"
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"

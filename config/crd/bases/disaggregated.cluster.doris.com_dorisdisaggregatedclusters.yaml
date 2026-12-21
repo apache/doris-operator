@@ -4342,6 +4342,11 @@ spec:
                             type: string
                         type: object
                       type: array
+                    priorityClassName:
+                      description: |-
+                        PriorityClassName references an existing Kubernetes PriorityClass for this component's Pods.
+                        If omitted, Kubernetes assigns the default priority.
+                      type: string
                     readinessProbePolicy:
                       description: ReadinessProbePolicy defines the timing policy
                         for readiness probe.
@@ -8400,6 +8405,11 @@ spec:
                           type: string
                       type: object
                     type: array
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName references an existing Kubernetes PriorityClass for this component's Pods.
+                      If omitted, Kubernetes assigns the default priority.
+                    type: string
                   readinessProbePolicy:
                     description: ReadinessProbePolicy defines the timing policy for
                       readiness probe.
@@ -12464,6 +12474,11 @@ spec:
                           type: string
                       type: object
                     type: array
+                  priorityClassName:
+                    description: |-
+                      PriorityClassName references an existing Kubernetes PriorityClass for this component's Pods.
+                      If omitted, Kubernetes assigns the default priority.
+                    type: string
                   readinessProbePolicy:
                     description: ReadinessProbePolicy defines the timing policy for
                       readiness probe.

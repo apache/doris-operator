@@ -121,7 +121,7 @@ spec:
     {{- $groupOverride := index ($originalContext.Values.computeGroupOverrides | default dict) $cgName | default dict }}
     {{- $compute := deepCopy $originalContext.Values.computeSpec }}
     {{- /* Remove inherited fields before merging so an override can replace or clear the whole value. */}}
-    {{- range $key := list "systemInitialization" "volumePermissionMigration" "securityContext" "containerSecurityContext" "labels" "nodeSelector" "tolerations" "affinity" "initContainers" "extraVolumes" "extraVolumeMounts" }}
+    {{- range $key := list "systemInitialization" "volumePermissionMigration" "securityContext" "containerSecurityContext" "labels" "nodeSelector" "priorityClassName" "tolerations" "affinity" "initContainers" "extraVolumes" "extraVolumeMounts" }}
       {{- if hasKey $groupOverride $key }}
         {{- $_ := unset $compute $key }}
       {{- end }}

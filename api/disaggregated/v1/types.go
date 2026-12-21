@@ -264,6 +264,11 @@ type CommonSpec struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
+	// PriorityClassName references an existing Kubernetes PriorityClass for this component's Pods.
+	// If omitted, Kubernetes assigns the default priority.
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
 	//serviceAccount for compute node access cloud service.
 	ServiceAccount string `json:"serviceAccount,omitempty"`
 
