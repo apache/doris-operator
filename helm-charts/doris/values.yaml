@@ -151,6 +151,8 @@ feSpec:
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   # env represents an environment variable present in a Container.
   # 'name' of the environment variable. Must be a C_IDENTIFIER.
   # no more than one of the following may be specified: 'value' or 'valueFrom',
@@ -346,6 +348,8 @@ beSpec:
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   # env represents an environment variable present in a Container.
   # 'name' of the environment variable. Must be a C_IDENTIFIER.
   # no more than one of the following may be specified: 'value' or 'valueFrom',
@@ -542,6 +546,8 @@ cnSpec:
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   # env represents an environment variable present in a Container.
   # 'name' of the environment variable. Must be a C_IDENTIFIER.
   # no more than one of the following may be specified: 'value' or 'valueFrom',
@@ -720,6 +726,8 @@ brokerSpec:
     # kubernetes.io/arch: amd64
     # kubernetes.io/os: linux
     # app.kubernetes.node.name: "k8s-node1"
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   # env represents an environment variable present in a Container.
   # 'name' of the environment variable. Must be a C_IDENTIFIER.
   # no more than one of the following may be specified: 'value' or 'valueFrom',

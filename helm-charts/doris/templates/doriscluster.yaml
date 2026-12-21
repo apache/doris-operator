@@ -121,6 +121,9 @@ spec:
     {{- end }}
 
 
+    {{- with .Values.feSpec.priorityClassName }}
+    priorityClassName: {{ . | quote }}
+    {{- end }}
     {{- if .Values.feSpec.nodeSelector }}
     nodeSelector:
     {{- toYaml .Values.feSpec.nodeSelector | nindent 6 }}
@@ -230,6 +233,9 @@ spec:
     {{- include "doriscluster.default.resource" .}}
     {{- end }}
 
+    {{- with .Values.beSpec.priorityClassName }}
+    priorityClassName: {{ . | quote }}
+    {{- end }}
     {{- if .Values.beSpec.nodeSelector }}
     nodeSelector:
     {{- toYaml .Values.beSpec.nodeSelector | nindent 6 }}
@@ -349,6 +355,9 @@ spec:
     {{- include "doriscluster.default.resource" .}}
     {{- end }}
 
+    {{- with .Values.cnSpec.priorityClassName }}
+    priorityClassName: {{ . | quote }}
+    {{- end }}
     {{- if .Values.cnSpec.nodeSelector }}
     nodeSelector:
     {{- toYaml .Values.cnSpec.nodeSelector | nindent 6 }}
@@ -429,6 +438,9 @@ spec:
     {{- include "doriscluster.default.resource" .}}
     {{- end }}
 
+    {{- with .Values.brokerSpec.priorityClassName }}
+    priorityClassName: {{ . | quote }}
+    {{- end }}
     {{- if .Values.brokerSpec.nodeSelector }}
     nodeSelector:
     {{- toYaml .Values.brokerSpec.nodeSelector | nindent 6 }}

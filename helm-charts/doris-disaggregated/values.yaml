@@ -72,6 +72,8 @@ msSpec:
       memory: 1Gi
   # Scheduling rules for MS Pods. Leave empty to omit them.
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   tolerations: []
   affinity: {}
 
@@ -139,6 +141,8 @@ feSpec:
           storage: 200Gi
   # Scheduling rules for FE Pods. Leave empty to omit them.
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   tolerations: []
   affinity: {}
 
@@ -150,7 +154,7 @@ computeGroupNames:
 # Optional overrides keyed by compute group name. Omitted fields inherit from
 # computeSpec. System initialization, labels, migration, security contexts and scheduling fields are
 # replaced in full when specified. Use labels: {}, nodeSelector: {}, affinity: {} or
-# tolerations: [] to clear the corresponding inherited field.
+# tolerations: [] or priorityClassName: "" to clear the corresponding inherited field.
 computeGroupOverrides: {}
 # Set computeGroupOverrides.<name>.elasticity per group. See doc/operation/elasticity.md.
 
@@ -215,5 +219,7 @@ computeSpec:
           storage: 500Gi
   # Scheduling rules for compute group Pods. Leave empty to omit them.
   nodeSelector: {}
+  # Name of an existing Kubernetes PriorityClass. Leave empty for the cluster default.
+  priorityClassName: ""
   tolerations: []
   affinity: {}

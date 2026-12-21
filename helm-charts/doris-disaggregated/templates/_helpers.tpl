@@ -117,7 +117,7 @@ JAVA_OPTS_FOR_JDK_17={{ $settings.JAVA_OPTS_FOR_JDK_17 | quote }}
     {{- fail "use systemInitialization.requests and systemInitialization.limits directly, without systemInitialization.resources" }}
   {{- end }}
 {{- end }}
-{{- range $key, $value := pick . "systemInitialization" "labels" "nodeSelector" "tolerations" "affinity" "initContainers" "extraVolumes" "extraVolumeMounts" }}
+{{- range $key, $value := pick . "systemInitialization" "labels" "nodeSelector" "priorityClassName" "tolerations" "affinity" "initContainers" "extraVolumes" "extraVolumeMounts" }}
   {{- if $value }}
     {{- toYaml (dict $key $value) | nindent 4 }}
   {{- end }}

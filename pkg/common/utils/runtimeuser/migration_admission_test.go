@@ -34,6 +34,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
@@ -318,5 +319,46 @@ func TestMigrationAdmissionIncludesTheHelper(t *testing.T) {
 	// Without Workload Group, the same template passes.
 	if err := PrepareBackend(ctx, c, owner, desired.DeepCopy(), BackendPolicy{}, nil); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestPriorityClassAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		existing bool
+		message  string
+		blocked  bool
+	}{
+		{"missing", true, "no PriorityClass with name missing was found", true},
+		{"replacement over quota", true, "exceeded quota: cpu", false},
+		{"new over quota", false, "exceeded quota: cpu", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var old, st appsv1.StatefulSet
+			st.Namespace = "test"
+			st.Name = "fe"
+			st.Spec.Template.Spec.PriorityClassName = "missing"
+			if tc.existing {
+				old.UID = "old"
+			}
+			seen := false
+			c := fake.NewClientBuilder().WithInterceptorFuncs(interceptor.Funcs{Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				pod := obj.(*corev1.Pod)
+				seen = true
+				if !dryRunCreate(opts) || pod.Spec.PriorityClassName != "missing" {
+					t.Fatal("expected dry-run with the target class")
+				}
+				return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, pod.GenerateName+"abcde", errors.New(tc.message))
+			}}).Build()
+			err := AdmitPriorityClass(context.Background(), c, &st, &old, &st)
+			if !seen || (err != nil) != tc.blocked {
+				t.Fatalf("seen=%v error=%v", seen, err)
+			}
+			if tc.blocked {
+				if classified, ok := condition.From(err); !ok || classified.Waiting || strings.Contains(err.Error(), "abcde") {
+					t.Fatalf("unexpected priority rejection: %v", err)
+				}
+			}
+		})
 	}
 }

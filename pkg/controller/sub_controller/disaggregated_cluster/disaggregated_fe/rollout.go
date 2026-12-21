@@ -27,6 +27,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -48,7 +49,7 @@ type feAction struct {
 	ClusterID string    `json:"clusterId"`
 	Start     string    `json:"start"`
 	Journal   int64     `json:"journal"`
-	// Only a failed replacement can be retried on a corrected template.
+	// The failed replacement UID, or the removed UID if admission prevented creation.
 	RetryUID types.UID `json:"retryUID,omitempty"`
 }
 
@@ -157,6 +158,12 @@ func rolloutTopology(sts *appsv1.StatefulSet, metaPath string) (int32, error) {
 // Re-read the real Pods for every decision. A matching label alone does
 // not confer ownership, and a missing ordinal is never safe to skip.
 func (dfc *DisaggregatedFEController) rolloutPods(ctx context.Context, sts *appsv1.StatefulSet) ([]*corev1.Pod, error) {
+	return dfc.rolloutPodsExcept(ctx, sts, "")
+}
+
+// The only allowed absence is the selected ordinal during a template repair.
+// All deletion decisions still require the complete set.
+func (dfc *DisaggregatedFEController) rolloutPodsExcept(ctx context.Context, sts *appsv1.StatefulSet, missing string) ([]*corev1.Pod, error) {
 	var list corev1.PodList
 	if err := dfc.reader().List(ctx, &list, client.InNamespace(sts.Namespace), client.MatchingLabels(sts.Spec.Selector.MatchLabels)); err != nil {
 		return nil, err
@@ -168,12 +175,19 @@ func (dfc *DisaggregatedFEController) rolloutPods(ctx context.Context, sts *apps
 			byName[p.Name] = p
 		}
 	}
-	if len(byName) != int(*sts.Spec.Replicas) {
-		return nil, waitFE("waiting for exactly %d FE Pods", *sts.Spec.Replicas)
+	expected := int(*sts.Spec.Replicas)
+	if missing != "" {
+		expected--
+	}
+	if len(byName) != expected {
+		return nil, waitFE("waiting for exactly %d FE Pods", expected)
 	}
 	pods := make([]*corev1.Pod, 0, len(byName))
 	for i := range *sts.Spec.Replicas {
 		name := fmt.Sprintf("%s-%d", sts.Name, i)
+		if name == missing {
+			continue
+		}
 		pod := byName[name]
 		if pod == nil || pod.UID == "" || !pod.DeletionTimestamp.IsZero() || pod.Labels[appsv1.ControllerRevisionHashLabelKey] == "" {
 			return nil, waitFE("waiting for FE Pod %s and its revision", name)
@@ -220,16 +234,19 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 			return nil
 		}
 	}
-	pods, err := dfc.rolloutPods(ctx, sts)
-	if err != nil {
-		return err
-	}
-	rev := sts.Status.UpdateRevision
-	outdated := false
 	action, err := loadAction(sts)
 	if err != nil {
 		return err
 	}
+	pods, err := dfc.rolloutPods(ctx, sts)
+	if err != nil {
+		if action != nil && sts.Spec.Template.Spec.PriorityClassName != "" && desired.Spec.Template.Spec.PriorityClassName != sts.Spec.Template.Spec.PriorityClassName {
+			return dfc.correctMissingPriority(ctx, ddc, sts, action, desired.Spec.Template.Spec.PriorityClassName)
+		}
+		return err
+	}
+	rev := sts.Status.UpdateRevision
+	outdated := false
 	var current *corev1.Pod
 	for _, p := range pods {
 		if p.Labels[appsv1.ControllerRevisionHashLabelKey] != rev {
@@ -244,6 +261,11 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 	}
 	if active && current == nil {
 		return blockFE("selected FE is outside the StatefulSet")
+	}
+	// A class can disappear after selection. When the original Pod is
+	// still present, discard only that selection before applying a correction.
+	if active && current.UID == action.UID && desired.Spec.Template.Spec.PriorityClassName != sts.Spec.Template.Spec.PriorityClassName {
+		return dfc.saveAction(ctx, sts, nil)
 	}
 	config := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
 	voters, err := rolloutTopology(sts, dfc.GetFEMetaPath(config))
@@ -332,11 +354,44 @@ func (dfc *DisaggregatedFEController) deleteFE(ctx context.Context, ddc *v1.Dori
 			return waitFE("FE Pod %s changed, rechecking before deletion", p.Name)
 		}
 	}
+	// The class may have been deleted since the template was published.
+	if err := runtimeuser.AdmitPriorityClass(ctx, dfc.K8sclient, ddc, sts, sts); err != nil {
+		return err
+	}
 	if err := dfc.K8sclient.Delete(ctx, pod, client.Preconditions{UID: &pod.UID, ResourceVersion: &pod.ResourceVersion}); err != nil {
 		return err
 	}
 	dfc.K8srecorder.Eventf(ddc, corev1.EventTypeNormal, string(sc.GracefulPodDeleted), "Replacing FE %s on revision %s", pod.Name, sts.Status.UpdateRevision)
 	return waitFE("waiting for replacement of %s", pod.Name)
+}
+
+// A rejected replacement has no Pod UID to pass to recoverReplacement.
+// Change only the priority on the live template. Preserve the selected
+// ordinal's SQL and journal baseline and require a full rejoin before deletion.
+func (dfc *DisaggregatedFEController) correctMissingPriority(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, sts *appsv1.StatefulSet, a *feAction, name string) error {
+	others, err := dfc.rolloutPodsExcept(ctx, sts, a.Pod)
+	if err != nil {
+		return err
+	}
+	for _, other := range others {
+		if !sc.PodReadyForService(other) {
+			return waitFE("waiting for %s to be Ready", other.Name)
+		}
+	}
+	next := sts.DeepCopy()
+	next.Spec.Template.Spec.PriorityClassName = name
+	if err := runtimeuser.AdmitPriorityClass(ctx, dfc.K8sclient, ddc, sts, next); err != nil {
+		return err
+	}
+	// The removed UID identifies this retry until the new revision is observed.
+	a.RetryUID = a.UID
+	if err := a.annotate(next); err != nil {
+		return err
+	}
+	if err := dfc.K8sclient.Patch(ctx, next, client.MergeFromWithOptions(sts, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	return waitFE("waiting for %s with the corrected priority class", a.Pod)
 }
 
 // A bad image cannot become Ready to complete the pinned rollout. Accept

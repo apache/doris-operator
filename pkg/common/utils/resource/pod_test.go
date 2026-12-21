@@ -773,3 +773,24 @@ func TestSystemInitUsesComponentImage(t *testing.T) {
 		t.Fatal("empty initialization must not launch the server image")
 	}
 }
+
+func TestComponentPriorityClass(t *testing.T) {
+	cluster := dcr.DeepCopy()
+	for _, ct := range []v1.ComponentType{v1.Component_FE, v1.Component_BE, v1.Component_CN, v1.Component_Broker} {
+		spec := getBaseSpecFromCluster(cluster, ct)
+		for _, value := range []string{"batch", ""} {
+			spec.PriorityClassName = value
+			if got := NewPodTemplateSpec(cluster, nil, ct).Spec.PriorityClassName; got != value {
+				t.Errorf("%s priorityClassName = %q, want %q", ct, got, value)
+			}
+		}
+	}
+	for _, ct := range []dv1.DisaggregatedComponentType{dv1.DisaggregatedFE, dv1.DisaggregatedMS, dv1.DisaggregatedBE} {
+		for _, value := range []string{"interactive", ""} {
+			spec := &dv1.CommonSpec{PriorityClassName: value}
+			if got := NewPodTemplateSpecWithCommonSpec(true, spec, ct).Spec.PriorityClassName; got != value {
+				t.Errorf("%s priorityClassName = %q, want %q", ct, got, value)
+			}
+		}
+	}
+}

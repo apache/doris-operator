@@ -367,6 +367,11 @@ type BaseSpec struct {
 	// +optional
 	NodeSelector map[string]string `json:"nodeSelector,omitempty"`
 
+	// PriorityClassName references an existing Kubernetes PriorityClass for this component's Pods.
+	// If omitted, Kubernetes assigns the default priority.
+	// +optional
+	PriorityClassName string `json:"priorityClassName,omitempty"`
+
 	//+optional
 	//cnEnvVars is a slice of environment variables that are added to the pods, the default is empty.
 	EnvVars []corev1.EnvVar `json:"envVars,omitempty"`

@@ -27,6 +27,7 @@ import (
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/yaml"
@@ -290,5 +291,39 @@ computeGroupOverrides:
 	}
 	if len(want) > 0 {
 		t.Errorf("missing groups %v", want)
+	}
+}
+
+func TestPriorityClassName(t *testing.T) {
+	data := renderTemplate(t, "doris", "templates/doriscluster.yaml", `
+dorisCluster: {enabledCn: true, enabledBroker: true}
+feSpec: {priorityClassName: high}
+beSpec: {priorityClassName: normal}
+cnSpec: {priorityClassName: batch}
+brokerSpec: {priorityClassName: ingest}
+`)
+	var d dorisv1.DorisCluster
+	if err := yaml.Unmarshal(data, &d); err != nil {
+		t.Fatal(err)
+	}
+	got := []string{d.Spec.FeSpec.PriorityClassName, d.Spec.BeSpec.PriorityClassName, d.Spec.CnSpec.PriorityClassName, d.Spec.BrokerSpec.PriorityClassName}
+	if !reflect.DeepEqual(got, []string{"high", "normal", "batch", "ingest"}) {
+		t.Fatalf("unexpected priorities: %v", got)
+	}
+	dc := renderDisaggregated(t, `
+msSpec: {priorityClassName: meta}
+feSpec: {priorityClassName: front}
+computeSpec: {priorityClassName: shared}
+computeGroupNames: [one, two, three]
+computeGroupOverrides:
+  two: {priorityClassName: dedicated}
+  three: {priorityClassName: ""}
+`)
+	got = []string{dc.MetaService.PriorityClassName, dc.FeSpec.PriorityClassName}
+	for _, g := range dc.ComputeGroups {
+		got = append(got, g.PriorityClassName)
+	}
+	if !reflect.DeepEqual(got, []string{"meta", "front", "shared", "dedicated", ""}) {
+		t.Fatalf("unexpected priorities: %v", got)
 	}
 }

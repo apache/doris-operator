@@ -256,6 +256,7 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 		Spec: corev1.PodSpec{
 			ImagePullSecrets:   spec.ImagePullSecrets,
 			NodeSelector:       spec.NodeSelector,
+			PriorityClassName:  spec.PriorityClassName,
 			Volumes:            volumes,
 			ServiceAccountName: spec.ServiceAccount,
 			Affinity:           spec.Affinity.DeepCopy(),
@@ -288,6 +289,7 @@ func NewPodTemplateSpecWithCommonSpec(skipDefaultInit bool, cs *dv1.CommonSpec, 
 		Spec: corev1.PodSpec{
 			ImagePullSecrets:   cs.ImagePullSecrets,
 			NodeSelector:       cs.NodeSelector,
+			PriorityClassName:  cs.PriorityClassName,
 			ServiceAccountName: cs.ServiceAccount,
 			Affinity:           cs.Affinity.DeepCopy(),
 			Tolerations:        cs.Tolerations,
