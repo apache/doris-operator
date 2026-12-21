@@ -45,7 +45,7 @@ type fakeDisaggregatedSubController struct {
 	statusErr error
 }
 
-func (f fakeDisaggregatedSubController) Sync(ctx context.Context, obj client.Object) error {
+func (f fakeDisaggregatedSubController) Sync(ctx context.Context, obj client.Object, volumes *sc.ExpansionReport) error {
 	return nil
 }
 

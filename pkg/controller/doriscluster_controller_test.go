@@ -34,7 +34,7 @@ type recordingSubController struct {
 	syncCalls, clearCalls, statusCalls int
 }
 
-func (r *recordingSubController) Sync(context.Context, *dorisv1.DorisCluster) error {
+func (r *recordingSubController) Sync(context.Context, *dorisv1.DorisCluster, *sub_controller.ExpansionReport) error {
 	r.syncCalls++
 	return nil
 }

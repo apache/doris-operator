@@ -57,7 +57,7 @@ func TestComputeServiceNameConflictWithoutWebhook(t *testing.T) {
 		if err := cl.Get(ctx, key, before); err != nil {
 			t.Fatal(err)
 		}
-		err := controller.Sync(ctx, d)
+		err := controller.Sync(ctx, d, nil)
 		if held, ok := condition.From(err); !ok || held.Reason != condition.ReasonInvalidConfiguration || !strings.Contains(err.Error(), existing.Name) {
 			t.Fatalf("expected blocked collision: %v", err)
 		}
@@ -133,5 +133,16 @@ func TestComputeGroupServiceMigration(t *testing.T) {
 				t.Fatal("lost fixed NodePort")
 			}
 		})
+	}
+}
+
+func TestMissingFEHoldsComputeGroupObservation(t *testing.T) {
+	d := newServiceTestDDC()
+	d.Spec.ComputeGroups = []dv1.ComputeGroup{*newServiceTestCG("group")}
+	c := &DisaggregatedComputeGroupsController{}
+	c.K8sclient = fake.NewClientBuilder().Build()
+	err := c.Sync(context.Background(), d, nil)
+	if state, ok := condition.From(err); !ok || !state.Waiting || state.Reason != condition.ReasonWaitFEAvailable {
+		t.Fatalf("skipped group must report waiting: %v", err)
 	}
 }

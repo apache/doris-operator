@@ -49,7 +49,7 @@ func TestFrontendUpgradeWaitRepairsServices(t *testing.T) {
 	ms := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: cluster.GetMSServiceName(), Namespace: "default"}, Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "127.0.0.1"}}}}}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(fe, ms).Build()
 	fc := &DisaggregatedFEController{DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{K8sclient: c, K8srecorder: record.NewFakeRecorder(10)}}
-	if err := fc.Sync(context.Background(), cluster); !sc.IsBackendUpgradePending(err) {
+	if err := fc.Sync(context.Background(), cluster, nil); !sc.IsBackendUpgradePending(err) {
 		t.Fatalf("expected backend wait, got %v", err)
 	}
 	for _, name := range []string{cluster.GetFEServiceName(), cluster.GetFEInternalServiceName()} {

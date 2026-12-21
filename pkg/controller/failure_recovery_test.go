@@ -86,7 +86,9 @@ type failingNativeCleanup struct {
 	called *int
 }
 
-func (f failingNativeCleanup) Sync(context.Context, *v1.DorisCluster) error { return nil }
+func (f failingNativeCleanup) Sync(context.Context, *v1.DorisCluster, *sub_controller.ExpansionReport) error {
+	return nil
+}
 func (f failingNativeCleanup) ClearResources(context.Context, *v1.DorisCluster) (bool, error) {
 	*f.called++
 	return false, f.err

@@ -175,14 +175,14 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 	// The sub-controllers run in a fixed order. A component that waits, is
 	// blocked or fails does not stop the others: the Reconciled condition
 	// reports it, and a failure is returned after the status update.
-	ctx, volumes := sub_controller.TrackExpansions(ctx)
+	var volumes sub_controller.ExpansionReport
 	subControllers := r.subControllers()
 	upgradePending := false
 	var failed error
 	// The cluster steps above passed.
 	results := []componentResult{{}}
 	for _, rc := range subControllers {
-		err := rc.Sync(ctx, dcr)
+		err := rc.Sync(ctx, dcr, &volumes)
 		results = append(results, componentResults(rc.GetControllerName(), err)...)
 		if err == nil {
 			continue
@@ -510,6 +510,7 @@ func feEndpointsToDorisCluster(ctx context.Context, endpoints client.Object) []r
 func (r *DorisClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
 	subcs := make(map[string]sub_controller.SubController)
 	fc := fe.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(feControllerName)))
+	fc.ClaimReader = mgr.GetAPIReader()
 	subcs[feControllerName] = fc
 	be := be.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(beControllerName)))
 	subcs[beControllerName] = be

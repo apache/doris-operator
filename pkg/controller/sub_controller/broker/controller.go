@@ -54,7 +54,7 @@ func (bk *Controller) GetControllerName() string {
 	return "brokerController"
 }
 
-func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
+func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *sub_controller.ExpansionReport) error {
 
 	if dcr.Spec.BrokerSpec == nil {
 		return nil
@@ -91,7 +91,7 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 		return err
 	}
 	sub_controller.CheckSystemInitialization(bk.K8srecorder, dcr, st, false)
-	if err := bk.PrepareClaims(ctx, dcr, st); err != nil {
+	if err := volumes.Collect(bk.PrepareClaims(ctx, dcr, st)); err != nil {
 		return err
 	}
 	if err = k8s.ApplyStatefulSet(ctx, bk.K8sclient, st, func(new *appv1.StatefulSet, est *appv1.StatefulSet) bool {

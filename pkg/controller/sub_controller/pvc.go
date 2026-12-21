@@ -32,6 +32,7 @@ import (
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -41,17 +42,19 @@ import (
 // into billable storage on upgrade without an explicit opt-in.
 const allowExpansion = "doris.apache.org/allow-volume-expansion"
 
-func (d *SubDefaultController) PrepareClaims(ctx context.Context, owner *v1.DorisCluster, desired *apps.StatefulSet) error {
+func (d *SubDefaultController) PrepareClaims(ctx context.Context, owner *v1.DorisCluster, desired *apps.StatefulSet) (ExpansionReport, error) {
 	plan := claimPlan{owner: owner, desired: desired,
 		manager: resource.PVCManagerAnnotationLegacy, finalizer: resource.PVCFinalizerLegacy}
-	return plan.reconcile(ctx, d.K8sclient, d.K8srecorder)
+	err := plan.reconcile(ctx, d.K8sclient, d.K8srecorder)
+	return plan.report, err
 }
 
-func (d *DisaggregatedSubDefaultController) PrepareClaims(ctx context.Context, owner *dv1.DorisDisaggregatedCluster, desired *apps.StatefulSet) error {
+func (d *DisaggregatedSubDefaultController) PrepareClaims(ctx context.Context, owner *dv1.DorisDisaggregatedCluster, desired *apps.StatefulSet) (ExpansionReport, error) {
 	plan := claimPlan{owner: owner, desired: desired,
 		manager: resource.PVCManagerAnnotationApache, finalizer: resource.PVCFinalizerApache,
 		finish: d.FinishPVCDeletion}
-	return plan.reconcile(ctx, d.K8sclient, d.K8srecorder)
+	err := plan.reconcile(ctx, d.K8sclient, d.K8srecorder)
+	return plan.report, err
 }
 
 // One plan per workload. Never keep claim state across reconciles.
@@ -61,7 +64,7 @@ type claimPlan struct {
 	manager, finalizer string
 	reader             client.Reader
 	finish             func(context.Context, *core.PersistentVolumeClaim) error
-	report             *ExpansionReport
+	report             ExpansionReport
 	creates            []*core.PersistentVolumeClaim
 	requests           []resizeRequest
 }
@@ -77,7 +80,6 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 	p.reader = c
 	desired := p.desired
 	templates := desired.Spec.VolumeClaimTemplates
-	p.report, _ = ctx.Value(expansionKey{}).(*ExpansionReport)
 	var selector map[string]string
 	if desired.Spec.Selector != nil {
 		selector = desired.Spec.Selector.MatchLabels
@@ -86,6 +88,9 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 	var live apps.StatefulSet
 	err := c.Get(ctx, client.ObjectKeyFromObject(desired), &live)
 	if err == nil {
+		if live.Spec.Ordinals != nil && live.Spec.Ordinals.Start != 0 {
+			return p.report.blocked("StatefulSet %s has nonzero start ordinal %d. No claims have been changed", live.Name, live.Spec.Ordinals.Start)
+		}
 		if len(templates) == 0 && len(live.Spec.VolumeClaimTemplates) == 0 {
 			return nil
 		}
@@ -124,40 +129,55 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 		pvc := &list.Items[i]
 		existing[pvc.Name] = pvc
 	}
+	// Match by name. Reordering the CR does not move a claim to another template.
+	originals := map[string]*core.PersistentVolumeClaim{}
+	if p.live != nil {
+		for i := range live.Spec.VolumeClaimTemplates {
+			original := &live.Spec.VolumeClaimTemplates[i]
+			originals[original.Name] = original
+		}
+		desired.Spec.VolumeClaimTemplates = live.Spec.VolumeClaimTemplates
+	}
 	for i := range templates {
-		if err := p.planVolume(ctx, i, replicas, selector, existing); err != nil {
+		t := &templates[i]
+		if err := p.planVolume(ctx, t, originals[t.Name], replicas, selector, existing); err != nil {
 			return err
 		}
 	}
-	if err := p.apply(ctx, c, rec); err != nil {
-		return err
+	if p.report.state == expansionBlocked {
+		// A refused resize never prevents independent template repairs. Do
+		// not increase replicas using a size we have just refused.
+		if p.live == nil || replicas > ptr.Deref(p.live.Spec.Replicas, 1) {
+			return condition.Block("ExpansionBlocked", fmt.Errorf("%s", p.report.message))
+		}
+		return nil
 	}
-	if p.live != nil {
-		desired.Spec.VolumeClaimTemplates = live.Spec.VolumeClaimTemplates
+	err = p.apply(ctx, c, rec)
+	if err != nil && p.report.state == expansionBlocked && p.live != nil && replicas <= ptr.Deref(p.live.Spec.Replicas, 1) && len(p.creates) == 0 {
+		// Admission rejected an in-place resize. Keep the error in VolumeExpansion.
+		return nil
 	}
-	return nil
+	return err
 }
 
-func (p *claimPlan) planVolume(ctx context.Context, i int, replicas int32, selector map[string]string, existing map[string]*core.PersistentVolumeClaim) error {
-	t := &p.desired.Spec.VolumeClaimTemplates[i]
+func (p *claimPlan) planVolume(ctx context.Context, t, original *core.PersistentVolumeClaim, replicas int32, selector map[string]string, existing map[string]*core.PersistentVolumeClaim) error {
 	managed := t.Annotations[p.manager] == "operator"
 	target := t.Spec.Resources.Requests[core.ResourceStorage]
 	uid := string(p.owner.GetUID())
 	growth := false
-	if p.live == nil {
+	allowed := managed || p.owner.GetAnnotations()[allowExpansion] == "true"
+	if original == nil {
 		if !managed && uid != "" {
 			metav1.SetMetaDataAnnotation(&t.ObjectMeta, resource.PVCExpansionOwner, uid)
 		}
 	} else {
-		original := &p.live.Spec.VolumeClaimTemplates[i]
 		base := original.Spec.Resources.Requests[core.ResourceStorage]
 		if target.Cmp(base) < 0 {
-			return p.report.blocked("volume %s of %s cannot shrink from %s to %s", t.Name, p.live.Name, base.String(), target.String())
+			p.report.record(expansionBlocked, fmt.Sprintf("volume %s of %s cannot shrink from %s to %s", t.Name, p.live.Name, base.String(), target.String()))
+			return nil
 		}
 		growth = target.Cmp(base) > 0
-		if growth && !managed && (uid == "" || original.Annotations[resource.PVCExpansionOwner] != uid) && p.owner.GetAnnotations()[allowExpansion] != "true" {
-			return p.report.blocked("volume %s of %s requests %s instead of %s. Review existing volume requests and set %s=true on the cluster to enable expansion of legacy claims", t.Name, p.live.Name, target.String(), base.String(), allowExpansion)
-		}
+		allowed = allowed || (uid != "" && original.Annotations[resource.PVCExpansionOwner] == uid)
 	}
 	for n := int32(0); n < replicas; n++ {
 		name := resource.BuildPVCName(p.desired.Name, strconv.Itoa(int(n)), t.Name)
@@ -165,6 +185,11 @@ func (p *claimPlan) planVolume(ctx context.Context, i int, replicas int32, selec
 			return p.report.blocked("PVC %s is referenced by sharedPersistentVolumeClaims and cannot be managed as a component claim", name)
 		}
 		pvc := existing[name]
+		// Authorize the write, not the difference from the immutable template.
+		if growth && !allowed && (pvc == nil || pvc.Spec.Resources.Requests.Storage().Cmp(target) < 0) {
+			p.report.record(expansionBlocked, fmt.Sprintf("review outstanding requests and set %s=true on the cluster before expanding legacy PVC %s to %s", allowExpansion, name, target.String()))
+			continue
+		}
 		if pvc == nil {
 			if !managed && !growth {
 				continue
@@ -201,7 +226,8 @@ func (p *claimPlan) planVolume(ctx context.Context, i int, replicas int32, selec
 		}
 		current := pvc.Spec.Resources.Requests[core.ResourceStorage]
 		if current.Cmp(target) > 0 {
-			return p.report.blocked("PVC %s cannot shrink from %s to %s", name, current.String(), target.String())
+			p.report.record(expansionBlocked, fmt.Sprintf("PVC %s already requests %s, above the configured %s. Storage will not be shrunk", name, current.String(), target.String()))
+			continue
 		}
 		if current.Cmp(target) < 0 {
 			if current.Sign() <= 0 || (!managed && !growth) {
@@ -216,8 +242,13 @@ func (p *claimPlan) planVolume(ctx context.Context, i int, replicas int32, selec
 				p.report.observe(pvc, target)
 				continue
 			}
-			if err := p.verifyResizeOwner(ctx, pvc, n); err != nil {
+			verified, err := p.verifyResizeOwner(ctx, pvc, n, managed)
+			if err != nil {
 				return err
+			}
+			if !verified {
+				p.report.record(expanding, fmt.Sprintf("waiting for the StatefulSet Pod to verify retained PVC %s before expansion", name))
+				continue
 			}
 			next := pvc.DeepCopy()
 			next.Spec.Resources.Requests[core.ResourceStorage] = target
@@ -233,32 +264,35 @@ func (p *claimPlan) planVolume(ctx context.Context, i int, replicas int32, selec
 // Older StatefulSet claims lack a cluster UID. Require the current workload's
 // Pod to reference such a claim before modifying storage. Labels alone can
 // survive deleting and recreating a cluster under the same name.
-func (p *claimPlan) verifyResizeOwner(ctx context.Context, pvc *core.PersistentVolumeClaim, ordinal int32) error {
-	if pvc.Annotations[resource.PVCCreatedForCluster] != "" || pvc.Annotations[resource.PVCExpansionOwner] != "" {
-		return nil
+func (p *claimPlan) verifyResizeOwner(ctx context.Context, pvc *core.PersistentVolumeClaim, ordinal int32, managed bool) (bool, error) {
+	if markedForCluster(pvc, p.owner.GetUID()) {
+		return true, nil
 	}
 	if p.live == nil {
-		return p.report.blocked("cannot verify PVC %s without an existing StatefulSet", pvc.Name)
+		return false, p.report.blocked("cannot verify PVC %s without an existing StatefulSet", pvc.Name)
 	}
-	// Older operator-provisioned claims have the manager annotation and were
-	// created independently of Pods, including for ordinals waiting to start.
-	if pvc.Annotations[p.manager] == "operator" {
-		return nil
+	if managed && pvc.Annotations[p.manager] == "operator" {
+		return true, nil
 	}
 	key := client.ObjectKey{Namespace: pvc.Namespace, Name: fmt.Sprintf("%s-%d", p.live.Name, ordinal)}
 	var pod core.Pod
 	err := p.reader.Get(ctx, key, &pod)
-	if err != nil && !apierrors.IsNotFound(err) {
-		return err
+	if apierrors.IsNotFound(err) {
+		// A retained native claim can outlive its Pod. Let the StatefulSet
+		// recreate that ordinal, then verify its mount on the next reconcile.
+		return false, nil
 	}
-	if err == nil && metav1.IsControlledBy(&pod, p.live) {
+	if err != nil {
+		return false, err
+	}
+	if metav1.IsControlledBy(&pod, p.live) {
 		for _, v := range pod.Spec.Volumes {
 			if v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == pvc.Name {
-				return nil
+				return true, nil
 			}
 		}
 	}
-	return p.report.blocked("cannot verify that Pod %s of StatefulSet %s uses legacy PVC %s", key.Name, p.live.Name, pvc.Name)
+	return false, p.report.blocked("cannot verify that Pod %s of StatefulSet %s uses legacy PVC %s", key.Name, p.live.Name, pvc.Name)
 }
 
 func (p *claimPlan) apply(ctx context.Context, c client.Client, rec record.EventRecorder) error {
@@ -308,8 +342,13 @@ func claimMatches(pvc *core.PersistentVolumeClaim, owner client.Object, live *ap
 			return false
 		}
 	}
-	if ref := metav1.GetControllerOf(pvc); ref != nil && ref.UID != owner.GetUID() && (live == nil || ref.UID != live.UID) {
-		return false
+	for _, ref := range pvc.OwnerReferences {
+		if ref.UID == owner.GetUID() || (live != nil && ref.UID == live.UID) {
+			continue
+		}
+		if ptr.Deref(ref.Controller, false) || ref.Kind == "DorisCluster" || ref.Kind == "DorisDisaggregatedCluster" || ref.Kind == "StatefulSet" {
+			return false
+		}
 	}
 	return true
 }
@@ -321,4 +360,8 @@ func isSharedClaim(dcr *v1.DorisCluster, name string) bool {
 		}
 	}
 	return false
+}
+
+func markedForCluster(pvc *core.PersistentVolumeClaim, uid types.UID) bool {
+	return uid != "" && (pvc.Annotations[resource.PVCCreatedForCluster] == string(uid) || pvc.Annotations[resource.PVCExpansionOwner] == string(uid))
 }

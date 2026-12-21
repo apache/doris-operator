@@ -88,7 +88,7 @@ func (fc *Controller) GetControllerName() string {
 }
 
 // Sync DorisCluster to fe statefulset and service.
-func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error {
+func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volumes *sub_controller.ExpansionReport) error {
 	if cluster.Spec.FeSpec == nil {
 		klog.Info("fe Controller Sync ", "the fe component is not needed ", "namespace ", cluster.Namespace, " doris cluster name ", cluster.Name)
 		return nil
@@ -147,7 +147,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster) error 
 		return err
 	}
 	sub_controller.CheckSystemInitialization(fc.K8srecorder, cluster, st, false)
-	if err := fc.PrepareClaims(ctx, cluster, st); err != nil {
+	if err := volumes.Collect(fc.PrepareClaims(ctx, cluster, st)); err != nil {
 		return err
 	}
 

@@ -73,7 +73,7 @@ func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	}
 }
 
-func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj client.Object) error {
+func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj client.Object, volumes *sc.ExpansionReport) error {
 	ddc := obj.(*dv1.DorisDisaggregatedCluster)
 	if len(ddc.Spec.ComputeGroups) == 0 {
 		klog.Errorf("disaggregatedComputeGroupsController sync disaggregatedDorisCluster namespace=%s,name=%s have not compute group spec.", ddc.Namespace, ddc.Name)
@@ -88,8 +88,7 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 		if len(conflicts) != 0 {
 			return condition.Block(condition.ReasonInvalidConfiguration, conflicts.First())
 		}
-		dcgs.K8srecorder.Event(ddc, string(sc.EventNormal), string(sc.WaitFEAvailable), "fe have not ready.")
-		return nil
+		return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready FE endpoint before checking compute groups"))
 	}
 
 	// validating compute group information.
@@ -108,7 +107,7 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 				Err: condition.Block(condition.ReasonInvalidConfiguration, err)})
 			continue
 		}
-		if event, err := dcgs.computeGroupSync(ctx, ddc, group); err != nil {
+		if event, err := dcgs.computeGroupSync(ctx, ddc, group, volumes); err != nil {
 			if event != nil {
 				dcgs.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
 			}
@@ -157,7 +156,7 @@ func (dcgs *DisaggregatedComputeGroupsController) feAvailable(ddc *dv1.DorisDisa
 	return false
 }
 
-func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (*sc.Event, error) {
+func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, volumes *sc.ExpansionReport) (*sc.Event, error) {
 	if cg.Replicas == nil {
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
@@ -181,7 +180,7 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
 	}
 
-	if err := dcgs.PrepareClaims(ctx, ddc, st); err != nil {
+	if err := volumes.Collect(dcgs.PrepareClaims(ctx, ddc, st)); err != nil {
 		return nil, err
 	}
 	return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
@@ -418,9 +417,13 @@ func volumeClaimTemplatesEqual(new, old []corev1.PersistentVolumeClaim) bool {
 	if !resource.ClaimTemplatesMatchExceptStorage(new, old) {
 		return false
 	}
+	byName := make(map[string]corev1.PersistentVolumeClaim, len(old))
+	for _, t := range old {
+		byName[t.Name] = t
+	}
 	for i := range new {
 		target := new[i].Spec.Resources.Requests[corev1.ResourceStorage]
-		base := old[i].Spec.Resources.Requests[corev1.ResourceStorage]
+		base := byName[new[i].Name].Spec.Resources.Requests[corev1.ResourceStorage]
 		if !target.Equal(base) && (base.Sign() <= 0 || target.Cmp(base) < 0 || new[i].Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator)) {
 			return false
 		}

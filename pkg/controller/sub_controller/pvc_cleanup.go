@@ -40,9 +40,9 @@ func (d *DisaggregatedSubDefaultController) PVCReader() client.Reader {
 	return d.K8sclient
 }
 
-func (d *DisaggregatedSubDefaultController) pvcReferenced(ctx context.Context, pvc *corev1.PersistentVolumeClaim, scheduledOnly bool) (bool, error) {
+func claimReferenced(ctx context.Context, reader client.Reader, pvc *corev1.PersistentVolumeClaim, scheduledOnly bool) (bool, error) {
 	var pods corev1.PodList
-	if err := d.PVCReader().List(ctx, &pods, client.InNamespace(pvc.Namespace)); err != nil {
+	if err := reader.List(ctx, &pods, client.InNamespace(pvc.Namespace)); err != nil {
 		return false, err
 	}
 	for _, pod := range pods.Items {
@@ -64,7 +64,7 @@ func (d *DisaggregatedSubDefaultController) pvcReferenced(ctx context.Context, p
 // UID/resourceVersion preconditions protect a recreated or concurrently changed
 // claim; Kubernetes and third-party finalizers retain their own protections.
 func (d *DisaggregatedSubDefaultController) DeleteUnusedPVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
-	used, err := d.pvcReferenced(ctx, pvc, false)
+	used, err := claimReferenced(ctx, d.PVCReader(), pvc, false)
 	if err != nil {
 		return err
 	}
@@ -94,7 +94,7 @@ func (d *DisaggregatedSubDefaultController) FinishPVCDeletion(ctx context.Contex
 	if len(finalizers) == 0 {
 		return nil
 	}
-	used, err := d.pvcReferenced(ctx, &current, true)
+	used, err := claimReferenced(ctx, d.PVCReader(), &current, true)
 	if err != nil {
 		return err
 	}

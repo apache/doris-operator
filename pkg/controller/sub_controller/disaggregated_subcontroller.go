@@ -63,8 +63,8 @@ const (
 )
 
 type DisaggregatedSubController interface {
-	//Sync reconcile for sub controller. bool represent the component have updated.
-	Sync(ctx context.Context, obj client.Object) error
+	// Sync reports storage progress independently of errors that hold back the workload.
+	Sync(ctx context.Context, obj client.Object, volumes *ExpansionReport) error
 	//clear all resource about sub-component.
 	ClearResources(ctx context.Context, obj client.Object) (bool, error)
 

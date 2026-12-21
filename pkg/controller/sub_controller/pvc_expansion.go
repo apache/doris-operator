@@ -18,7 +18,6 @@
 package sub_controller
 
 import (
-	"context"
 	"fmt"
 	"time"
 
@@ -47,11 +46,12 @@ type ExpansionReport struct {
 	state   expansionState
 	message string
 }
-type expansionKey struct{}
 
-func TrackExpansions(ctx context.Context) (context.Context, *ExpansionReport) {
-	report := &ExpansionReport{}
-	return context.WithValue(ctx, expansionKey{}, report), report
+// Collect combines explicit workload results without storing mutable state in
+// a context or a long-lived controller. A nil collector discards observations.
+func (r *ExpansionReport) Collect(result ExpansionReport, err error) error {
+	r.record(result.state, result.message)
+	return err
 }
 
 func (r *ExpansionReport) record(state expansionState, message string) {
@@ -107,6 +107,9 @@ func (r *ExpansionReport) observe(pvc *core.PersistentVolumeClaim, target resour
 // expansion. A reconcile that skipped a component cannot certify completion.
 func (r *ExpansionReport) Update(conditions *[]metav1.Condition, generation int64, reconciled *metav1.Condition) time.Duration {
 	if r.state <= expanded && (reconciled == nil || reconciled.Status != metav1.ConditionTrue) {
+		if r.state != 0 || meta.FindStatusCondition(*conditions, volumeExpansion) != nil {
+			meta.SetStatusCondition(conditions, metav1.Condition{Type: volumeExpansion, ObservedGeneration: generation, Status: metav1.ConditionUnknown, Reason: "ObservationIncomplete", Message: "Some workloads have not been checked. See Reconciled for details."})
+		}
 		return 0
 	}
 	if r.state == 0 {
@@ -125,7 +128,7 @@ func (r *ExpansionReport) Update(conditions *[]metav1.Condition, generation int6
 	case expansionFailed:
 		c.Reason, poll = "ExpansionFailed", time.Minute
 	case expansionBlocked:
-		c.Reason, poll = "ExpansionBlocked", 0 // Reconciled already backs off and retries this block.
+		c.Reason, poll = "ExpansionBlocked", time.Minute
 	}
 	meta.SetStatusCondition(conditions, c)
 	return poll

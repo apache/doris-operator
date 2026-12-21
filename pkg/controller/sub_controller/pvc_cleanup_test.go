@@ -134,10 +134,10 @@ func TestReconcilePVCRecoversTerminatingClaim(t *testing.T) {
 	sts := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cg1", Namespace: "default"},
 		Spec: appv1.StatefulSetSpec{Replicas: &replicas, VolumeClaimTemplates: templates, Selector: &metav1.LabelSelector{MatchLabels: labels}}}
 	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "default"}}
-	if err := d.PrepareClaims(ctx, ddc, sts); err == nil {
+	if _, err := d.PrepareClaims(ctx, ddc, sts); err == nil {
 		t.Fatal("expected retry while deleting old claim")
 	}
-	if err := d.PrepareClaims(ctx, ddc, sts); err != nil {
+	if _, err := d.PrepareClaims(ctx, ddc, sts); err != nil {
 		t.Fatal(err)
 	}
 	var got corev1.PersistentVolumeClaim

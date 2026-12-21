@@ -123,7 +123,7 @@ func New(mgr ctrl.Manager) *DisaggregatedMSController {
 		}}
 }
 
-func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Object) error {
+func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Object, volumes *sc.ExpansionReport) error {
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
 	conflicts := ddc.ServiceNameConflicts(nil)
 	if err := conflicts[ddc.GetMSServiceName()]; err != nil {
@@ -152,7 +152,7 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 		return err
 	}
 
-	if err := dms.PrepareClaims(ctx, ddc, st); err != nil {
+	if err := volumes.Collect(dms.PrepareClaims(ctx, ddc, st)); err != nil {
 		return err
 	}
 	event, err = dms.reconcileStatefulset(ctx, st, ddc)

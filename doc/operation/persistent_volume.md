@@ -429,6 +429,10 @@ New StatefulSet templates and Operator-provisioned volumes support this directly
 kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
 ```
 
+A larger existing request is never reduced. An unapproved size edit or a larger existing claim is reported separately and does not prevent an independent image update. Scale-out that would provision a refused size remains blocked. Reordering named volumes does not change their identity. Nonzero StatefulSet start ordinals are unsupported.
+
+When a retained native claim has no cluster marker, the StatefulSet can restore the missing Pod at its existing capacity. The Operator checks the Pod's claim reference before expanding it. Integrated FE scale-in leaves unmarked, shared, referenced or noncontiguous claims in place. Review retained claims before manually reclaiming storage.
+
 The Operator verifies the workload and individual claims. When a legacy native claim has no cluster identity marker, its current StatefulSet Pod must reference it. Shared claims are excluded. Avoid editing a PV directly or changing the provisioner to trigger expansion.
 
 The StatefulSet's immutable claim templates retain the original size. The Operator updates each PVC in place and prepares claims for new replicas at the requested size before scaling out. It does not delete Pods to force a remount. Successful requests cannot be rolled back if another request later fails. Correct the underlying problem and the Operator will retry the outstanding work.
@@ -446,4 +450,5 @@ Check the condition's observed generation against the current resource generatio
 | FileSystemResizePending | Check driver instructions. If a remount is necessary, plan a safe rolling restart with sufficient healthy replicas. |
 | ExpansionBlocked | Read the message for an ownership, opt-in, shrink, immutable field or admission problem. |
 | ExpansionFailed | Inspect PVC events and storage driver errors. |
+| ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
 | Expanded | The observed claims reached their targets with no pending resize conditions. |

@@ -19,6 +19,7 @@ package resource
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
@@ -227,8 +228,12 @@ func ClaimTemplatesMatchExceptStorage(desired, live []corev1.PersistentVolumeCla
 	}
 	a, b := normalizedClaimTemplates(desired), normalizedClaimTemplates(live)
 	for _, templates := range [][]corev1.PersistentVolumeClaim{a, b} {
+		slices.SortFunc(templates, func(a, b corev1.PersistentVolumeClaim) int { return strings.Compare(a.Name, b.Name) })
 		for i := range templates {
 			v := &templates[i]
+			if i > 0 && templates[i-1].Name == v.Name {
+				return false
+			}
 			delete(v.Spec.Resources.Requests, corev1.ResourceStorage)
 			if v.Annotations[PVCManagerAnnotationLegacy] == "operator" || v.Annotations[PVCManagerAnnotationApache] == "operator" {
 				delete(v.Annotations, v1.ComponentResourceHash)

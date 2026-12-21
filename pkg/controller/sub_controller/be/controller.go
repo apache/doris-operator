@@ -55,7 +55,7 @@ func (be *Controller) GetControllerName() string {
 	return "beController"
 }
 
-func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
+func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *sub_controller.ExpansionReport) error {
 	if dcr.Spec.BeSpec == nil {
 		return nil
 	}
@@ -116,7 +116,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster) error {
 	if err := runtimeuser.AdmitHelper(ctx, be.K8sclient, be.K8srecorder, dcr, st); err != nil {
 		return err
 	}
-	if err := be.PrepareClaims(ctx, dcr, st); err != nil {
+	if err := volumes.Collect(be.PrepareClaims(ctx, dcr, st)); err != nil {
 		return err
 	}
 

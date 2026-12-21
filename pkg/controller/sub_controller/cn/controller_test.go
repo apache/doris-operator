@@ -139,7 +139,7 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 		cluster = stored.DeepCopy()
 		cluster.Status = stored.Status
 		defer func() { stored.Status = *cluster.Status.DeepCopy() }()
-		if err := cc.Sync(ctx, cluster); err != nil {
+		if err := cc.Sync(ctx, cluster, nil); err != nil {
 			t.Fatalf("cn sync failed, err=%s", err.Error())
 		}
 		if err := cc.UpdateComponentStatus(cluster); err != nil {
@@ -162,7 +162,7 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 		t.Fatalf("update cn configmap failed, err=%s", err.Error())
 	}
 	cluster = stored.DeepCopy()
-	if err := cc.Sync(ctx, cluster); err != nil {
+	if err := cc.Sync(ctx, cluster, nil); err != nil {
 		t.Fatalf("cn sync failed, err=%s", err.Error())
 	}
 	stored.Status = *cluster.Status.DeepCopy()
@@ -253,7 +253,7 @@ func Test_Sync_WarnsWhenCNIsNotAComputationNode(t *testing.T) {
 		cc := newCnController(t, objects...)
 		recorder := record.NewFakeRecorder(100)
 		cc.K8srecorder = recorder
-		if err := cc.Sync(context.Background(), cluster); err != nil {
+		if err := cc.Sync(context.Background(), cluster, nil); err != nil {
 			t.Fatal(err)
 		}
 		close(recorder.Events)

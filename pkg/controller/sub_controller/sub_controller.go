@@ -37,13 +37,12 @@ import (
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"strconv"
-	"strings"
 	"time"
 )
 
 type SubController interface {
-	//Sync reconcile for sub controller. bool represent the component have updated.
-	Sync(ctx context.Context, cluster *dorisv1.DorisCluster) error
+	// Sync reports storage progress independently of errors that hold back the workload.
+	Sync(ctx context.Context, cluster *dorisv1.DorisCluster, volumes *ExpansionReport) error
 	//clear all resource about sub-component.
 	ClearResources(ctx context.Context, cluster *dorisv1.DorisCluster) (bool, error)
 
@@ -56,6 +55,8 @@ type SubController interface {
 
 // SubDefaultController define common function for all component about doris.
 type SubDefaultController struct {
+	// ClaimReader bypasses the cache before destructive FE cleanup.
+	ClaimReader client.Reader
 	K8sclient   client.Client
 	K8srecorder record.EventRecorder
 	// ShowFrontends replaces SHOW FRONTENDS on the FE Service in tests.
@@ -422,12 +423,11 @@ func (d *SubDefaultController) recycleFEResources(ctx context.Context, dcr *dori
 	return nil
 }
 
-// Examine actual ordinals. Neither overlapping template names nor a gap in
-// retained ordinals should cause deletion of a different claim.
+// Only retire a contiguous tail of positively identified FE claims. A gap
+// or a missing identity can be a retained volume from an older installation.
 func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) error {
-	volumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
-	if err != nil {
-		return err
+	if dcr.UID == "" || dcr.Spec.FeSpec.Replicas == nil {
+		return nil
 	}
 	selector := dorisv1.GenerateStatefulSetSelector(dcr, componentType)
 	stsName := dorisv1.GenerateComponentStatefulSetName(dcr, componentType)
@@ -435,32 +435,53 @@ func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Co
 	if err := d.K8sclient.List(ctx, &list, client.InNamespace(dcr.Namespace), client.MatchingLabels(selector)); err != nil {
 		return err
 	}
+	claims := make(map[string]*corev1.PersistentVolumeClaim, len(list.Items))
 	for i := range list.Items {
 		pvc := &list.Items[i]
-		if pvc.DeletionTimestamp != nil {
-			continue
+		claims[pvc.Name] = pvc
+	}
+	replicas := *dcr.Spec.FeSpec.Replicas
+	volumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
+	if err != nil {
+		return err
+	}
+	reader := d.ClaimReader
+	if reader == nil {
+		reader = d.K8sclient
+	}
+	for _, volume := range volumes {
+		name := func(n int32) string { return resource.BuildPVCName(stsName, strconv.Itoa(int(n)), volume.Name) }
+		var end int32
+		for claims[name(end)] != nil {
+			end++
 		}
-		if !claimMatches(pvc, dcr, nil) || isSharedClaim(dcr, pvc.Name) {
-			continue
-		}
-		pos := strings.LastIndexByte(pvc.Name, '-')
-		if pos < 0 {
-			continue
-		}
-		ordinal, err := strconv.ParseInt(pvc.Name[pos+1:], 10, 32)
-		if err != nil || ordinal < int64(*dcr.Spec.FeSpec.Replicas) {
-			continue
-		}
-		for _, volume := range volumes {
-			if pvc.Name != resource.BuildPVCName(stsName, strconv.FormatInt(ordinal, 10), volume.Name) {
-				continue
+		for n := end - 1; n >= replicas && n >= 0; n-- {
+			pvc := claims[name(n)]
+			if pvc.DeletionTimestamp != nil || isSharedClaim(dcr, pvc.Name) || !claimMatches(pvc, dcr, nil) || !markedForCluster(pvc, dcr.UID) {
+				break
+			}
+			var live appv1.StatefulSet
+			if err := reader.Get(ctx, client.ObjectKey{Name: stsName, Namespace: dcr.Namespace}, &live); err != nil {
+				return client.IgnoreNotFound(err)
+			}
+			if err := k8s.ValidateResourceOwner(dcr, &live); err != nil {
+				return err
+			}
+			if live.Spec.Replicas == nil || n < *live.Spec.Replicas || (live.Spec.Ordinals != nil && live.Spec.Ordinals.Start != 0) {
+				break
+			}
+			used, err := claimReferenced(ctx, reader, pvc, false)
+			if err != nil {
+				return err
+			}
+			if used {
+				break
 			}
 			uid, rv := pvc.UID, pvc.ResourceVersion
 			if err := d.K8sclient.Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
 				d.K8srecorder.Event(dcr, string(EventWarning), PVCDeleteFailed, err.Error())
 				return err
 			}
-			break
 		}
 	}
 	return nil

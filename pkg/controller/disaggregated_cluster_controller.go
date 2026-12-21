@@ -284,8 +284,8 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 
 	var res ctrl.Result
 	var msg string
-	ctx, volumes := sc.TrackExpansions(ctx)
-	results, reconRes, reconErr := dc.reconcileSub(ctx, &ddc)
+	var volumes sc.ExpansionReport
+	results, reconRes, reconErr := dc.reconcileSub(ctx, &ddc, &volumes)
 	// A probe's name includes the cluster generation, so the Operator never
 	// reads the probes of earlier generations again.
 	if err := runtimeuser.DeleteSupersededProbes(ctx, dc.Client, &ddc); err != nil {
@@ -437,14 +437,14 @@ func rolloutCondition(ddc *dv1.DorisDisaggregatedCluster, reconciled *metav1.Con
 
 // reconcileSub syncs every sub-controller. A waiting or blocked component is
 // reported in the results without failing the reconcile.
-func (dc *DisaggregatedClusterReconciler) reconcileSub(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) ([]componentResult, ctrl.Result, error) {
+func (dc *DisaggregatedClusterReconciler) reconcileSub(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, volumes *sc.ExpansionReport) ([]componentResult, ctrl.Result, error) {
 	// recall all sub for check error.
 	errs := []error{}
 	var result ctrl.Result
 	// The cluster steps before the sub-controllers passed.
 	results := []componentResult{{}}
 	for _, subC := range dc.Scs {
-		subResults := componentResults(subC.GetControllerName(), subC.Sync(ctx, ddc))
+		subResults := componentResults(subC.GetControllerName(), subC.Sync(ctx, ddc, volumes))
 		results = append(results, subResults...)
 		for _, r := range subResults {
 			if r.err == nil {

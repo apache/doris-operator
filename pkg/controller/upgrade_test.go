@@ -40,7 +40,7 @@ type pendingDcrController struct {
 	calls   *int
 }
 
-func (f pendingDcrController) Sync(context.Context, *dorisv1.DorisCluster) error {
+func (f pendingDcrController) Sync(context.Context, *dorisv1.DorisCluster, *sc.ExpansionReport) error {
 	*f.calls++
 	if f.pending {
 		return &sc.BackendUpgradePending{Message: "waiting"}
@@ -84,7 +84,7 @@ type pendingDdcController struct {
 	calls   *int
 }
 
-func (f pendingDdcController) Sync(context.Context, client.Object) error {
+func (f pendingDdcController) Sync(context.Context, client.Object, *sc.ExpansionReport) error {
 	*f.calls++
 	if f.pending {
 		return &sc.BackendUpgradePending{Message: "waiting"}

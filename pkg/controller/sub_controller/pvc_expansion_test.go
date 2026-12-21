@@ -94,7 +94,7 @@ func TestExactClaimsAndScaleOut(t *testing.T) {
 			desired := live.DeepCopy()
 			// Creating a native workload marks its immutable templates for safe future expansion.
 			if !managed {
-				if err := d.PrepareClaims(ctx, owner, live); err != nil {
+				if _, err := d.PrepareClaims(ctx, owner, live); err != nil {
 					t.Fatal(err)
 				}
 				if live.Spec.VolumeClaimTemplates[0].Annotations[resource.PVCExpansionOwner] != string(owner.UID) {
@@ -111,9 +111,9 @@ func TestExactClaimsAndScaleOut(t *testing.T) {
 			desired.Spec.Replicas = ptr.To(int32(2))
 			desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
 			for i := 0; i < 2; i++ {
-				run, report := TrackExpansions(ctx)
 				st := desired.DeepCopy()
-				if err := d.PrepareClaims(run, owner, st); err != nil {
+				report, err := d.PrepareClaims(ctx, owner, st)
+				if err != nil {
 					t.Fatal(err)
 				}
 				if report.state != expanding {
@@ -170,8 +170,12 @@ func TestVolumeExpansionGuards(t *testing.T) {
 			tc.change(desired, b)
 			c := fake.NewClientBuilder().WithObjects(live, a, b).Build()
 			d := &SubDefaultController{K8sclient: c}
-			err := d.PrepareClaims(context.Background(), owner, desired)
-			if _, ok := condition.From(err); !ok {
+			result, err := d.PrepareClaims(context.Background(), owner, desired)
+			if tc.name == "shrink" || tc.name == "already larger" {
+				if err != nil || result.state != expansionBlocked {
+					t.Fatalf("capacity must be held separately from workload updates: %+v %v", result, err)
+				}
+			} else if _, ok := condition.From(err); !ok {
 				t.Fatalf("expected a classified error, got %v", err)
 			}
 			assertClaimSize(t, c, a, "10Gi")
@@ -186,22 +190,25 @@ func TestLegacyExpansionRequiresOptIn(t *testing.T) {
 	d := &SubDefaultController{K8sclient: c}
 	desired := st.DeepCopy()
 	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
-	ctx, r := TrackExpansions(context.Background())
-	if err := d.PrepareClaims(ctx, owner, desired); err == nil || !strings.Contains(err.Error(), allowExpansion) || r.state != expansionBlocked {
+	ctx := context.Background()
+	r, err := d.PrepareClaims(ctx, owner, desired.DeepCopy())
+	if err != nil || !strings.Contains(r.message, allowExpansion) || r.state != expansionBlocked {
 		t.Fatalf("expected upgrade guard, got %v", err)
 	}
 	assertClaimSize(t, c, pvc, "10Gi")
 	owner.Annotations = map[string]string{allowExpansion: "true"}
-	if err := d.PrepareClaims(context.Background(), owner, desired); err == nil {
-		t.Fatal("unreferenced legacy PVC accepted")
+	r, err = d.PrepareClaims(ctx, owner, desired.DeepCopy())
+	if err != nil || r.state != expanding {
+		t.Fatalf("must wait for mount without blocking pod creation: %+v %v", r, err)
 	}
+	assertClaimSize(t, c, pvc, "10Gi")
 	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: st.Name + "-0", Namespace: st.Namespace,
 		OwnerReferences: []metav1.OwnerReference{{Name: st.Name, UID: st.UID, Controller: ptr.To(true)}}},
 		Spec: core.PodSpec{Volumes: []core.Volume{{Name: "data", VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: pvc.Name}}}}}}
 	if err := c.Create(context.Background(), pod); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PrepareClaims(context.Background(), owner, desired); err != nil {
+	if _, err := d.PrepareClaims(context.Background(), owner, desired); err != nil {
 		t.Fatal(err)
 	}
 	assertClaimSize(t, c, pvc, "12Gi")
@@ -236,8 +243,8 @@ func TestExpansionAdmissionBeforeWriting(t *testing.T) {
 		desired.Spec.VolumeClaimTemplates[i].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("20Gi")
 	}
 	d := &SubDefaultController{K8sclient: c}
-	err := d.PrepareClaims(context.Background(), owner, desired)
-	if err == nil || checks != 2 || writes != 0 {
+	result, err := d.PrepareClaims(context.Background(), owner, desired)
+	if err != nil || result.state != expansionBlocked || checks != 2 || writes != 0 {
 		t.Fatalf("err=%v checks=%d writes=%d", err, checks, writes)
 	}
 	assertClaimSize(t, c, first, "10Gi")
@@ -281,8 +288,9 @@ func TestExpansionWaitForFirstConsumer(t *testing.T) {
 	d := &SubDefaultController{K8sclient: c}
 	desired := st.DeepCopy()
 	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
-	ctx, r := TrackExpansions(context.Background())
-	if err := d.PrepareClaims(ctx, owner, desired); err != nil {
+	ctx := context.Background()
+	r, err := d.PrepareClaims(ctx, owner, desired)
+	if err != nil {
 		t.Fatalf("must allow Pod scheduling to bind pending claim: %v", err)
 	}
 	assertClaimSize(t, c, old, "10Gi")
@@ -299,13 +307,13 @@ func TestSharedClaimIsNotExpanded(t *testing.T) {
 	d := &SubDefaultController{K8sclient: c}
 	desired := st.DeepCopy()
 	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
-	if err := d.PrepareClaims(context.Background(), owner, desired); err == nil {
+	if _, err := d.PrepareClaims(context.Background(), owner, desired); err == nil {
 		t.Fatal("shared claim accepted")
 	}
 	assertClaimSize(t, c, old, "10Gi")
 }
 
-func TestFECleanupUsesExactOrdinals(t *testing.T) {
+func TestFECleanupRetainsAmbiguousClaims(t *testing.T) {
 	owner, _ := claimFixture(true)
 	owner.Spec.FeSpec = &v1.FeSpec{BaseSpec: owner.Spec.BeSpec.BaseSpec}
 	st := resource.NewStatefulSet(owner, nil, v1.Component_FE)
@@ -320,7 +328,107 @@ func TestFECleanupUsesExactOrdinals(t *testing.T) {
 	assertClaimSize(t, c, data, "10Gi")
 	assertClaimSize(t, c, log, "5Gi")
 	assertClaimSize(t, c, foreign, "10Gi")
-	if err := c.Get(context.Background(), client.ObjectKeyFromObject(extra), &core.PersistentVolumeClaim{}); !apierrors.IsNotFound(err) {
-		t.Fatalf("extra claim not removed: %v", err)
+	assertClaimSize(t, c, extra, "5Gi")
+}
+
+func TestRetainedOrdinalCanRejoinBeforeResize(t *testing.T) {
+	ctx := context.Background()
+	owner, st := claimFixture(false)
+	owner.Annotations = map[string]string{allowExpansion: "true"}
+	active, retained := claimAt(st, 0, 0), claimAt(st, 0, 1)
+	active.Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	active.Status.Capacity = active.Spec.Resources.Requests.DeepCopy()
+	c := fake.NewClientBuilder().WithObjects(st, active, retained).Build()
+	d := &SubDefaultController{K8sclient: c}
+	desired := st.DeepCopy()
+	desired.Spec.Replicas = ptr.To(int32(2))
+	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	report, err := d.PrepareClaims(ctx, owner, desired.DeepCopy())
+	if err != nil || report.state != expanding {
+		t.Fatalf("retained ordinal held scale-out: %+v %v", report, err)
+	}
+	assertClaimSize(t, c, retained, "10Gi")
+	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: st.Name + "-1", Namespace: st.Namespace, OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(st, apps.SchemeGroupVersion.WithKind("StatefulSet"))}},
+		Spec: core.PodSpec{Volumes: []core.Volume{{Name: "data", VolumeSource: core.VolumeSource{PersistentVolumeClaim: &core.PersistentVolumeClaimVolumeSource{ClaimName: retained.Name}}}}}}
+	if err := c.Create(ctx, pod); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.PrepareClaims(ctx, owner, desired); err != nil {
+		t.Fatal(err)
+	}
+	assertClaimSize(t, c, retained, "12Gi")
+}
+
+func TestLegacyClaimIdentityAndOrdinalGuards(t *testing.T) {
+	for _, mode := range []string{"foreign reference", "wrong manager", "nonzero start"} {
+		t.Run(mode, func(t *testing.T) {
+			owner, st := claimFixture(false)
+			owner.Annotations = map[string]string{allowExpansion: "true"}
+			pvc := claimAt(st, 0, 0)
+			pvc.Annotations = map[string]string{resource.PVCManagerAnnotationLegacy: "operator"}
+			switch mode {
+			case "foreign reference":
+				pvc.OwnerReferences = []metav1.OwnerReference{{Kind: "DorisCluster", Name: "other", UID: "other-id"}}
+			case "nonzero start":
+				st.Spec.Ordinals = &apps.StatefulSetOrdinals{Start: 4}
+			}
+			c := fake.NewClientBuilder().WithObjects(st, pvc).Build()
+			d := &SubDefaultController{K8sclient: c}
+			target := st.DeepCopy()
+			target.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+			result, err := d.PrepareClaims(context.Background(), owner, target)
+			if mode == "wrong manager" {
+				if err != nil || result.state != expanding {
+					t.Fatalf("should require Pod verification: %+v %v", result, err)
+				}
+			} else if err == nil {
+				t.Fatal("expected ownership or ordinal guard")
+			}
+			assertClaimSize(t, c, pvc, "10Gi")
+		})
+	}
+}
+
+func TestVolumeExpansionDoesNotPreventUnrelatedUpdates(t *testing.T) {
+	for _, tc := range []struct {
+		name, request, desired string
+		state                  expansionState
+	}{
+		{"manual increase", "20Gi", "10Gi", expansionBlocked},
+		{"already satisfied", "20Gi", "20Gi", expanded},
+		{"legacy size edit", "10Gi", "20Gi", expansionBlocked},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			owner, st := claimFixture(false)
+			data := claimAt(st, 0, 0)
+			data.Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse(tc.request)
+			data.Status.Capacity = data.Spec.Resources.Requests.DeepCopy()
+			c := fake.NewClientBuilder().WithObjects(st, data).Build()
+			d := &SubDefaultController{K8sclient: c}
+			desired := st.DeepCopy()
+			v := desired.Spec.VolumeClaimTemplates
+			v[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse(tc.desired)
+			v[0], v[1] = v[1], v[0]
+			result, err := d.PrepareClaims(context.Background(), owner, desired)
+			if err != nil || result.state != tc.state {
+				t.Fatalf("storage assessment %+v error %v", result, err)
+			}
+			if desired.Spec.VolumeClaimTemplates[0].Name != "data" {
+				t.Fatal("live template order changed")
+			}
+			assertClaimSize(t, c, data, tc.request)
+		})
+	}
+}
+
+func TestExpansionSkippedComponentDoesNotReportCompletion(t *testing.T) {
+	var conditions []metav1.Condition
+	var report ExpansionReport
+	if err := report.Collect(ExpansionReport{state: expanded, message: "MS done"}, nil); err != nil {
+		t.Fatal(err)
+	}
+	report.Update(&conditions, 2, &metav1.Condition{Status: metav1.ConditionFalse, Reason: condition.ReasonWaitFEAvailable})
+	if len(conditions) != 1 || conditions[0].Status != metav1.ConditionUnknown || conditions[0].Reason != "ObservationIncomplete" {
+		t.Fatalf("reported completion for skipped group: %+v", conditions)
 	}
 }

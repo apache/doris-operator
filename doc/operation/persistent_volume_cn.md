@@ -430,6 +430,10 @@ kubectl patch doriscluster warehouse --type=json -p='[
 kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
 ```
 
+若已有卷的申请值较大，Operator 不会缩小该卷。未授权的扩容请求和容量偏差单独报告，不影响独立的镜像升级。若增加副本需要使用被拒绝的容量，该操作仍会暂停。按名称识别卷，调整列表顺序不会改变对应关系。不支持非零的 StatefulSet 起始序号。
+
+缩容后保留的原生卷若没有集群标记，允许先按原容量恢复缺失的 Pod，核实挂载关系后再扩容。存算一体 FE 缩容时会保留未标记、共享、仍被引用或序号不连续的卷。手工回收前请核对归属和数据。
+
 Operator 会核对工作负载和每张 PVC 的归属。旧的原生 PVC 没有集群标记时，必须能验证当前 StatefulSet 的对应 Pod 引用了该卷。共享卷不参与扩容。不要直接修改 PV，也不要切换 provisioner 来触发扩容。
 
 StatefulSet 中不可变的卷模板保留原大小。Operator 直接更新已有 PVC，后续增加副本前按新容量准备对应卷。Operator 不会为了扩容自动删除 Pod。部分卷申请成功后，其他卷若失败，请处理失败原因，Operator 会重试未完成的操作。已扩容的卷不会回滚。
@@ -447,4 +451,5 @@ kubectl get pvc -o custom-columns='NAME:.metadata.name,REQUEST:.spec.resources.r
 | FileSystemResizePending | 查看驱动是否要求重新挂载。确有需要时，确保健康副本充足再安排安全的滚动重启。 |
 | ExpansionBlocked | 根据提示处理归属、旧卷授权、缩容、不可变字段或准入校验问题。 |
 | ExpansionFailed | 检查 PVC 事件和存储驱动报告的错误。 |
+| ObservationIncomplete | 本轮有组件未检查，请查看 Reconciled 条件。 |
 | Expanded | 检查到的卷容量已达到目标，且没有待完成的扩容条件。 |
