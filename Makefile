@@ -169,6 +169,7 @@ endif
 # The generated CRDs exceed the client-side apply annotation size limit.
 .PHONY: install
 install: manifests ## Install or upgrade the DorisCluster and DorisDisaggregatedCluster CRDs.
+	python3 tools/affinity-migrate.py
 	kubectl apply --server-side -k config/crd
 
 .PHONY: uninstall

@@ -749,6 +749,7 @@ func TestLegacyComputeGroupScalePreservesTemplate(t *testing.T) {
 		cluster.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{{UniqueId: group.UniqueId}}
 		dc := &DisaggregatedComputeGroupsController{}
 		original := dc.NewStatefulset(cluster, group, nil)
+		delete(original.Annotations, resource.AffinityPolicyAnnotation)
 		original.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
 		dc.K8sclient = fake.NewClientBuilder().WithObjects(original).Build()
 		dc.K8srecorder = record.NewFakeRecorder(10)

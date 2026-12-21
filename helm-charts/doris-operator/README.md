@@ -36,6 +36,8 @@ The equivalent environment variable is `START_DISAGGREGATED_OPERATOR`. The stand
 manifests set it to `"true"`. A source deployment with `make deploy` leaves it unset,
 so only the integrated cluster controller runs unless you enable it.
 
+**Before changing any CRD or controller image**, [check and migrate the removed BE and Broker placement fields](../../doc/operation/affinity.md#migrating-cross-component-preferences). Helm does not run the migration check. A status write under the new schema can discard the old preferences.
+
 Before upgrading the chart, apply the matching release's `config/crd/bases/crds.yaml`
 with `kubectl apply --server-side -f`. Helm does not upgrade existing CRDs. At startup
 the Operator checks that it can list and watch each enabled cluster resource in its

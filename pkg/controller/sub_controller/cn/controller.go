@@ -139,7 +139,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 	if err := cn.PrepareRestart(ctx, dcr, dorisv1.Component_CN, oldStatus, config, cnStatefulSet); err != nil {
 		return err
 	}
-	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil, cnSpec.EnableDefaultAffinity); err != nil {
+	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
 		klog.Errorf("cn controller sync statefulset name=%s, namespace=%s,failed. message=%s.",
 			cnStatefulSet.Name, cnStatefulSet.Namespace, err.Error())
 		return err
@@ -199,10 +199,11 @@ func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error
 }
 
 // autoscaler represents start autoscaler or not.
-func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, autoscaler bool, enableDefaultAffinity *bool) error {
+func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, autoscaler bool) error {
 	//create or update the status. create statefulset return, must ensure the
 	var est appv1.StatefulSet
 	if err := cn.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
+		resource.AdoptAffinityPolicy(st)
 		return k8s.CreateClientObject(ctx, cn.K8sclient, st)
 	} else if err != nil {
 		klog.Errorf("CnController Sync create statefulset name=%s, namespace=%s error=%s", st.Name, st.Namespace, err.Error())
@@ -218,7 +219,7 @@ func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSe
 	}
 
 	//the statefulset equal should exclude pvc. pvc not allowed update when use statefulset manage, when use `operator` mode for management that pvc not allow updated in statetfulset spec.
-	cn.RestrictConditionsEqual(st, &est, enableDefaultAffinity)
+	cn.RestrictConditionsEqual(st, &est)
 	// Unlike a patch, a CN update replaces all template annotations.
 	for _, key := range []string{dorisv1.CNRestartAt, sub_controller.CoreConfigHashAnnotation} {
 		if prev, ok := est.Spec.Template.Annotations[key]; ok {
@@ -238,7 +239,7 @@ func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSe
 		return k8s.UpdateClientObject(ctx, cn.K8sclient, st)
 	}
 
-	return nil
+	return k8s.AdoptStatefulSetMetadata(ctx, cn.K8sclient, st, &est)
 }
 
 func (cn *Controller) deleteAutoScaler(ctx context.Context, dcr *dorisv1.DorisCluster) error {

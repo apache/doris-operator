@@ -49,7 +49,7 @@ func TestHPAOwnedCNTemplateUpdatePreservesActualReplicas(t *testing.T) {
 			desired.Annotations = nil
 			desired.Spec.Replicas = initial
 			desired.Spec.Template.Spec.Containers[0].Image = "new"
-			if err := c.applyStatefulSet(context.Background(), desired, true, nil); err != nil {
+			if err := c.applyStatefulSet(context.Background(), desired, true); err != nil {
 				t.Fatal(err)
 			}
 			got := &appsv1.StatefulSet{}

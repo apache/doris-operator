@@ -27,6 +27,16 @@ import (
 	"k8s.io/utils/ptr"
 )
 
+// AffinityPolicyAnnotation is tracked on the StatefulSet, never its Pod template.
+const AffinityPolicyAnnotation = "doris.apache.org/affinity-policy-version"
+
+// AdoptAffinityPolicy records that this workload uses the current placement
+// policy. Explicit user-only placement opts in even if the Pod spec happens
+// to equal an older Operator's default.
+func AdoptAffinityPolicy(st *appsv1.StatefulSet) {
+	metav1.SetMetaDataAnnotation(&st.ObjectMeta, AffinityPolicyAnnotation, "2")
+}
+
 func spreadTerm(key, value string, scope map[string]string) corev1.WeightedPodAffinityTerm {
 	return corev1.WeightedPodAffinityTerm{
 		Weight: 20,
@@ -73,10 +83,14 @@ func DisaggregatedAffinity(cluster string, spec *dv1.CommonSpec) *corev1.Affinit
 }
 
 // PreserveLegacySpread keeps a running template stable during upgrades and
-// replica-only changes. Call only when the Operator supplied the first term.
-// A real template edit adopts the current rules in the same rollout.
+// replica-only changes. Never infer ownership from the shape of a user
+// rule once the workload has adopted the current policy.
 func PreserveLegacySpread(desired, live *appsv1.StatefulSet, componentKey string) {
-	if desired.Spec.Selector == nil {
+	if desired.Annotations[AffinityPolicyAnnotation] != "" {
+		return
+	}
+	AdoptAffinityPolicy(desired)
+	if live.Annotations[AffinityPolicyAnnotation] != "" || desired.Spec.Selector == nil {
 		return
 	}
 	component := desired.Spec.Selector.MatchLabels[componentKey]
@@ -110,6 +124,9 @@ func PreserveLegacySpread(desired, live *appsv1.StatefulSet, componentKey string
 	candidate.Spec.UpdateStrategy = live.Spec.UpdateStrategy
 	if StatefulSetDeepEqual(candidate, live, true) {
 		next.PodAntiAffinity = anti
+		// A scale-only write still uses the old template. Mark it only when
+		// a planned change actually replaces the old rules.
+		delete(desired.Annotations, AffinityPolicyAnnotation)
 	}
 }
 

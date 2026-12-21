@@ -76,6 +76,7 @@ func TestLegacySpreadPreservesLabelsAndUserRules(t *testing.T) {
 	}}}}
 	before := user.DeepCopy()
 	old := NewStatefulSet(cluster, nil, v1.Component_Broker)
+	delete(old.Annotations, AffinityPolicyAnnotation)
 	old.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
 	for _, count := range []int32{1, 2} {
 		desired := NewStatefulSet(cluster, nil, v1.Component_Broker)

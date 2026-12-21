@@ -145,18 +145,7 @@ func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.St
 	}
 
 	if ev {
-		// Adopt existing labels on upgrade without rewriting a running Pod template.
-		keys := st.Annotations[resource.ManagedPodLabelKeys]
-		if keys == est.Annotations[resource.ManagedPodLabelKeys] {
-			return nil
-		}
-		updated := est.DeepCopy()
-		if keys == "" {
-			delete(updated.Annotations, resource.ManagedPodLabelKeys)
-		} else {
-			metav1.SetMetaDataAnnotation(&updated.ObjectMeta, resource.ManagedPodLabelKeys, keys)
-		}
-		return k8sclient.Patch(ctx, updated, client.MergeFromWithOptions(&est, client.MergeFromWithOptimisticLock{}))
+		return AdoptStatefulSetMetadata(ctx, k8sclient, st, &est)
 	}
 
 	updated := est.DeepCopy()
@@ -204,6 +193,30 @@ func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.St
 		updated.Annotations[key] = value
 	}
 	return k8sclient.Patch(ctx, updated, client.MergeFromWithOptions(&est, client.MergeFromWithOptimisticLock{}))
+}
+
+// AdoptStatefulSetMetadata records ownership without rewriting an unchanged
+// Pod template, including when user preferences equal the previous defaults.
+func AdoptStatefulSetMetadata(ctx context.Context, c client.Client, desired, live *appv1.StatefulSet) error {
+	var updated *appv1.StatefulSet
+	for _, key := range []string{resource.ManagedPodLabelKeys, resource.AffinityPolicyAnnotation} {
+		value := desired.Annotations[key]
+		if value == live.Annotations[key] {
+			continue
+		}
+		if updated == nil {
+			updated = live.DeepCopy()
+		}
+		if value == "" {
+			delete(updated.Annotations, key)
+		} else {
+			metav1.SetMetaDataAnnotation(&updated.ObjectMeta, key, value)
+		}
+	}
+	if updated == nil {
+		return nil
+	}
+	return c.Patch(ctx, updated, client.MergeFromWithOptions(live, client.MergeFromWithOptimisticLock{}))
 }
 
 func ApplyDorisCluster(ctx context.Context, k8sclient client.Client, dcr *dorisv1.DorisCluster) error {

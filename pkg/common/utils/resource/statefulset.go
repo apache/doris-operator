@@ -130,6 +130,9 @@ func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, compone
 		},
 	}
 
+	if !ptr.Deref(bSpec.EnableDefaultAffinity, true) {
+		AdoptAffinityPolicy(&st)
+	}
 	return st
 }
 

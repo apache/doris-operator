@@ -278,6 +278,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		//	return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
 		//}
 
+		resource.AdoptAffinityPolicy(st)
 		// Apply also records the hash used for later comparisons.
 		if err = k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
 			dcgs.RestrictConditionsEqual(new, est)
@@ -304,9 +305,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		return nil, err
 	}
 
-	if cg.EnableDefaultAffinity == nil || *cg.EnableDefaultAffinity {
-		resource.PreserveLegacySpread(st, &est, dv1.DorisDisaggregatedComputeGroupUniqueId)
-	}
+	resource.PreserveLegacySpread(st, &est, dv1.DorisDisaggregatedComputeGroupUniqueId)
 
 	if !volumeClaimTemplatesEqual(st.Spec.VolumeClaimTemplates, est.Spec.VolumeClaimTemplates) {
 		msg := fmt.Sprintf("compute group %s storage template is immutable after creation; only capacity increases handled by the PVC reconciler are supported; other persistent volume changes require recreating the compute group. Restore the previous storage settings to continue", cg.UniqueId)
