@@ -1201,7 +1201,9 @@ func (dcgs *DisaggregatedComputeGroupsController) statefulSetSpecChanged(st, est
 	dcgs.RestrictConditionsEqual(nst, eSt)
 	normalizeGracefulStatefulSetForCompare(nst)
 	normalizeGracefulStatefulSetForCompare(eSt)
-	return !resource.StatefulsetDeepEqualWithKey(nst, eSt, dv1.DisaggregatedSpecHashValueAnnotation, false)
+	// Scale-down has its own action. Adding replicas alone must not drain
+	// existing Pods. The apply path still compares and writes the count.
+	return !resource.StatefulsetDeepEqualWithKey(nst, eSt, dv1.DisaggregatedSpecHashValueAnnotation, true)
 }
 
 func normalizeGracefulStatefulSetForCompare(st *appv1.StatefulSet) {

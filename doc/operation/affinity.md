@@ -27,3 +27,22 @@ A preempting class can evict lower-priority workloads, including other Doris com
 Priority applies to component Pods. Temporary image-identity probes and CLI preflight Pods keep the namespace's normal scheduling policy. Leave at least 10m CPU and 16Mi memory available on an eligible node for the identity probe when the image UID or GID needs discovery.
 
 The Operator dry-runs Pod admission when a nonempty class changes. If admission rejects the new class, correct or remove the field. During a disaggregated FE rollout, keep the class available until replacements are Ready. If a class disappears before a selected Pod can be recreated, restore the class or correct the field to let that ordinal rejoin.
+
+## Default placement
+
+The Operator prefers separate hosts for replicas of a component in the
+same DorisCluster (weight 20). It matches the component together with the
+existing StatefulSet owner label, which contains the cluster name. For
+example, BE Pods of cluster `east` use `app.doris.ownerreference/name=east-be`.
+This also works with a custom `app.doris.cluster` label. The Operator keeps
+the existing cross-component preferences and user rules.
+
+Compute groups match both the disaggregated cluster name and the group ID.
+FE and MetaService keep their cluster-wide preferences. These are soft
+preferences. Use required anti-affinity if separation is mandatory and
+capacity permits it.
+
+Upgrading the Operator or changing only the replica count preserves the
+previous spread rule. A planned template change, such as an image update,
+adopts the scoped rule. Until then, existing Pods with old preferences
+can still affect the scheduling of Pods from another cluster.

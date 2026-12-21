@@ -32,6 +32,7 @@ import (
 	"github.com/jmoiron/sqlx"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
@@ -737,5 +738,53 @@ func TestComputeGroupRolloutReadFailureRevokesReady(t *testing.T) {
 	got := ddc.Status.ComputeGroupStatuses[0]
 	if got.Phase == dv1.Ready || got.UpdatedReplicas != 0 || ddc.Status.ClusterHealth.CGFullAvailableCount != 0 {
 		t.Fatalf("stale completion after read failure: %+v", got)
+	}
+}
+
+func TestLegacyComputeGroupScalePreservesTemplate(t *testing.T) {
+	for _, graceful := range []bool{false, true} {
+		ctx := context.Background()
+		cluster := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "warehouse", Namespace: "ns", UID: "cluster"}}
+		group := &dv1.ComputeGroup{UniqueId: "batch", CommonSpec: dv1.CommonSpec{Image: "be:old", Replicas: pointer.Int32(2)}}
+		cluster.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{{UniqueId: group.UniqueId}}
+		dc := &DisaggregatedComputeGroupsController{}
+		original := dc.NewStatefulset(cluster, group, nil)
+		original.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
+		dc.K8sclient = fake.NewClientBuilder().WithObjects(original).Build()
+		dc.K8srecorder = record.NewFakeRecorder(10)
+		if graceful {
+			dc.RestConfig = &rest.Config{}
+		}
+		reconcile := func() *appv1.StatefulSet {
+			t.Helper()
+			desired := dc.NewStatefulset(cluster, group, nil)
+			if _, err := dc.reconcileStatefulset(ctx, desired, cluster, group); err != nil {
+				t.Fatal(err)
+			}
+			var result appv1.StatefulSet
+			if err := dc.K8sclient.Get(ctx, client.ObjectKeyFromObject(original), &result); err != nil {
+				t.Fatal(err)
+			}
+			return &result
+		}
+		for _, replicas := range []int32{2, 3, 3} {
+			group.Replicas = pointer.Int32(replicas)
+			actual := reconcile()
+			if *actual.Spec.Replicas != replicas || !equality.Semantic.DeepEqual(actual.Spec.Template, original.Spec.Template) || hasGracefulAction(actual) {
+				t.Fatalf("graceful=%t: scaling to %d must leave the template and drain state untouched", graceful, replicas)
+			}
+		}
+		group.Image = "be:new"
+		desired := dc.NewStatefulset(cluster, group, nil)
+		resource.PreserveLegacySpread(desired, original, dv1.DorisDisaggregatedComputeGroupUniqueId)
+		if !dc.statefulSetSpecChanged(desired, original) {
+			t.Fatal("missed an image change")
+		}
+		dc.RestConfig = nil
+		got := reconcile()
+		sel := got.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector
+		if sel.MatchLabels[dv1.DorisDisaggregatedClusterName] != cluster.Name {
+			t.Fatal("image change must adopt scoped rule")
+		}
 	}
 }

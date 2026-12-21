@@ -183,7 +183,6 @@ func newReadinessExecProbe(command []string) *corev1.Probe {
 func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, componentType v1.ComponentType) corev1.PodTemplateSpec {
 	spec := getBaseSpecFromCluster(dcr, componentType)
 	var volumes []corev1.Volume
-	var dcrAffinity *corev1.Affinity
 	var defaultInitContainers []corev1.Container
 	var SecurityContext *corev1.PodSecurityContext
 	var skipInit bool
@@ -193,19 +192,15 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 	switch componentType {
 	case v1.Component_FE:
 		volumes = newVolumesFromBaseSpec(dcr.Spec.FeSpec.BaseSpec, sharedPaths, config, componentType)
-		dcrAffinity = dcr.Spec.FeSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.FeSpec.BaseSpec.SecurityContext
 	case v1.Component_BE:
 		volumes = newVolumesFromBaseSpec(dcr.Spec.BeSpec.BaseSpec, sharedPaths, config, componentType)
-		dcrAffinity = dcr.Spec.BeSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.BeSpec.BaseSpec.SecurityContext
 		skipInit = dcr.Spec.BeSpec.SkipDefaultSystemInit
 	case v1.Component_CN:
-		dcrAffinity = dcr.Spec.CnSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.CnSpec.BaseSpec.SecurityContext
 		skipInit = dcr.Spec.CnSpec.SkipDefaultSystemInit
 	case v1.Component_Broker:
-		dcrAffinity = dcr.Spec.BrokerSpec.BaseSpec.Affinity
 		SecurityContext = dcr.Spec.BrokerSpec.BaseSpec.SecurityContext
 	default:
 		klog.Errorf("NewPodTemplateSpec dorisClusterName %s, namespace %s componentType %s not supported.", dcr.Name, dcr.Namespace, componentType)
@@ -259,7 +254,6 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 			PriorityClassName:  spec.PriorityClassName,
 			Volumes:            volumes,
 			ServiceAccountName: spec.ServiceAccount,
-			Affinity:           spec.Affinity.DeepCopy(),
 			Tolerations:        spec.Tolerations,
 			HostAliases:        spec.HostAliases,
 			InitContainers:     defaultInitContainers,
@@ -269,7 +263,7 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 
 	builtIn := !skipInit && (componentType == v1.Component_BE || componentType == v1.Component_CN)
 	constructInitContainers(&pts.Spec, builtIn, spec.Image, spec.ImagePullPolicy, spec.SystemInitialization)
-	pts.Spec.Affinity = constructAffinity(dcrAffinity, componentType)
+	pts.Spec.Affinity = clusterAffinity(dcr, componentType, spec.Affinity)
 
 	return pts
 }
@@ -1333,47 +1327,6 @@ func BuildDisaggregatedProbe(container *corev1.Container, cs *dv1.CommonSpec, co
 	if cs.ReadinessProbePolicy != nil {
 		applyReadinessProbePolicy(container.ReadinessProbe, cs.ReadinessProbePolicy.TimeoutSeconds, cs.ReadinessProbePolicy.FailureThreshold, cs.ReadinessProbePolicy.PeriodSeconds)
 	}
-}
-
-func getDefaultAffinity(componentType v1.ComponentType) *corev1.Affinity {
-	// default Affinity rule is :
-	// Pods of the same component should deploy on different hosts with Preferred scheduling.
-	// weight is 20, weight range is 1-100
-	podAffinityTerm := corev1.WeightedPodAffinityTerm{
-		Weight: 20,
-		PodAffinityTerm: corev1.PodAffinityTerm{
-			LabelSelector: &metav1.LabelSelector{
-				MatchExpressions: []metav1.LabelSelectorRequirement{
-					{Key: v1.ComponentLabelKey, Operator: metav1.LabelSelectorOpIn, Values: []string{string(componentType)}},
-				},
-			},
-			TopologyKey: NODE_TOPOLOGYKEY,
-		},
-	}
-	return &corev1.Affinity{
-		PodAntiAffinity: &corev1.PodAntiAffinity{
-			PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{podAffinityTerm},
-		},
-	}
-}
-
-func constructAffinity(dcrAffinity *corev1.Affinity, componentType v1.ComponentType) *corev1.Affinity {
-	affinity := getDefaultAffinity(componentType)
-
-	if dcrAffinity == nil {
-		return affinity
-	}
-
-	dcrPodAntiAffinity := dcrAffinity.PodAntiAffinity
-	if dcrPodAntiAffinity != nil {
-		affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = dcrPodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution
-		affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution, dcrPodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution...)
-	}
-
-	affinity.NodeAffinity = dcrAffinity.NodeAffinity
-	affinity.PodAffinity = dcrAffinity.PodAffinity
-
-	return affinity
 }
 
 // defaultInitScript raises vm.max_map_count to the minimum that the BE startup
