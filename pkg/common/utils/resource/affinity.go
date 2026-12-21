@@ -57,30 +57,24 @@ func withSpread(user *corev1.Affinity, term corev1.WeightedPodAffinityTerm) *cor
 	return result
 }
 
+func clusterTerm(cluster string, target v1.ComponentType, weight int32) corev1.WeightedPodAffinityTerm {
+	return preferredTerm(v1.ComponentLabelKey, string(target), map[string]string{v1.DorisClusterLabelKey: cluster}, weight)
+}
+
+// FEPlacementTerm is used for both BE policies: prefer FE hosts or avoid them.
+func FEPlacementTerm(cluster string) corev1.WeightedPodAffinityTerm {
+	return clusterTerm(cluster, v1.Component_FE, fePlacementWeight)
+}
+
 func ClusterAffinity(cluster *v1.DorisCluster, component v1.ComponentType, user *corev1.Affinity) *corev1.Affinity {
-	term := func(target v1.ComponentType, weight int32) corev1.WeightedPodAffinityTerm {
-		return preferredTerm(v1.ComponentLabelKey, string(target), map[string]string{v1.DorisClusterLabelKey: cluster.Name}, weight)
-	}
-	result := withSpread(user, term(component, spreadWeight))
-	var attract corev1.WeightedPodAffinityTerm
-	switch {
-	case component == v1.Component_BE:
-		if !cluster.Spec.BeSpec.EnableFeAffinity {
-			anti := result.PodAntiAffinity
-			anti.PreferredDuringSchedulingIgnoredDuringExecution = append(anti.PreferredDuringSchedulingIgnoredDuringExecution, term(v1.Component_FE, fePlacementWeight))
-			return result
+	result := withSpread(user, clusterTerm(cluster.Name, component, spreadWeight))
+	if component == v1.Component_Broker && cluster.Spec.BrokerSpec.KickOffAffinityBe {
+		if result.PodAffinity == nil {
+			result.PodAffinity = &corev1.PodAffinity{}
 		}
-		attract = term(v1.Component_FE, fePlacementWeight)
-	case component == v1.Component_Broker && cluster.Spec.BrokerSpec.KickOffAffinityBe:
-		attract = term(v1.Component_BE, spreadWeight)
-	default:
-		return result
+		pos := result.PodAffinity
+		pos.PreferredDuringSchedulingIgnoredDuringExecution = append(pos.PreferredDuringSchedulingIgnoredDuringExecution, clusterTerm(cluster.Name, v1.Component_BE, spreadWeight))
 	}
-	if result.PodAffinity == nil {
-		result.PodAffinity = &corev1.PodAffinity{}
-	}
-	pos := result.PodAffinity
-	pos.PreferredDuringSchedulingIgnoredDuringExecution = append(pos.PreferredDuringSchedulingIgnoredDuringExecution, attract)
 	return result
 }
 

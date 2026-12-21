@@ -59,16 +59,12 @@ func TestClusterScopedPlacement(t *testing.T) {
 			t.Fatalf("weight %d", term.Weight)
 		}
 	}
-	a := NewPodTemplateSpec(cluster, nil, "be").Spec.Affinity
-	avoid := a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[1]
+	avoid := FEPlacementTerm(cluster.Name)
 	if avoid.Weight >= 20 {
 		t.Fatal("avoid FE must not override BE spread")
 	}
 	checkPlacement(t, avoid, pod(cluster, "fe"), pod(other, "fe"), pod(cluster, "be"))
-	cluster.Spec.BeSpec.EnableFeAffinity = true
-	a = NewPodTemplateSpec(cluster, nil, "be").Spec.Affinity
-	checkPlacement(t, a.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0], pod(cluster, "fe"), pod(other, "fe"), pod(cluster, "be"))
-	a = NewPodTemplateSpec(cluster, nil, "broker").Spec.Affinity
+	a := NewPodTemplateSpec(cluster, nil, "broker").Spec.Affinity
 	checkPlacement(t, a.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0], pod(cluster, "be"), pod(other, "be"), pod(cluster, "fe"))
 	group := func(name, id string) labels.Set {
 		return labels.Set{dv1.DorisDisaggregatedClusterName: name, dv1.DorisDisaggregatedComputeGroupUniqueId: id}
@@ -85,6 +81,8 @@ func TestPreserveOnlyLegacyPlacement(t *testing.T) {
 	st := &apps.StatefulSet{}
 	st.Spec.Replicas = ptr.To(int32(1))
 	st.Spec.Template = NewPodTemplateSpec(cluster, nil, "be")
+	terms := st.Spec.Template.Spec.Affinity.PodAntiAffinity
+	terms.PreferredDuringSchedulingIgnoredDuringExecution = append(terms.PreferredDuringSchedulingIgnoredDuringExecution, FEPlacementTerm(cluster.Name))
 	if !reflect.DeepEqual(before, user) {
 		t.Fatal("custom affinity mutated")
 	}

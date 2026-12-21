@@ -18,6 +18,7 @@ package be
 
 import (
 	"encoding/json"
+	"reflect"
 	"testing"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
@@ -115,5 +116,29 @@ func Test_buildBEPodTemplateSpecWithFEAffinity(t *testing.T) {
 	be := &Controller{}
 	if _, err := be.buildBEPodTemplateSpec(dcr, map[string]interface{}{}); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestBEPlacementPolicies(t *testing.T) {
+	dcr := &v1.DorisCluster{}
+	dcr.Name = "a"
+	dcr.Spec.BeSpec = &v1.BeSpec{}
+	be := &Controller{}
+	for _, preferFE := range []bool{true, false} {
+		dcr.Spec.BeSpec.EnableFeAffinity = preferFE
+		spec, err := be.buildBEPodTemplateSpec(dcr, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		a := spec.Spec.Affinity
+		anti := a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+		expected := resource.FEPlacementTerm(dcr.Name)
+		if preferFE {
+			if len(anti) != 1 || a.PodAffinity == nil || !reflect.DeepEqual(a.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0], expected) {
+				t.Fatal(a)
+			}
+		} else if len(anti) != 2 || a.PodAffinity != nil || !reflect.DeepEqual(anti[1], expected) {
+			t.Fatal(a)
+		}
 	}
 }

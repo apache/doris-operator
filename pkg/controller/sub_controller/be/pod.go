@@ -29,6 +29,7 @@ import (
 
 func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_BE)
+	addFEPlacement(&podTemplateSpec, dcr.Spec.BeSpec.EnableFeAffinity)
 
 	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
 		return corev1.PodTemplateSpec{}, err
@@ -43,6 +44,21 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 
 	podTemplateSpec.Spec.Containers = containers
 	return podTemplateSpec, nil
+}
+
+// NewPodTemplateSpec installs the same-component spread rule first.
+func addFEPlacement(tplSpec *corev1.PodTemplateSpec, preferFE bool) {
+	pst := resource.FEPlacementTerm(tplSpec.Labels[v1.DorisClusterLabelKey])
+	if !preferFE {
+		anti := tplSpec.Spec.Affinity.PodAntiAffinity
+		anti.PreferredDuringSchedulingIgnoredDuringExecution = append(anti.PreferredDuringSchedulingIgnoredDuringExecution, pst)
+		return
+	}
+	if tplSpec.Spec.Affinity.PodAffinity == nil {
+		tplSpec.Spec.Affinity.PodAffinity = &corev1.PodAffinity{}
+	}
+	tplSpec.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(tplSpec.Spec.Affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution,
+		pst)
 }
 
 func (be *Controller) beContainer(dcr *v1.DorisCluster) corev1.Container {
