@@ -19,6 +19,7 @@ package fe
 import (
 	"context"
 	"testing"
+	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -216,5 +217,70 @@ func TestSyncRejectsIPModeForNewCluster(t *testing.T) {
 	}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: v1.GenerateExternalServiceName(cluster, v1.Component_FE)}, &corev1.Service{}); err != nil {
 		t.Fatalf("FE Service missing: %v", err)
+	}
+}
+
+func TestFERestartOnRenderedTemplate(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		ctx := context.Background()
+		cluster := rootTestCluster()
+		cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass = ""
+		cluster.Spec.EnableRestartWhenConfigChange = !manual
+		cluster.Spec.FeSpec.ConfigMapInfo.ConfigMapName = "fe-config"
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: "fe-config"}, Data: map[string]string{"fe.conf": "enable_fqdn_mode=true\nsys_log_level=INFO\n"}}
+		fc, c := newFeController(t, cm)
+		key := client.ObjectKey{Name: "test-fe", Namespace: cluster.Namespace}
+		reconcile := func() *appv1.StatefulSet {
+			t.Helper()
+			current := cluster.DeepCopy()
+			if err := fc.Sync(ctx, current, nil); err != nil {
+				t.Fatal(err)
+			}
+			if current.Spec.FeSpec.Annotations != nil {
+				t.Fatal("restart mutated feSpec.annotations")
+			}
+			cluster.Status = current.Status
+			var st appv1.StatefulSet
+			if err := c.Get(ctx, key, &st); err != nil {
+				t.Fatal(err)
+			}
+			return &st
+		}
+		st := reconcile()
+		initial := st.Spec.Template.Annotations[sc.CoreConfigHashAnnotation]
+		st.Status = appv1.StatefulSetStatus{ObservedGeneration: st.Generation, CurrentRevision: "r1", UpdateRevision: "r1", ReadyReplicas: 1, UpdatedReplicas: 1}
+		if err := c.Status().Update(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+		cluster.Status.FEStatus.ComponentCondition.Phase = v1.Available
+		if manual {
+			if initial != "" {
+				t.Fatal("opted out but saw hash")
+			}
+			cluster.Annotations = map[string]string{v1.FERestartAt: time.Now().Format(time.RFC3339)}
+		} else {
+			if initial == "" {
+				t.Fatal("missing initial hash")
+			}
+			cm.Data["fe.conf"] += "\n# comment\n"
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			if reconcile().Spec.Template.Annotations[sc.CoreConfigHashAnnotation] != initial {
+				t.Fatal("comment changed digest")
+			}
+			cm.Data["fe.conf"] = "enable_fqdn_mode=true\nsys_log_level=WARN\n"
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+		}
+		last := reconcile().Spec.Template.Annotations
+		if manual {
+			if last[v1.FERestartAt] != cluster.Annotations[v1.FERestartAt] || last[sc.CoreConfigHashAnnotation] != "" {
+				t.Fatalf("manual restart missing: %v", last)
+			}
+		} else if last[sc.CoreConfigHashAnnotation] == initial || last[sc.CoreConfigHashAnnotation] == "" || last[v1.FERestartAt] != "" {
+			t.Fatalf("config change did not update the rendered FE template: %v", last)
+		}
 	}
 }

@@ -33,7 +33,7 @@ func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 	}
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
-	cnContainer := cn.cnContainer(dcr)
+	cnContainer := cn.cnContainer(dcr, config)
 	containers = append(containers, cnContainer)
 
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.CnSpec.ContainerSecurityContext)
@@ -41,8 +41,7 @@ func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 	return podTemplateSpec, nil
 }
 
-func (cn *Controller) cnContainer(dcr *v1.DorisCluster) corev1.Container {
-	cnConfig, _ := cn.GetConfig(context.Background(), &dcr.Spec.CnSpec.ConfigMapInfo, dcr.Namespace)
+func (cn *Controller) cnContainer(dcr *v1.DorisCluster, cnConfig map[string]interface{}) corev1.Container {
 	container := resource.NewBaseMainContainer(dcr, cnConfig, v1.Component_CN)
 	address, port := v1.GetConfigFEAddrForAccess(dcr, v1.Component_CN)
 	// if address is empty

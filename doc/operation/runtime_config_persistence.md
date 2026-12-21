@@ -137,3 +137,31 @@ Keep local backups until validation is complete.
 Persistence closes the loss of mutable configuration during Pod replacement.
 A new cloud BE still needs its first FE heartbeat. Kernel query admission and FE
 scheduling must independently prevent queries before required initialization.
+
+## Roll out changes to startup configuration
+
+Set `spec.enableRestartWhenConfigChange: true` in a DorisCluster, or
+`dorisCluster.enableRestartWhenConfigChange: true` in the doris Helm chart.
+This option defaults to false. The Operator watches the core ConfigMaps for
+FE (`fe.conf`), BE and CN (`be.conf`). It compares parsed settings, so a change
+to a comment, an unrelated file or ConfigMap metadata alone does not restart
+the component. Broker and additional mounted files are outside this option.
+
+The Operator puts the digest of the startup settings in the Pod template
+annotation `doris.apache.org/core-config-hash`. A manual restart still uses
+the component's `restartedAt` timestamp. Existing workloads without the
+digest keep their templates until a configuration change requires an update.
+The first observation of a legacy workload with no stored hash sets a baseline.
+
+If another edit arrives while the StatefulSet is rolling, the Reconciled
+condition reports `WaitConfigRollout`. When the current revision is ready,
+the Operator reads the latest settings again. The component status hash
+identifies the submitted configuration. Check the StatefulSet rollout and
+the effective settings in Doris as well. Runtime overrides on disk survive
+a restart, and a mounted ConfigMap may change while a Pod is starting.
+
+If a bad startup configuration prevents a Pod from becoming Ready, correct
+the ConfigMap and check the failing Pod's logs. A Pod that already copied
+the bad file may require replacement to repeat startup preparation. Keep
+enough healthy voting FE replicas during maintenance. This option does
+not change replica balancing or repair settings.

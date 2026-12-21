@@ -113,7 +113,7 @@ func TestObserverScaleDownRequiresConfiguredSecret(t *testing.T) {
 	fc, _ := newFeController(t, st)
 	for _, legacy := range []*dorisv1.AdminUser{nil, {Name: "legacy", Password: "legacy-password"}} {
 		cluster.Spec.AdminUser = legacy
-		err := fc.prepareStatefulsetApply(context.Background(), cluster, dorisv1.ComponentStatus{})
+		err := fc.prepareStatefulsetApply(context.Background(), cluster)
 		if !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "test/management") || strings.Contains(err.Error(), "legacy-password") {
 			t.Fatalf("expected the missing management Secret to stop scale-down, got %v", err)
 		}
