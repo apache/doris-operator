@@ -27,3 +27,23 @@ A preempting class can evict lower-priority workloads, including other Doris com
 Priority applies to component Pods. Temporary image-identity probes and CLI preflight Pods keep the namespace's normal scheduling policy. Leave at least 10m CPU and 16Mi memory available on an eligible node for the identity probe when the image UID or GID needs discovery.
 
 The Operator dry-runs Pod admission when a nonempty class changes. If admission rejects the new class, correct or remove the field. During a disaggregated FE rollout, keep the class available until replacements are Ready. If a class disappears before a selected Pod can be recreated, restore the class or correct the field to let that ordinal rejoin.
+
+## Default placement
+
+The Operator prefers separate hosts for replicas of the same component in
+one DorisCluster (weight 20). It matches both `app.doris.cluster` and
+`app.kubernetes.io/component`. The Operator sets these identity labels even
+if a component supplies conflicting Pod labels. BE Pods also prefer to avoid
+FE Pods of this cluster (weight 15). Set `beSpec.enableFeAffinity: true` to
+prefer placing them together instead. The optional Broker preference for
+BE also targets only this cluster.
+
+In a DorisDisaggregatedCluster, compute groups match both cluster and group
+name. FE and MetaService keep their existing cluster-wide preference.
+These preferences add to user rules and do not guarantee separate hosts.
+Use required Pod anti-affinity when separation is mandatory and capacity
+allows it.
+
+An Operator upgrade preserves an otherwise unchanged legacy template.
+The next Pod template change, such as a planned image update, adopts
+the new preferences. Changing the replica count alone keeps the old rules.

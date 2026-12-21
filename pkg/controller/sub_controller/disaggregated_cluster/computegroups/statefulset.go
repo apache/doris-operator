@@ -141,7 +141,7 @@ func (dcgs *DisaggregatedComputeGroupsController) newPodTemplateSpec(ddc *dv1.Do
 	//add last supplementary spec. if add new config in ddc spec and the config need add in pod, use the follow function to add.
 	dcgs.DisaggregatedSubDefaultController.AddClusterSpecForPodTemplate(dv1.DisaggregatedBE, cvs, &ddc.Spec, &pts)
 	cgUniqueId := selector[dv1.DorisDisaggregatedComputeGroupUniqueId]
-	pts.Spec.Affinity = dcgs.ConstructDefaultAffinity(dv1.DorisDisaggregatedComputeGroupUniqueId, cgUniqueId, pts.Spec.Affinity)
+	pts.Spec.Affinity = resource.ComputeGroupAffinity(ddc.Name, cgUniqueId, pts.Spec.Affinity)
 
 	return pts, err
 }

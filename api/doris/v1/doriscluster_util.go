@@ -240,47 +240,21 @@ func brokerStatefulSetLabels(dcr *DorisCluster) metadata.Labels {
 }
 
 func GetPodLabels(dcr *DorisCluster, componentType ComponentType) metadata.Labels {
+	var custom metadata.Labels
 	switch componentType {
 	case Component_FE:
-		return getFEPodLabels(dcr)
+		custom = dcr.Spec.FeSpec.PodLabels
 	case Component_BE:
-		return getBEPodLabels(dcr)
+		custom = dcr.Spec.BeSpec.PodLabels
 	case Component_CN:
-		return getCNPodLabels(dcr)
+		custom = dcr.Spec.CnSpec.PodLabels
 	case Component_Broker:
-		return getBrokerPodLabels(dcr)
+		custom = dcr.Spec.BrokerSpec.PodLabels
 	default:
-		klog.Infof("GetPodLabels the componentType %s is not supported.", componentType)
 		return metadata.Labels{}
 	}
-}
-
-func getFEPodLabels(dcr *DorisCluster) metadata.Labels {
-	labels := feStatefulSetSelector(dcr)
-	labels.AddLabel(getDefaultLabels(dcr))
-	labels.AddLabel(dcr.Spec.FeSpec.PodLabels)
-	return labels
-}
-
-func getBEPodLabels(dcr *DorisCluster) metadata.Labels {
-	labels := beStatefulSetSelector(dcr)
-	labels.AddLabel(getDefaultLabels(dcr))
-	labels.AddLabel(dcr.Spec.BeSpec.PodLabels)
-	return labels
-}
-
-func getCNPodLabels(dcr *DorisCluster) metadata.Labels {
-	labels := cnStatefulSetSelector(dcr)
-	labels.AddLabel(getDefaultLabels(dcr))
-	labels.AddLabel(dcr.Spec.CnSpec.PodLabels)
-	return labels
-}
-
-func getBrokerPodLabels(dcr *DorisCluster) metadata.Labels {
-	labels := brokerStatefulSetSelector(dcr)
-	labels.AddLabel(getDefaultLabels(dcr))
-	labels.AddLabel(dcr.Spec.BrokerSpec.PodLabels)
-	return labels
+	// Pod watches, scheduling and workload selectors rely on these identities.
+	return metadata.NewLabels(custom, getDefaultLabels(dcr), GenerateStatefulSetSelector(dcr, componentType))
 }
 
 func getDefaultLabels(dcr *DorisCluster) metadata.Labels {
