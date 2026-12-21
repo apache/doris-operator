@@ -616,3 +616,22 @@ func TestRestoreOnDeleteWhileRolling(t *testing.T) {
 		t.Fatalf("lost selected Pod %+v", a)
 	}
 }
+
+func TestRolloutPreservesLoginFailure(t *testing.T) {
+	for _, tc := range []struct {
+		cause  error
+		reason string
+		wait   bool
+	}{
+		{condition.Block(condition.ReasonManagementLoginFailed, errors.New("login rejected (1045)")), condition.ReasonManagementLoginFailed, false},
+		{errors.New("timeout"), condition.ReasonWaitFERollout, true},
+	} {
+		f := newRollout(t, 3, 1)
+		f.sqlErr = tc.cause
+		_, err := f.c.reconcileStatefulset(context.Background(), f.desired.DeepCopy(), f.ddc)
+		held, ok := condition.From(err)
+		if !ok || held.Reason != tc.reason || held.Waiting != tc.wait || len(f.deleted) > 0 || f.queries != 1 {
+			t.Fatalf("unexpected rollout result %v, deletions %v", err, f.deleted)
+		}
+	}
+}

@@ -96,6 +96,12 @@ func checkFrontendIPMode(s ipModeSetting, c ipModeCluster) (string, error) {
 	}
 	if err != nil {
 		klog.Infof("%s: cannot read how the frontends are registered to check IP mode: %s", c.name, err.Error())
+		if held, ok := condition.From(err); ok && held.Reason == condition.ReasonManagementLoginFailed {
+			if !s.explicit {
+				return "", err
+			}
+			return fmt.Sprintf("%s. FE rejected the management login (MySQL 1045), so the Operator cannot verify the current registration mode. %s", s.text, ipModeDeprecation), nil
+		}
 		if !s.explicit {
 			return "", condition.Block(condition.ReasonFQDNModeRequired, fmt.Errorf(
 				"%s, so FE would run in IP mode, and the Operator cannot check how the frontends of this cluster are registered (see the Operator log). Set enable_fqdn_mode = true in that fe.conf, or, if the cluster runs in IP mode on purpose, for example with static Pod IPs, set enable_fqdn_mode = false",
@@ -275,20 +281,6 @@ func (d *SubDefaultController) readFrontends(ctx context.Context, dcr *dorisv1.D
 	}
 	defer db.Close()
 	return db.ShowFrontends()
-}
-
-// ManagementCredentials returns the user and password that the Operator uses
-// to manage the nodes of a DorisCluster.
-func ManagementCredentials(ctx context.Context, c client.Client, dcr *dorisv1.DorisCluster) (string, string, error) {
-	if dcr.Spec.AuthSecretProviderClass != "" {
-		return resource.ReadManagementCSI(dcr)
-	}
-	secret, err := k8s.GetManagementSecret(ctx, c, dcr.Namespace, dcr.Spec.AuthSecret)
-	if err != nil {
-		return "", "", err
-	}
-	user, password := dorisv1.GetClusterSecret(dcr, secret)
-	return user, password, nil
 }
 
 // CheckDisaggregatedFEAddressMode is CheckFEAddressMode for the FE of a

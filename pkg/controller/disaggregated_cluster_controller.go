@@ -30,7 +30,6 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
-	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
@@ -249,11 +248,8 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 	if err != nil {
 		return ctrl.Result{}, err
 	}
-	// Require the administrator's binding before rolling out node credentials.
-	if ddc.Spec.AuthSecretProviderClass != "" {
-		if _, _, err := resource.ReadManagementCSI(&ddc); err != nil {
-			return dc.stop(ctx, &ddc, []componentResult{{err: err}})
-		}
+	if err := sc.CheckManagementSource(ctx, dc.Client, dc.Recorder, &ddc); err != nil {
+		return dc.stop(ctx, &ddc, []componentResult{{err: err}})
 	}
 
 	if err := feheap.EnsurePolicy(ctx, dc.Client, &ddc); err != nil {

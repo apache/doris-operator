@@ -30,6 +30,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -117,16 +118,7 @@ func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, retiring boo
 	if !resource.IsComputationNode(config) {
 		return nil, nil, errors.New("cnSpec requires be_node_role=computation")
 	}
-	var user, password string
-	if dcr.Spec.AuthSecretProviderClass != "" {
-		user, password, err = resource.ReadManagementCSI(dcr)
-	} else {
-		var secret *core.Secret
-		secret, err = k8s.GetManagementSecret(ctx, p.Client, dcr.Namespace, dcr.Spec.AuthSecret)
-		if err == nil {
-			user, password = v1.GetClusterSecret(dcr, secret)
-		}
-	}
+	user, password, err := sc.ManagementCredentials(ctx, p.Client, dcr)
 	if err != nil {
 		return nil, nil, err
 	}

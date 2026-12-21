@@ -28,8 +28,8 @@ import (
 	"slices"
 	"time"
 
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/go-sql-driver/mysql"
-	_ "github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
@@ -114,10 +114,19 @@ func NewDorisSqlDB(cfg DBConfig, tlsConfig *TLSConfig, secret *corev1.Secret) (*
 
 	if err = db.Ping(); err != nil {
 		db.Close()
-		klog.Errorf("NewDorisSqlDB sqlx.Open.Ping failed ping doris sql client connection, err: %s \n", err.Error())
-		return nil, err
+		return nil, managementLoginError(err)
 	}
 	return &DB{db}, nil
+}
+
+// A server's access-denied message can include the login name and source host.
+// Classify only the handshake failure, not privilege errors from subsequent SQL.
+func managementLoginError(err error) error {
+	var denied *mysql.MySQLError
+	if errors.As(err, &denied) && denied.Number == 1045 {
+		return condition.Block(condition.ReasonManagementLoginFailed, errors.New("FE rejected the management login (MySQL 1045). Check the configured account and password against the running database"))
+	}
+	return err
 }
 
 func NewDorisMasterSqlDB(dbConf DBConfig, tlsConfig *TLSConfig, secret *corev1.Secret) (*DB, error) {

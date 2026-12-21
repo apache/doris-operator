@@ -354,14 +354,23 @@ func getFeAddrForBroker(dcr *DorisCluster) (string, int) {
 	return getFEAccessAddrForFEADD(dcr)
 }
 
-// GetClusterSecret get the cluster's adminuser and password through the cluster management account and password configuration in crd
-func GetClusterSecret(dcr *DorisCluster, secret *corev1.Secret) (adminUserName, password string) {
-	if secret != nil && secret.Data != nil {
-		return string(secret.Data["username"]), string(secret.Data["password"])
+// GetClusterSecret returns the login used by the node entrypoint. A mounted
+// Secret overrides the inline fields. Only a missing username defaults to root.
+func GetClusterSecret(dcr *DorisCluster, secret *corev1.Secret) (string, string) {
+	return ManagementLogin(dcr.Spec.AdminUser, secret)
+}
+
+// ManagementLogin resolves a validated Secret or the legacy inline login for both cluster types.
+func ManagementLogin(admin *AdminUser, secret *corev1.Secret) (string, string) {
+	if secret != nil {
+		user, found := secret.Data[corev1.BasicAuthUsernameKey]
+		if !found {
+			return "root", string(secret.Data[corev1.BasicAuthPasswordKey])
+		}
+		return string(user), string(secret.Data[corev1.BasicAuthPasswordKey])
 	}
-	// AdminUser was deprecated since 1.4.1
-	if dcr.Spec.AdminUser != nil {
-		return dcr.Spec.AdminUser.Name, dcr.Spec.AdminUser.Password
+	if admin != nil {
+		return admin.Name, admin.Password
 	}
 	return "root", ""
 }
