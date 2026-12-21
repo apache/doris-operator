@@ -25,10 +25,13 @@ import (
 	"net"
 	"regexp"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/DATA-DOG/go-sqlmock"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/go-sql-driver/mysql"
 	"github.com/jmoiron/sqlx"
 )
 
@@ -345,5 +348,18 @@ func TestMasterDiscoveryRejectsElections(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestManagementLoginError(t *testing.T) {
+	denied := fmt.Errorf("connect: %w", &mysql.MySQLError{Number: 1045, Message: "rejected private-username"})
+	err := managementLoginError(denied)
+	block, ok := condition.From(err)
+	if !ok || block.Waiting || block.Reason != condition.ReasonManagementLoginFailed || strings.Contains(err.Error(), "private-username") || !strings.Contains(err.Error(), "1045") {
+		t.Fatal("expected a sanitized login failure")
+	}
+	network := &mysql.MySQLError{Number: 2003}
+	if managementLoginError(network) != network {
+		t.Fatal("connection error was misclassified")
 	}
 }

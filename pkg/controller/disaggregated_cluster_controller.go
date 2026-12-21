@@ -256,6 +256,8 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		}
 	}
 
+	sc.WarnManagementConflicts(dc.Recorder, &ddc)
+
 	if err := feheap.EnsurePolicy(ctx, dc.Client, &ddc); err != nil {
 		return dc.stop(ctx, &ddc, []componentResult{{err: err}})
 	}

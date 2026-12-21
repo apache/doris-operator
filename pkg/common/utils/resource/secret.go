@@ -17,15 +17,11 @@
 
 package resource
 
-import corev1 "k8s.io/api/core/v1"
+import (
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	corev1 "k8s.io/api/core/v1"
+)
 
-func GetDorisLoginInformation(secret *corev1.Secret) (adminUserName, password string) {
-	adminUserName = "root"
-	if secret != nil && secret.Data != nil {
-		if _, ok := secret.Data["username"]; ok {
-			adminUserName = string(secret.Data["username"])
-		}
-		password = string(secret.Data["password"])
-	}
-	return adminUserName, password
+func GetDorisLoginInformation(secret *corev1.Secret) (string, string) {
+	return dorisv1.ManagementLogin(nil, secret)
 }

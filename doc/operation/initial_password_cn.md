@@ -2,6 +2,8 @@
 Doris 节点的管理需要通过用户名、密码以 mysql 协议连接活着的 fe 节点进行操作。Doris 实现[类似 RBAC 的权限管理机制](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization?_highlight=rbac#doris-%E5%86%85%E7%BD%AE%E7%9A%84%E9%89%B4%E6%9D%83%E6%96%B9%E6%A1%88)，节点的管理需要用户拥有 [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) 权限。Doris Operator 默认使用拥有所有权限的 root 用户无密码模式对 DorisCluster 资源配置的集群进行部署和管理。 root 用户添加密码后，需要在 DorisCluster 资源中显示配置拥有 Node_Priv 权限的用户名和密码，以便 Doris Operator 对集群进行自动化管理操作。   
 管理凭据可以使用 Secrets Store CSI、Kubernetes Secret（`spec.authSecret`）或已弃用的 `spec.adminUser`。请只选择一种方式。root 初始密码单独配置。
 
+两种集群的 authSecret 都必须包含 password 键。省略 username 时默认使用 root，专用管理账号请显式填写两个键。若出现 ManagementCredentialConflict 事件，请移除重复的 USER 或 PASSWD 环境变量，并只保留一个管理凭据来源。已有的混合配置仍可使用。Operator 执行管理 SQL 时被 FE 拒绝登录，可能显示 ManagementLoginFailed（MySQL 1045）。请确认该账号能登录现有集群。更新凭据引用不会更改数据库密码。
+
 ## 通过 Secrets Store CSI 提供管理凭据
 
 `DorisCluster` 和 `DorisDisaggregatedCluster` 均可让节点与 Operator 分别只读挂载外部凭据，无需同步到 Kubernetes Secret。请先升级 CRD 和 Operator，安装 [Secrets Store CSI Driver](https://secrets-store-csi-driver.sigs.k8s.io/getting-started/usage) 和对应的 Provider。

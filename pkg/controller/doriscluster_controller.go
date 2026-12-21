@@ -156,6 +156,8 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		}
 	}
 
+	sub_controller.WarnManagementConflicts(r.Recorder, dcr)
+
 	if err := feheap.EnsurePolicy(ctx, r.Client, dcr); err != nil {
 		return r.stop(ctx, dcr, []componentResult{{err: err}})
 	}

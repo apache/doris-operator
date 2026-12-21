@@ -277,20 +277,6 @@ func (d *SubDefaultController) readFrontends(ctx context.Context, dcr *dorisv1.D
 	return db.ShowFrontends()
 }
 
-// ManagementCredentials returns the user and password that the Operator uses
-// to manage the nodes of a DorisCluster.
-func ManagementCredentials(ctx context.Context, c client.Client, dcr *dorisv1.DorisCluster) (string, string, error) {
-	if dcr.Spec.AuthSecretProviderClass != "" {
-		return resource.ReadManagementCSI(dcr)
-	}
-	secret, err := k8s.GetManagementSecret(ctx, c, dcr.Namespace, dcr.Spec.AuthSecret)
-	if err != nil {
-		return "", "", err
-	}
-	user, password := dorisv1.GetClusterSecret(dcr, secret)
-	return user, password, nil
-}
-
 // CheckDisaggregatedFEAddressMode is CheckFEAddressMode for the FE of a
 // DorisDisaggregatedCluster, whose image starts in IP mode only when fe.conf
 // sets enable_fqdn_mode = false. configMap names the ConfigMap with that
