@@ -40,7 +40,8 @@ const (
 	// applying the requested templates and replica counts.
 	RolloutComplete = "RolloutComplete"
 	// VolumePermissionMigration is True while a PVC permission migration is
-	// in progress, and False after the last one ends.
+	// in progress, and False once every claim at the current ordinals is
+	// verified or after the last migration ends.
 	VolumePermissionMigration = "VolumePermissionMigration"
 )
 
@@ -91,7 +92,12 @@ const (
 	// waits for something that does not resolve by itself, such as an image
 	// pull failure.
 	ReasonMigrationPodWaiting = "PodWaiting"
-	ReasonMigrationIdle       = "Idle"
+	// ReasonMigrationVerified means that each claim at the current ordinals of
+	// every migrating component is verified and no Pod waits. The attempt
+	// keeps its repair initializer in the template until the next image
+	// change, but the migration no longer holds back replica changes.
+	ReasonMigrationVerified = "Verified"
+	ReasonMigrationIdle     = "Idle"
 )
 
 // MaxMessageLength bounds a condition message.

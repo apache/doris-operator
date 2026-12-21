@@ -19,6 +19,8 @@ package preflight
 
 import (
 	"fmt"
+	"sort"
+	"strings"
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dd "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -28,6 +30,36 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/discovery"
 )
+
+// missingAPIs lists every required API resource that the server does not
+// serve, in a fixed order, so one run shows all of them.
+func missingAPIs(d discovery.ServerResourcesInterface, required map[string][]string) []string {
+	gvs := make([]string, 0, len(required))
+	for gv := range required {
+		gvs = append(gvs, gv)
+	}
+	sort.Strings(gvs)
+	var missing []string
+	for _, gv := range gvs {
+		list, err := d.ServerResourcesForGroupVersion(gv)
+		if err != nil {
+			missing = append(missing, fmt.Sprintf("%s (discovery: %v)", gv, err))
+			continue
+		}
+		available := map[string]bool{}
+		for _, v := range list.APIResources {
+			available[v.Name] = true
+		}
+		names := append([]string(nil), required[gv]...)
+		sort.Strings(names)
+		for i, name := range names {
+			if !available[name] && (i == 0 || names[i-1] != name) {
+				missing = append(missing, gv+"/"+name)
+			}
+		}
+	}
+	return missing
+}
 
 func (r *report) checkElasticity(obj *unstructured.Unstructured, d discovery.ServerResourcesInterface) {
 	check := func(key string, p *api.Policy, legacy bool) {
@@ -59,22 +91,9 @@ func (r *report) checkElasticity(obj *unstructured.Unstructured, d discovery.Ser
 		if p.Warmup != nil && p.Warmup.VerifyPerformance {
 			required["external.metrics.k8s.io/v1beta1"] = append(required["external.metrics.k8s.io/v1beta1"], "doris_compute_group_performance_verified")
 		}
-		for gv, names := range required {
-			list, err := d.ServerResourcesForGroupVersion(gv)
-			if err != nil {
-				r.add(blocked, field, "discover %s: %v", gv, err)
-				return
-			}
-			available := map[string]bool{}
-			for _, v := range list.APIResources {
-				available[v.Name] = true
-			}
-			for _, name := range names {
-				if !available[name] {
-					r.add(blocked, field, "missing API resource %s/%s", gv, name)
-					return
-				}
-			}
+		if missing := missingAPIs(d, required); len(missing) > 0 {
+			r.add(blocked, field, "missing APIs: %s", strings.Join(missing, "; "))
+			return
 		}
 		r.add(passed, field, "policy and scale APIs available. Membership and live samples are checked by the controller")
 	}

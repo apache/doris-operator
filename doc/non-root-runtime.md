@@ -57,23 +57,24 @@ the Pod template may still replace Pods.
 
 Use immutable tags or digests. For images without a fully specified runtime
 UID/GID, the Operator runs a short image-identity Pod, using the workload's pull
-secrets, service account name, node selector and tolerations. It executes `id`,
-mounts no data or API token, drops all capabilities, and stores the numeric user
-in its termination message. A probe Pod is named after the CR generation and
-its probe settings, and is reused while they stay the same. The Operator
-deletes the probe Pods of earlier CR generations, such as a probe that could
-not pull its image or could not be scheduled before the CR was corrected.
-Garbage collection removes the others when the CR is deleted. The Operator
-service account needs `create` and `delete` on Pods in addition to its existing
-read permissions, and `create` and `patch` on Events to record migration and
-helper events in the cluster namespace. For
-an upgrade, the previous identity comes from the recorded runtime user,
-explicit settings, or a probe of the image digest observed on existing Pods.
-A root-to-non-root migration that probes the target image keeps the resolved
-digest for the rollout and its retries. Images scheduled on multiple
-architectures must use the same UID/GID on each platform. Set an image index
-digest or configure both numeric IDs for those workloads because the kubelet
-may report a digest specific to the probe node's architecture.
+secrets, service account name, node selector, tolerations and node affinity. It
+executes `id`, mounts no data or API token, drops all capabilities, and stores
+the numeric user in its termination message. A probe Pod is named after the CR
+generation and its probe settings, and is reused while they stay the same. A new
+CR generation, such as a scale-out step of a pool, can therefore wait for a new
+probe Pod before the Operator changes the workload. The Operator deletes the
+probe Pods of earlier CR generations, such as a probe that could not pull its
+image or could not be scheduled before the CR was corrected. Garbage collection
+removes the others when the CR is deleted. The Operator service account needs
+`create` and `delete` on Pods in addition to its existing read permissions, and
+`create` and `patch` on Events to record migration and helper events in the
+cluster namespace. For an upgrade, the previous identity comes from the recorded
+runtime user, explicit settings, or a probe of the image digest observed on
+existing Pods. A root-to-non-root migration that probes the target image keeps
+the resolved digest for the rollout and its retries. Images scheduled on
+multiple architectures must use the same UID/GID on each platform. Set an image
+index digest or configure both numeric IDs for those workloads because the
+kubelet may report a digest specific to the probe node's architecture.
 
 In namespaces enforcing Restricted Pod Security, configure numeric UID/GID in the existing
 container security context to avoid identity probes whose user is not yet known
@@ -168,7 +169,12 @@ revision cannot start, for example because of `ImagePullBackOff` or a failed
 permission check, the condition reason is `PodWaiting`, the message names the
 Pod and the container, and the Operator records a
 `VolumePermissionMigrationWaiting` Warning event. For a failed permission
-check, the message also says how to resolve it. See
+check, the message also says how to resolve it. Once every claim at the
+current ordinals is verified and no Pod waits, the condition turns `False`
+with the reason `Verified`. The repair and check init containers stay in the
+StatefulSet template until the next image change, but the migration no longer
+holds back replica changes or elastic steps. A claim retained above the
+current replica count is checked when a scale-up mounts it again. See
 [Status conditions](#status-conditions).
 
 An unchanged old Pod at each affected ordinal proves that the new
@@ -207,7 +213,7 @@ names each affected component by its field, such as `spec.beSpec` or
 | --- | --- | --- |
 | `Reconciled` | `True`, `Reconciled` | Every component reconciled without an error. The component statuses report whether the Pods are ready. |
 | `Reconciled` | `False`, `ImageIdentityPending` | The image identity Pod has not finished, or the Pods of an existing workload have not reported their image yet. This is a normal step, and the Operator checks again within seconds. |
-| `Reconciled` | `False`, `ImageIdentityBlocked` | The image identity Pod cannot finish: admission or quota rejects it, it cannot be scheduled, or its image cannot be pulled or started. It is also used when the image of an existing workload cannot be identified for a migration. |
+| `Reconciled` | `False`, `ImageIdentityBlocked` | The image identity Pod cannot finish: admission or quota rejects it, it cannot be scheduled, or its image cannot be pulled or started. The message names the probe Pod and quotes the scheduler's or the kubelet's reason. It is also used when the image of an existing workload cannot be identified for a migration. |
 | `Reconciled` | `False`, `VolumePermissionMigrationBlocked` | The PVC permission migration rejects the requested change, or admission would reject the Pods of a new migration revision. |
 | `Reconciled` | `False`, `WorkloadGroupHelperBlocked` | The CPU helper cannot be added, or admission rejects or changes it. |
 | `Reconciled` | `False`, `InvalidConfiguration` | The Operator rejects a field or an annotation of the CR, such as an invalid `doris.apache.org/fe-heap-policy`. |
@@ -216,6 +222,7 @@ names each affected component by its field, such as `spec.beSpec` or
 | `Reconciled` | `False`, `WaitBackendUpgrade` | An FE image update waits for the backends to finish their update. |
 | `Reconciled` | `False`, `ReconcileFailed` | Another error. The message gives only the error category, and the Operator log has the error. |
 | `VolumePermissionMigration` | `True`, `InProgress` or `PodWaiting` | A PVC permission migration is in progress. See [Monitor or reverse a migration](#monitor-or-reverse-a-migration). |
+| `VolumePermissionMigration` | `False`, `Verified` | Every claim at the current ordinals of each migrating component is verified. The migration init containers stay until the next image change; replica changes and elastic steps may proceed. |
 | `VolumePermissionMigration` | `False`, `Idle` | The last migration has ended. A cluster that never migrated has no such condition. |
 
 When several components are held, the reason is that of the first blocked

@@ -116,7 +116,7 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 		if err != nil {
 			return resolvedIdentity{}, err
 		}
-		return readIdentityStatus(status, sc, main.Image)
+		return readIdentityStatus(probe.Name, status, sc, main.Image)
 	}
 	var existing corev1.Pod
 	err := c.Get(ctx, client.ObjectKeyFromObject(&probe), &existing)
@@ -142,11 +142,13 @@ func resolve(ctx context.Context, c client.Client, owner client.Object, template
 	}
 	for _, status := range existing.Status.ContainerStatuses {
 		if status.Name == "identity" {
-			return readIdentityStatus(status, sc, main.Image)
+			return readIdentityStatus(name, status, sc, main.Image)
 		}
 	}
-	if unschedulable(&existing) {
-		return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image identity probe is waiting (%s)", corev1.PodReasonUnschedulable))
+	if message, ok := unschedulable(&existing); ok {
+		return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf(
+			"image identity probe %s is waiting (%s): %s. The probe uses the node selector, tolerations and node affinity of the component",
+			name, corev1.PodReasonUnschedulable, strings.TrimSuffix(strings.TrimSpace(message), ".")))
 	}
 	return resolvedIdentity{}, condition.Wait(condition.ReasonImageIdentityPending, fmt.Errorf("waiting for image identity probe %s", name))
 }
@@ -186,11 +188,12 @@ func DeleteSupersededProbes(ctx context.Context, c client.Client, owner client.O
 	return errors.Join(errs...)
 }
 
-func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContext, requested string) (resolvedIdentity, error) {
+func readIdentityStatus(name string, status corev1.ContainerStatus, sc *corev1.SecurityContext, requested string) (resolvedIdentity, error) {
 	if t := status.State.Terminated; t != nil {
 		id, err := parseIdentity(t.Message)
 		if t.ExitCode != 0 || err != nil {
-			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("image identity probe failed to produce a UID and GID"))
+			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf(
+				"image identity probe failed to produce a UID and GID: Pod %s exited with code %d (%s)", name, t.ExitCode, t.Reason))
 		}
 		if ptr.Deref(sc.RunAsUser, id.UID) != id.UID || ptr.Deref(sc.RunAsGroup, id.GID) != id.GID ||
 			(id.UID == 0 && ptr.Deref(sc.RunAsNonRoot, false)) {
@@ -199,7 +202,10 @@ func readIdentityStatus(status corev1.ContainerStatus, sc *corev1.SecurityContex
 		return resolvedIdentity{id, pinnedImage(requested, status.ImageID)}, nil
 	}
 	if w := status.State.Waiting; w != nil {
-		err := fmt.Errorf("image identity probe is waiting (%s)", w.Reason)
+		err := fmt.Errorf("image identity probe %s is waiting (%s)", name, w.Reason)
+		if w.Message != "" {
+			err = fmt.Errorf("image identity probe %s is waiting (%s): %s", name, w.Reason, w.Message)
+		}
 		if stuckWaiting(w.Reason) {
 			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, err)
 		}
@@ -223,10 +229,15 @@ func stuckWaiting(reason string) bool {
 	return slices.Contains(stuckWaitingReasons, reason)
 }
 
-func unschedulable(pod *corev1.Pod) bool {
-	return slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
-		return c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable
-	})
+// unschedulable returns the scheduler's message when the Pod cannot be
+// scheduled.
+func unschedulable(pod *corev1.Pod) (string, bool) {
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodScheduled && c.Status == corev1.ConditionFalse && c.Reason == corev1.PodReasonUnschedulable {
+			return c.Message, true
+		}
+	}
+	return "", false
 }
 
 func probeAffinity(template *corev1.PodSpec) *corev1.Affinity {

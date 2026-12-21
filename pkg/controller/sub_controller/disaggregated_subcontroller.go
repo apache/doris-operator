@@ -28,6 +28,7 @@ import (
 	"strings"
 
 	"github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/metadata"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
@@ -285,12 +286,12 @@ func PreserveLegacyPodSelector(desired, live *appv1.StatefulSet) error {
 	// Only accept a strict superset of the stable identity labels.
 	for key, value := range selector.MatchLabels {
 		if old, ok := previous.MatchLabels[key]; !ok || old != value {
-			return fmt.Errorf("StatefulSet %s/%s has an incompatible selector for %q", live.Namespace, live.Name, key)
+			return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("StatefulSet %s/%s has an incompatible selector for %q", live.Namespace, live.Name, key))
 		}
 	}
 	for key, value := range previous.MatchLabels {
 		if want, ok := desired.Spec.Template.Labels[key]; ok && want != value {
-			return fmt.Errorf("StatefulSet %s/%s requires Pod label %s=%q in its immutable selector, cannot change it to %q", live.Namespace, live.Name, key, value, want)
+			return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("StatefulSet %s/%s requires Pod label %s=%q in its immutable selector, cannot change it to %q", live.Namespace, live.Name, key, value, want))
 		}
 	}
 	desired.Spec.Selector = previous.DeepCopy()

@@ -119,6 +119,16 @@ type Pool struct {
 	// parentWaiting marks a normal wait of the cluster controller.
 	parent        string
 	parentWaiting bool
+	// unready says why the cluster is not healthy, for example an older
+	// generation, a running PVC permission migration or an unfinished DDC
+	// rollout. The pool quotes it while it waits for the cluster.
+	unready string
+	// hpaWait says why the HPA recommendation cannot be used yet, quoting the
+	// HPA's own conditions where it reports them.
+	hpaWait string
+	// lastMessage is the status message of the previous pass, which this pass
+	// clears before it decides again.
+	lastMessage string
 	// upPending marks a pool that is cooling down or waiting for fresh samples
 	// while its recommendation is still above the live count. Other pools'
 	// scale-ins wait behind it.
@@ -186,17 +196,15 @@ func pools(owner client.Object) (**api.Status, map[string]*Pool) {
 			all["cg/"+g.UniqueId] = &Pool{Group: g, Policy: g.Elasticity, declared: ptr.Deref(g.Replicas, 0), workload: c.GetCGStatefulsetName(g)}
 		}
 	}
+	unready := clusterUnready(owner, conditions)
+	healthy := unready == ""
 	reconciled := meta.FindStatusCondition(conditions, condition.Reconciled)
-	healthy := reconciled != nil && reconciled.ObservedGeneration == owner.GetGeneration() && reconciled.Status == metav1.ConditionTrue && !meta.IsStatusConditionTrue(conditions, condition.VolumePermissionMigration)
-	if _, ok := owner.(*dv1.DorisDisaggregatedCluster); ok {
-		healthy = healthy && meta.IsStatusConditionTrue(conditions, condition.RolloutComplete)
-	}
 	parent, parentWaiting := "", false
 	if reconciled != nil && reconciled.Status == metav1.ConditionFalse {
 		parent, parentWaiting = reconciled.Reason+": "+reconciled.Message, parentWaits[reconciled.Reason]
 	}
 	for key, p := range all {
-		p.healthy = healthy
+		p.healthy, p.unready = healthy, unready
 		p.parent, p.parentWaiting = parent, parentWaiting
 		if p.Policy == nil && Find(*status, key) == nil {
 			delete(all, key)
@@ -210,6 +218,43 @@ func pools(owner client.Object) (**api.Status, map[string]*Pool) {
 		}
 	}
 	return status, all
+}
+
+// memberLists names where a DBA finds the members of the pool: SHOW BACKENDS,
+// and for a compute group also the node list of the meta service.
+func (p *Pool) memberLists() string {
+	if p.Group == nil {
+		return "SHOW BACKENDS"
+	}
+	return "SHOW BACKENDS and the MS node list"
+}
+
+// clusterUnready says why the cluster is not ready for an elastic step, or
+// returns "" when it is: the cluster controller reconciled the current
+// generation without an error, no PVC permission migration is in progress,
+// and the rollout of a DDC is complete.
+func clusterUnready(owner client.Object, conditions []metav1.Condition) string {
+	reconciled := meta.FindStatusCondition(conditions, condition.Reconciled)
+	switch {
+	case reconciled == nil:
+		return "the cluster controller has not reported the Reconciled condition yet"
+	case reconciled.ObservedGeneration != owner.GetGeneration():
+		return fmt.Sprintf("the cluster controller has not reconciled generation %d yet", owner.GetGeneration())
+	case reconciled.Status != metav1.ConditionTrue:
+		return fmt.Sprintf("the cluster controller reports %s: %s", reconciled.Reason, reconciled.Message)
+	}
+	if m := meta.FindStatusCondition(conditions, condition.VolumePermissionMigration); m != nil && m.Status == metav1.ConditionTrue {
+		return "a PVC permission migration is in progress: " + m.Message
+	}
+	if _, ok := owner.(*dv1.DorisDisaggregatedCluster); ok {
+		if r := meta.FindStatusCondition(conditions, condition.RolloutComplete); r == nil || r.Status != metav1.ConditionTrue {
+			if r == nil || r.Message == "" {
+				return "the rollout of the cluster is not complete"
+			}
+			return "the rollout of the cluster is not complete: " + r.Message
+		}
+	}
+	return ""
 }
 
 // Sync writes the elasticity sub-tree with a resourceVersion precondition.
@@ -367,11 +412,14 @@ func (p *Pool) fail(err error) {
 		return
 	}
 	reason := "SafetyCheckFailed"
-	if meta.IsNoMatchError(err) || apierrors.IsForbidden(err) {
+	switch {
+	case meta.IsNoMatchError(err):
 		reason = "Unsupported"
-		if meta.IsNoMatchError(err) && strings.Contains(err.Error(), "DorisScaleTarget") {
+		if strings.Contains(err.Error(), "DorisScaleTarget") {
 			err = fmt.Errorf("the DorisScaleTarget API is not installed: apply the CRD %s of this Operator release (helm upgrade does not install CRDs). The pool continues once the CRD exists; restart the Operator afterwards so that it also watches the new objects (%w)", targetCRD, err)
 		}
+	case apierrors.IsForbidden(err):
+		reason = "PermissionDenied"
 	}
 	p.Block(reason, err)
 }
@@ -425,6 +473,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	desired := mode(policy)
 	managed := s.CommittedReplicas > 0
 	s.ObservedGeneration = p.Owner.GetGeneration()
+	p.lastMessage = s.Message
 	s.Reason, s.Message = "", ""
 	if p.workload == "" {
 		if managed {
@@ -504,7 +553,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 				return nil, err
 			}
 			if !p.stable() {
-				return nil, Wait("WaitingForPods", errors.New("waiting for stable workload before release"))
+				return nil, Wait("WaitingForPods", errors.New("waiting for stable workload before release: "+p.waitForPods(ctx)))
 			}
 		}
 		return nil, p.release(ctx)
@@ -560,8 +609,14 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	}
 	if s.Mode != "" && desired != s.Mode {
 		done, err := p.remove(ctx, true)
-		if err != nil || !done {
+		if err != nil {
 			return nil, err
+		}
+		if !done {
+			// The phase of the old mode, for example Blocked, no longer applies.
+			s.Phase = "SwitchingMode"
+			s.Message = fmt.Sprintf("switching from %s to %s: waiting until the HPA and scale target of %s are removed", s.Mode, desired, s.Mode)
+			return nil, nil
 		}
 		s.RecommendedReplicas = 0
 		s.LastSample = nil
@@ -577,9 +632,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	}
 	if !p.stable() {
 		s.Phase = "WaitingForPods"
-		if p.parent != "" {
-			s.Message = "waiting for the cluster controller: " + p.parent
-		}
+		s.Message = p.waitForPods(ctx)
 		var err error
 		if s.HPAName != "" {
 			_, err = p.syncTarget(ctx)
@@ -613,10 +666,16 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		s.PolicyHash = hash
 		s.SampleAfter = p.timestamp()
 		ready = false
+		if p.hpaWait == "" {
+			p.hpaWait = "the policy changed; the next step needs samples taken under the new policy"
+		}
 	}
 	if desired == api.Auto && !managed {
 		if !p.healthy || s.HPAName == "" {
 			s.Phase = "WaitingForCluster"
+			if !p.healthy {
+				s.Message = "waiting for the cluster: " + p.unready
+			}
 			return nil, nil
 		}
 		s.Phase = "TakingOver"
@@ -628,7 +687,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		s.Phase = "Observing"
 	}
 	if !ready {
-		s.Reason = "WaitingForHPA"
+		s.Reason, s.Message = "WaitingForHPA", p.hpaWait
 		return nil, nil
 	}
 	to := step(policy, n, s.RecommendedReplicas)
@@ -638,13 +697,18 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		return nil, nil
 	}
 	if to == n {
-		if n > policy.MaxReplicas && !scaleInAllowed(policy) {
-			s.Message = fmt.Sprintf("%d replicas exceed maxReplicas %d, but scale-in is disabled, so the pool stays at %d", n, policy.MaxReplicas, n)
+		switch {
+		case n > policy.MaxReplicas && !scaleInAllowed(policy):
+			s.Message = fmt.Sprintf("%d replicas exceed maxReplicas %d, but scale-in is disabled (%s), so the pool stays at %d", n, policy.MaxReplicas, scaleInOff(policy), n)
+		case s.RecommendedReplicas < n && n > policy.MinReplicas && !scaleInAllowed(policy):
+			s.Message = fmt.Sprintf("the HPA recommends %s, but scale-in is disabled (%s), so the pool stays at %d", replicaCount(s.RecommendedReplicas), scaleInOff(policy), n)
+		case s.RecommendedReplicas > n && n < policy.MaxReplicas:
+			s.Message = fmt.Sprintf("the HPA recommends %s, but behavior.scaleUp.selectPolicy is Disabled, so the pool stays at %d", replicaCount(s.RecommendedReplicas), n)
 		}
 		return nil, nil
 	}
 	if !p.healthy {
-		s.Reason = "WaitingForCluster"
+		s.Reason, s.Message = "WaitingForCluster", "waiting for the cluster: "+p.unready
 		return nil, nil
 	}
 	if err := p.verifyMetrics(ctx, to); err != nil {
@@ -653,8 +717,18 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 			p.upPending = to > n
 			return nil, nil
 		}
+		var unsupported unsupportedStep
+		if errors.As(err, &unsupported) {
+			if held := p.hpaHolds(ctx); held != "" {
+				s.Reason = "WaitingForMetrics"
+				s.Message = fmt.Sprintf("the HPA still recommends %s (%s); %s, so the pool stays at %d until the HPA recommends again",
+					replicaCount(s.RecommendedReplicas), held, unsupported, n)
+				p.upPending = to > n
+				return nil, nil
+			}
+		}
 		if to < n && n > policy.MaxReplicas {
-			err = fmt.Errorf("%w; %d replicas exceed maxReplicas %d, and a member is removed only when fresh demand fits %d replicas", err, n, policy.MaxReplicas, to)
+			err = fmt.Errorf("%w; %d replicas exceed maxReplicas %d, and a member is removed only when fresh demand fits %s", err, n, policy.MaxReplicas, replicaCount(to))
 		}
 		p.Block("WaitingForMetrics", err)
 		return nil, nil
@@ -667,6 +741,11 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	if desired == api.Observe {
 		s.Message = fmt.Sprintf("would scale from %d to %d", n, to)
 		return nil, nil
+	}
+	// The HPA reads the live count from the target status. Prove that the
+	// Operator can still write it before a step changes that count.
+	if err := p.canWriteTargetStatus(ctx); err != nil {
+		return nil, err
 	}
 	a := &api.Action{From: n, To: to, Ordinal: min(n, to), StartedAt: *p.timestamp(), LastProgress: *p.timestamp(), Cooldown: metav1.Duration{Duration: cooldown(policy, s.Key)}, Warmup: policy.Warmup.DeepCopy()}
 	a.ID = Digest([]any{p.identity(), p.Owner.GetResourceVersion(), n, to})[:20]
@@ -730,9 +809,7 @@ func (p *Pool) resume(ctx context.Context) error {
 	}
 	if !p.stable() {
 		s.Reason = "WaitingForPods"
-		if p.parent != "" {
-			s.Message = "waiting for the cluster controller: " + p.parent
-		}
+		s.Message = p.waitForPods(ctx)
 		return nil
 	}
 	if *p.STS.Spec.Replicas == a.From {
@@ -751,8 +828,8 @@ func (p *Pool) resume(ctx context.Context) error {
 				now = fmt.Sprintf("UID %s, container %s", pod.UID, shortID(p.ContainerID(pod)))
 			}
 			return fmt.Errorf("retiring Pod %s-%d changed during step %d->%d (stage %s): recorded UID %s, container %s; now %s. "+
-				"The Operator sends no further SQL for this step. A DBA must check backend %s (%s) in SHOW BACKENDS and the MS node list before anything continues",
-				p.STS.Name, a.Ordinal, a.From, a.To, a.Stage, a.PodUID, shortID(a.ContainerID), now, a.BackendID, a.Endpoint)
+				"The Operator sends no further SQL for this step. A DBA must check backend %s (%s) in %s before anything continues",
+				p.STS.Name, a.Ordinal, a.From, a.To, a.Stage, a.PodUID, shortID(a.ContainerID), now, a.BackendID, a.Endpoint, p.memberLists())
 		}
 		return p.engine.executor.Advance(ctx, p, approved)
 	}

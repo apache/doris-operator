@@ -31,6 +31,7 @@ import (
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // errNoSamples is a metrics API answer without any series.
@@ -105,7 +106,7 @@ func (p *Pool) verifyMetrics(ctx context.Context, to int32) error {
 			supported = supported || ratio > 1 || n < p.Policy.MinReplicas
 		} else {
 			if ratio*float64(n) > float64(to) {
-				return errors.New("fresh demand exceeds remaining capacity")
+				return unsupportedStep("fresh demand exceeds remaining capacity")
 			}
 			supported = true
 		}
@@ -114,11 +115,53 @@ func (p *Pool) verifyMetrics(ctx context.Context, to int32) error {
 		return joinErrors("WaitingForMetrics", failures)
 	}
 	if !supported {
-		return errors.New("fresh samples do not support this step")
+		return unsupportedStep("fresh samples do not support this step")
 	}
 	stamp := metav1.NewTime(timestamp)
 	p.Status.LastSample = &stamp
 	return nil
+}
+
+// unsupportedStep reports fresh samples that do not support the step the HPA
+// recommends.
+type unsupportedStep string
+
+func (e unsupportedStep) Error() string { return string(e) }
+
+// hpaHolds returns the HPA's own reason when it keeps a recommendation on
+// purpose, because of its stabilization window or a rate policy, or "" when it
+// does not say so. While the HPA holds a recommendation, fresh samples may not
+// support it yet; that is a normal wait, not a disagreement.
+func (p *Pool) hpaHolds(ctx context.Context) string {
+	if p.Status.HPAName == "" {
+		return ""
+	}
+	var h v2.HorizontalPodAutoscaler
+	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.STS.Namespace, Name: p.Status.HPAName}, &h); err != nil {
+		return ""
+	}
+	for _, c := range h.Status.Conditions {
+		if c.Status != core.ConditionTrue {
+			continue
+		}
+		if c.Type == v2.AbleToScale && (c.Reason == "ScaleDownStabilized" || c.Reason == "ScaleUpStabilized") ||
+			c.Type == v2.ScalingLimited && (c.Reason == "ScaleUpLimit" || c.Reason == "ScaleDownLimit") {
+			return c.Reason + ": " + c.Message
+		}
+	}
+	return ""
+}
+
+// restartableInitContainers returns the sidecars of a Pod: init containers
+// that keep running beside its main containers.
+func restartableInitContainers(pod *core.Pod) []core.Container {
+	var out []core.Container
+	for _, c := range pod.Spec.InitContainers {
+		if c.RestartPolicy != nil && *c.RestartPolicy == core.ContainerRestartPolicyAlways {
+			out = append(out, c)
+		}
+	}
+	return out
 }
 
 func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time, error) {
@@ -212,7 +255,14 @@ func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time
 		if m.Pods != nil {
 			continue
 		}
-		for _, c := range pod.Spec.Containers {
+		containers := pod.Spec.Containers
+		if container == "" {
+			// Like the HPA, a whole-Pod Resource metric also counts the usage
+			// and requests of restartable init containers (sidecars), such as
+			// the Workload Group CPU helper.
+			containers = append(append([]core.Container{}, containers...), restartableInitContainers(pod)...)
+		}
+		for _, c := range containers {
 			if container != "" && c.Name != container {
 				continue
 			}

@@ -20,10 +20,12 @@ package computegroups
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	operatorresource "github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
@@ -63,6 +65,14 @@ func TestReconcileStatefulsetRejectsStorageTemplateChange(t *testing.T) {
 	}
 	if event.Reason != sc.CGStorageTemplateImmutable {
 		t.Fatalf("event reason = %s, want %s", event.Reason, sc.CGStorageTemplateImmutable)
+	}
+	// The cluster condition shows the Operator's text, not only "see the
+	// Operator log".
+	if classified, ok := condition.From(err); !ok || classified.Reason != condition.ReasonInvalidConfiguration || classified.Waiting {
+		t.Fatalf("not an InvalidConfiguration block: %v", err)
+	}
+	if got := condition.Message(err); !strings.Contains(got, "compute group cg1 storage template is immutable after creation") || !strings.Contains(got, "Restore the previous storage settings") {
+		t.Fatalf("condition message %q", got)
 	}
 }
 

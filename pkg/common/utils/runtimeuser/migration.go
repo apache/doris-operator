@@ -836,8 +836,11 @@ func stuckPodReason(pod *corev1.Pod) string {
 	}) || !pod.DeletionTimestamp.IsZero() {
 		return ""
 	}
-	if unschedulable(pod) {
-		return "is unschedulable"
+	if message, ok := unschedulable(pod); ok {
+		if message == "" {
+			return "is unschedulable"
+		}
+		return "is unschedulable: " + message
 	}
 	for _, statuses := range []struct {
 		kind string

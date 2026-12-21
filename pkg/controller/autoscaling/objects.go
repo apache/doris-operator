@@ -24,10 +24,12 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"strings"
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	app "k8s.io/api/apps/v1"
 	v2 "k8s.io/api/autoscaling/v2"
@@ -168,6 +170,90 @@ func (p *Pool) stable() bool {
 	return true
 }
 
+// waitForPods says what the pool waits for while its workload is not stable:
+// the cluster controller's block, if any, and the first member that is not
+// ready with the reason from its Pod and PVCs.
+func (p *Pool) waitForPods(ctx context.Context) string {
+	var parts []string
+	if p.parent != "" {
+		parts = append(parts, "waiting for the cluster controller: "+p.parent)
+	}
+	if msg := p.podWait(ctx); msg != "" {
+		parts = append(parts, msg)
+	}
+	return condition.Truncate(strings.Join(parts, "; "))
+}
+
+func (p *Pool) podWait(ctx context.Context) string {
+	st := p.STS
+	n := *st.Spec.Replicas
+	for i := int32(0); i < n; i++ {
+		name := fmt.Sprintf("%s-%d", st.Name, i)
+		pod := p.Pod(i)
+		switch {
+		case pod == nil:
+			return fmt.Sprintf("Pod %s does not exist yet", name)
+		case !pod.DeletionTimestamp.IsZero():
+			return fmt.Sprintf("Pod %s is terminating", name)
+		case p.ContainerID(pod) == "":
+			return fmt.Sprintf("Pod %s is not ready: %s", name, p.podProblem(ctx, pod))
+		}
+	}
+	switch {
+	case st.Status.ObservedGeneration < st.Generation:
+		return fmt.Sprintf("the StatefulSet controller has not processed generation %d of %s yet", st.Generation, st.Name)
+	case st.Annotations[graceful] != "":
+		return fmt.Sprintf("a graceful restart of %s is in progress", st.Name)
+	case st.Status.CurrentRevision != st.Status.UpdateRevision || st.Status.UpdatedReplicas != n:
+		return fmt.Sprintf("StatefulSet %s is rolling out: %d of %d Pods updated", st.Name, st.Status.UpdatedReplicas, n)
+	case len(p.Pods) != int(n) || st.Status.Replicas != n:
+		return fmt.Sprintf("StatefulSet %s has %d Pods for %s", st.Name, len(p.Pods), replicaCount(n))
+	case st.Status.ReadyReplicas != n:
+		return fmt.Sprintf("StatefulSet %s reports %d of %d Pods ready", st.Name, st.Status.ReadyReplicas, n)
+	}
+	return ""
+}
+
+// podProblem describes why a Pod is not ready from its scheduling condition,
+// its Pending PVCs and the state of its containers. A Pending PVC is named with
+// its StorageClass; its events give the provisioner's reason.
+func (p *Pool) podProblem(ctx context.Context, pod *core.Pod) string {
+	var parts []string
+	for _, c := range pod.Status.Conditions {
+		if c.Type == core.PodScheduled && c.Status != core.ConditionTrue {
+			parts = append(parts, fmt.Sprintf("not scheduled: %s: %s", c.Reason, c.Message))
+		}
+	}
+	for _, v := range pod.Spec.Volumes {
+		if v.PersistentVolumeClaim == nil {
+			continue
+		}
+		var pvc core.PersistentVolumeClaim
+		err := p.Client.Get(ctx, client.ObjectKey{Namespace: pod.Namespace, Name: v.PersistentVolumeClaim.ClaimName}, &pvc)
+		switch {
+		case apierrors.IsNotFound(err):
+			parts = append(parts, fmt.Sprintf("PVC %s does not exist", v.PersistentVolumeClaim.ClaimName))
+		case err == nil && pvc.Status.Phase == core.ClaimPending:
+			parts = append(parts, fmt.Sprintf("PVC %s is Pending with StorageClass %q; its events name the cause", pvc.Name, ptr.Deref(pvc.Spec.StorageClassName, "")))
+		}
+	}
+	statuses := append(append([]core.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
+	for _, c := range statuses {
+		switch {
+		case c.State.Waiting != nil && c.State.Waiting.Reason != "" && c.State.Waiting.Reason != "PodInitializing" && c.State.Waiting.Reason != "ContainerCreating":
+			parts = append(parts, fmt.Sprintf("container %s is waiting: %s: %s", c.Name, c.State.Waiting.Reason, c.State.Waiting.Message))
+		case c.State.Terminated != nil && c.State.Terminated.ExitCode != 0:
+			parts = append(parts, fmt.Sprintf("container %s exited with code %d: %s", c.Name, c.State.Terminated.ExitCode, c.State.Terminated.Reason))
+		case c.Name == mainContainer(p.Status.Key) && c.State.Running != nil && !c.Ready:
+			parts = append(parts, fmt.Sprintf("container %s is running but not ready", c.Name))
+		}
+	}
+	if len(parts) == 0 {
+		return string(pod.Status.Phase)
+	}
+	return fmt.Sprintf("%s, %s", pod.Status.Phase, strings.Join(parts, "; "))
+}
+
 func (p *Pool) ContainerID(pod *core.Pod) string {
 	for _, c := range pod.Status.ContainerStatuses {
 		if c.Name == mainContainer(p.Status.Key) && c.Ready && c.State.Running != nil {
@@ -184,19 +270,22 @@ func (p *Pool) checkSources(ctx context.Context) error {
 			if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.STS.Namespace, Name: m.Object.DescribedObject.Name}, &service); err != nil {
 				return err
 			}
-			if len(service.Spec.Selector) == 0 || k8s.ValidateResourceOwner(p.Owner, &service) != nil {
-				return errors.New("foreign metric Service")
+			if len(service.Spec.Selector) == 0 {
+				return fmt.Errorf("metric Service %s has no selector; an Object metric needs a Service that selects exactly the Pods of this pool", service.Name)
+			}
+			if err := k8s.ValidateResourceOwner(p.Owner, &service); err != nil {
+				return fmt.Errorf("metric Service %s is foreign: an Object metric needs a Service owned by %s: %w", service.Name, p.Owner.GetName(), err)
 			}
 			var selected core.PodList
 			if err := p.Client.List(ctx, &selected, client.InNamespace(service.Namespace), client.MatchingLabels(service.Spec.Selector)); err != nil {
 				return err
 			}
 			if len(selected.Items) != len(p.Pods) {
-				return errors.New("metric Service does not cover this pool")
+				return fmt.Errorf("metric Service %s selects %d Pods, but the pool has %d", service.Name, len(selected.Items), len(p.Pods))
 			}
 			for _, pod := range selected.Items {
 				if p.Pods[pod.Name] == nil {
-					return errors.New("metric Service crosses pools")
+					return fmt.Errorf("metric Service %s selects Pod %s, which is not a member of this pool", service.Name, pod.Name)
 				}
 			}
 		}
@@ -224,7 +313,25 @@ func (p *Pool) checkSources(ctx context.Context) error {
 	return nil
 }
 
+// canWriteTargetStatus proves with a server-side dry run that the Operator may
+// still update the status of the scale target. The HPA reads the live count
+// there, so a step that changes the count is never approved without it.
+func (p *Pool) canWriteTargetStatus(ctx context.Context) error {
+	var t api.DorisScaleTarget
+	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.STS.Namespace, Name: p.Status.TargetName}, &t); err != nil {
+		return err
+	}
+	if err := p.Client.Status().Update(ctx, &t, client.DryRunAll); err != nil {
+		if apierrors.IsForbidden(err) {
+			return fmt.Errorf("the Operator cannot update the status of DorisScaleTarget %s, which the HPA reads; grant update on dorisscaletargets/status: %w", t.Name, err)
+		}
+		return err
+	}
+	return nil
+}
+
 func (p *Pool) syncTarget(ctx context.Context) (bool, error) {
+	p.hpaWait = ""
 	var list v2.HorizontalPodAutoscalerList
 	if err := p.Client.List(ctx, &list, client.InNamespace(p.STS.Namespace)); err != nil {
 		return false, err
@@ -293,6 +400,7 @@ func (p *Pool) syncTarget(ctx context.Context) (bool, error) {
 	if h == nil {
 		if p.Status.HPAName != "" {
 			// Lost HPA history. Discard any recommendation left by that writer.
+			p.hpaWait = fmt.Sprintf("the HPA %s disappeared; its scale target is recreated before a new HPA", p.Status.HPAName)
 			return p.remove(ctx, true)
 		}
 		h = &v2.HorizontalPodAutoscaler{ObjectMeta: p.metadata(), Spec: spec}
@@ -303,9 +411,11 @@ func (p *Pool) syncTarget(ctx context.Context) (bool, error) {
 		}
 		p.Status.HPAName = h.Name
 		p.Status.SampleAfter = p.timestamp()
+		p.hpaWait = fmt.Sprintf("the HPA %s was just created", h.Name)
 		return false, nil
 	}
 	if h.Annotations[targetUID] != string(t.UID) || !h.DeletionTimestamp.IsZero() {
+		p.hpaWait = fmt.Sprintf("the HPA %s belongs to an earlier scale target or is being deleted; it is replaced", h.Name)
 		return p.remove(ctx, false)
 	}
 	p.Status.HPAName = h.Name
@@ -313,20 +423,45 @@ func (p *Pool) syncTarget(ctx context.Context) (bool, error) {
 		h.Spec = spec
 		h.Annotations[policyAnnotation] = hash
 		p.Status.SampleAfter = p.timestamp()
+		p.hpaWait = fmt.Sprintf("the HPA %s was just updated to the policy", h.Name)
 		return false, p.Client.Update(ctx, h)
 	}
 	// HPA versions may omit observedGeneration. Reject a known stale generation.
-	if ptr.Deref(h.Status.ObservedGeneration, h.Generation) != h.Generation || h.Status.DesiredReplicas != t.Spec.Replicas || t.Spec.Replicas < policy.MinReplicas || t.Spec.Replicas > policy.MaxReplicas {
+	switch {
+	case ptr.Deref(h.Status.ObservedGeneration, h.Generation) != h.Generation:
+		p.hpaWait = fmt.Sprintf("the HPA %s has not processed generation %d yet", h.Name, h.Generation)
+		return false, nil
+	case len(h.Status.Conditions) == 0:
+		p.hpaWait = fmt.Sprintf("the HPA %s has not computed a recommendation yet", h.Name)
+		return false, nil
+	case h.Status.DesiredReplicas != t.Spec.Replicas:
+		p.hpaWait = fmt.Sprintf("the HPA %s wants %s, but its scale target %s still shows %d", h.Name, replicaCount(h.Status.DesiredReplicas), t.Name, t.Spec.Replicas)
+		return false, nil
+	case t.Spec.Replicas < policy.MinReplicas || t.Spec.Replicas > policy.MaxReplicas:
+		p.hpaWait = fmt.Sprintf("the recommendation %d of the HPA %s is outside minReplicas %d and maxReplicas %d", t.Spec.Replicas, h.Name, policy.MinReplicas, policy.MaxReplicas)
 		return false, nil
 	}
 	active, able := false, false
+	var reasons []string
 	for _, cond := range h.Status.Conditions {
+		if cond.Type != v2.ScalingActive && cond.Type != v2.AbleToScale {
+			continue
+		}
+		ok := cond.Status == core.ConditionTrue
 		if cond.Type == v2.ScalingActive {
-			active = cond.Status == core.ConditionTrue
+			active = ok
+		} else {
+			able = ok
 		}
-		if cond.Type == v2.AbleToScale {
-			able = cond.Status == core.ConditionTrue
+		if !ok {
+			reasons = append(reasons, fmt.Sprintf("%s=%s %s: %s", cond.Type, cond.Status, cond.Reason, cond.Message))
 		}
+	}
+	if !active || !able {
+		if len(reasons) == 0 {
+			reasons = append(reasons, "it reports no ScalingActive and AbleToScale conditions")
+		}
+		p.hpaWait = fmt.Sprintf("the HPA %s cannot scale: %s", h.Name, strings.Join(reasons, "; "))
 	}
 	return active && able, nil
 }

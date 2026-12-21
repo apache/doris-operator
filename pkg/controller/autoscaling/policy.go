@@ -79,15 +79,27 @@ func Validate(p *api.Policy, key, cluster, groupID string) error {
 		default:
 			return fmt.Errorf("invalid warmup.mode")
 		}
-		if (w.Mode == "Explicit") != (len(w.Tables) > 0) || len(w.Tables) > 32 || w.Mode == "Disabled" && w.VerifyPerformance {
-			return fmt.Errorf("invalid warmup.tables or verifyPerformance for this mode")
+		switch {
+		case w.Mode == "Explicit" && len(w.Tables) == 0:
+			return fmt.Errorf("warmup.mode Explicit needs at least one warmup.tables entry")
+		case w.Mode != "Explicit" && len(w.Tables) > 0:
+			return fmt.Errorf("warmup.tables is only used with warmup.mode Explicit")
+		case len(w.Tables) > 32:
+			return fmt.Errorf("warmup.tables has %d entries; at most 32 are allowed", len(w.Tables))
+		case w.Mode == "Disabled" && w.VerifyPerformance:
+			return fmt.Errorf("warmup.verifyPerformance needs warmup.mode FollowDoris or Explicit")
 		}
-		seen := map[api.Table]bool{}
-		for _, t := range w.Tables {
-			if seen[t] || !identifier.MatchString(t.Database) || !identifier.MatchString(t.Table) || t.Partition != "" && !identifier.MatchString(t.Partition) {
-				return fmt.Errorf("invalid or duplicate warmup.tables entry")
+		seen := map[api.Table]int{}
+		for i, t := range w.Tables {
+			if first, ok := seen[t]; ok {
+				return fmt.Errorf("warmup.tables[%d] repeats warmup.tables[%d]", i, first)
 			}
-			seen[t] = true
+			for _, f := range []struct{ field, name string }{{"database", t.Database}, {"table", t.Table}, {"partition", t.Partition}} {
+				if (f.name != "" || f.field != "partition") && !identifier.MatchString(f.name) {
+					return fmt.Errorf("warmup.tables[%d].%s %q is not a plain identifier: use letters, digits and _, start with a letter or _, at most 128 characters", i, f.field, f.name)
+				}
+			}
+			seen[t] = i
 		}
 	}
 	if len(p.Metrics) == 0 {
@@ -206,6 +218,22 @@ func enabled(rule *v2.HPAScalingRules) bool {
 // scaleInAllowed reports whether the policy lets the Operator remove members.
 func scaleInAllowed(p *api.Policy) bool {
 	return p.ScaleIn.Enabled && (p.Behavior == nil || enabled(p.Behavior.ScaleDown))
+}
+
+// replicaCount writes a replica count with the matching noun.
+func replicaCount(n int32) string {
+	if n == 1 {
+		return "1 replica"
+	}
+	return fmt.Sprintf("%d replicas", n)
+}
+
+// scaleInOff names the setting that disables scale-in.
+func scaleInOff(p *api.Policy) string {
+	if !p.ScaleIn.Enabled {
+		return "scaleIn.enabled is false"
+	}
+	return "behavior.scaleDown.selectPolicy is Disabled"
 }
 
 func step(p *api.Policy, n, r int32) int32 {
