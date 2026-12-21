@@ -85,8 +85,8 @@ type DorisClusterSpec struct {
 }
 
 type SharedPersistentVolumeClaim struct {
-	// MountPath must be an absolute path. support use environment : ${DORIS_HOME}, ${DORIS_HOME} is /opt/apache-doris/fe/ in fe container, /opt/apache-doris/be in be container.
-	// if the MountPath conflict to the MountPath in BaseSpec.PersistentVolumes config, this MountPath will have high priority, and the MountPath will attach the shard pvc.
+	// MountPath is absolute or starts with ${DORIS_HOME} or $DORIS_HOME, expanded for each component.
+	// A shared mount takes precedence over an individual claim at the same path. Use a dedicated directory outside component data and configuration.
 	MountPath string `json:"mountPath,omitempty"`
 
 	// the shared PersistentVolumeClaim's name
@@ -94,7 +94,10 @@ type SharedPersistentVolumeClaim struct {
 	// Doris Operator will check the pvc exists or not, the AccessMode is ReadWriteMany or not.
 	PersistentVolumeClaimName string `json:"persistentVolumeClaimName,omitempty"`
 
-	//the components of need config the pvc, if empty, all deployment component will config the pvc.
+	// ReadOnly mounts the claim read-only for every selected component. Defaults to false.
+	ReadOnly bool `json:"readOnly,omitempty"`
+
+	// SupportComponents selects the components that mount the claim. Empty selects all components.
 	SupportComponents []ComponentType `json:"supportComponents,omitempty"`
 }
 

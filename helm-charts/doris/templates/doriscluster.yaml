@@ -49,6 +49,10 @@ spec:
   # Reference an existing secret
   authSecret: {{ .Values.dorisCluster.authSecretName }}
   {{- end }}
+  {{- with .Values.dorisCluster.sharedPersistentVolumeClaims }}
+  sharedPersistentVolumeClaims:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
   feSpec:
     {{- include "doriscluster.podExtensions" .Values.feSpec }}
     {{- with .Values.feSpec.initialRootPasswordSecretProviderClass }}

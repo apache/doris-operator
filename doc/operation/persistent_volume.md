@@ -452,3 +452,31 @@ Check the condition's observed generation against the current resource generatio
 | ExpansionFailed | Inspect PVC events and storage driver errors. |
 | ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
 | Expanded | The observed claims reached their targets with no pending resize conditions. |
+
+## Share a directory of JDBC drivers
+
+Create a ReadWriteMany PVC in the DorisCluster namespace and populate it
+before deployment. A mount hides any files already in the image directory.
+Use a separate writer to publish versioned files. To let only FE and BE read
+the files, add the following to the DorisCluster spec.
+
+```yaml
+spec:
+  sharedPersistentVolumeClaims:
+    - persistentVolumeClaimName: catalog-jars
+      supportComponents: [fe, be]
+      mountPath: "${DORIS_HOME}/jdbc_drivers"
+      readOnly: true
+```
+
+In the doris Helm chart, set `dorisCluster.sharedPersistentVolumeClaims` to
+the same list. Upgrade the CRD before using `readOnly`. It defaults to false.
+An empty component list selects all components. Both `$DORIS_HOME` and
+`${DORIS_HOME}` expand to the component directory. Updating the PVC contents
+does not trigger a restart.
+
+Use a dedicated path outside configuration, data and other mounts. A shared
+path takes precedence over a component claim at the same path. Never point
+FE metadata or BE storage at a shared directory. Check the generated Pod
+mounts before changing an existing cluster. The Operator does not provision,
+resize or remove the shared claim.
