@@ -69,10 +69,6 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	if dcr.Spec.EnableRestartWhenConfigChange {
-		be.CompareConfigmapAndTriggerRestart(dcr, oldStatus, v1.Component_BE)
-	}
-
 	beSpec := dcr.Spec.BeSpec
 	//get the be configMap for resolve ports.
 	//2. get config for generate statefulset and service.
@@ -104,10 +100,6 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	if err = be.prepareStatefulsetApply(dcr, oldStatus); err != nil {
-		return err
-	}
-
 	st, err := be.RenderStatefulSet(ctx, dcr, config)
 	if err != nil {
 		return err
@@ -120,6 +112,9 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
+	if err := be.PrepareRestart(ctx, dcr, v1.Component_BE, oldStatus, config, st); err != nil {
+		return err
+	}
 	if err = k8s.ApplyStatefulSet(ctx, be.K8sclient, st, be.statefulSetsEqual); err != nil {
 		klog.Errorf("fe controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			st.Name, st.Namespace, dcr.Name, err.Error())
@@ -136,10 +131,7 @@ func (be *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
 		return nil
 	}
 
-	newCmHash := be.BuildCoreConfigmapStatusHash(context.Background(), cluster, v1.Component_BE)
-	cluster.Status.BEStatus.CoreConfigMapHashValue = newCmHash
-
-	return be.ClassifyPodsByStatus(cluster.Namespace, cluster.Status.BEStatus, v1.GenerateStatefulSetSelector(cluster, v1.Component_BE), *cluster.Spec.BeSpec.Replicas, v1.Component_BE)
+	return be.ClassifyConfigPods(cluster, v1.Component_BE, *cluster.Spec.BeSpec.Replicas)
 }
 
 func (be *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) (bool, error) {

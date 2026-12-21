@@ -26,6 +26,8 @@ import (
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/set"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -41,14 +43,33 @@ func configRestartFixture(t *testing.T) (*SubDefaultController, client.Client, *
 		t.Fatal(err)
 	}
 	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "be-config", Namespace: "test"}, Data: map[string]string{"be.conf": "component_marker=be\nlog_dir=${DORIS_HOME}/log\nheartbeat_service_port=9050\n"}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm).Build()
+	if err := appsv1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	live := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: "test"}, Status: appsv1.StatefulSetStatus{ReadyReplicas: 1, UpdatedReplicas: 1, CurrentRevision: "r1", UpdateRevision: "r1"}}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(cm, live).Build()
 	d := &SubDefaultController{K8sclient: c, K8srecorder: record.NewFakeRecorder(20)}
 	cluster := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"}, Spec: dorisv1.DorisClusterSpec{BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{ConfigMapInfo: dorisv1.ConfigMapInfo{ConfigMapName: cm.Name}}}}, Status: dorisv1.DorisClusterStatus{BEStatus: &dorisv1.ComponentStatus{ComponentCondition: dorisv1.ComponentCondition{Phase: dorisv1.Available}}}}
-	cluster.Status.BEStatus.CoreConfigMapHashValue = d.BuildCoreConfigmapStatusHash(context.Background(), cluster, dorisv1.Component_BE)
+	cluster.Spec.EnableRestartWhenConfigChange = true
+	config, err := d.GetConfig(context.Background(), &cluster.Spec.BeSpec.ConfigMapInfo, cluster.Namespace, dorisv1.Component_BE)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cluster.Status.BEStatus.CoreConfigMapHashValue = set.Map2Hash(config)
 	if cluster.Status.BEStatus.CoreConfigMapHashValue == "" {
 		t.Fatal("missing baseline hash")
 	}
 	return d, c, cluster, cm
+}
+
+func prepareBEConfig(d *SubDefaultController, cluster *dorisv1.DorisCluster, old dorisv1.ComponentStatus) (*appsv1.StatefulSet, error) {
+	ctx := context.Background()
+	config, err := d.GetConfig(ctx, &cluster.Spec.BeSpec.ConfigMapInfo, cluster.Namespace, dorisv1.Component_BE)
+	if err != nil {
+		return nil, err
+	}
+	st := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: cluster.Namespace}}
+	return st, d.PrepareRestart(ctx, cluster, dorisv1.Component_BE, old, config, st)
 }
 
 func TestUnchangedConfigDoesNotRestartDuringConcurrentDdcParsing(t *testing.T) {
@@ -64,12 +85,16 @@ func TestUnchangedConfigDoesNotRestartDuringConcurrentDdcParsing(t *testing.T) {
 		<-start
 		for i := 0; i < 300; i++ {
 			current := cluster.DeepCopy()
-			d.CompareConfigmapAndTriggerRestart(current, oldStatus, dorisv1.Component_BE)
-			if current.Annotations[dorisv1.BERestartAt] != "" || current.Status.BEStatus.ComponentCondition.Phase != dorisv1.Available {
+			st, err := prepareBEConfig(d, current, oldStatus)
+			if err != nil {
+				errors <- err
+				return
+			}
+			if st.Spec.Template.Annotations[CoreConfigHashAnnotation] != "" || current.Status.BEStatus.ComponentCondition.Phase != dorisv1.Available {
 				errors <- fmt.Errorf("unchanged BE configuration triggered restart at iteration %d", i)
 				return
 			}
-			if got := d.BuildCoreConfigmapStatusHash(context.Background(), current, dorisv1.Component_BE); got != oldStatus.CoreConfigMapHashValue {
+			if got := current.Status.BEStatus.CoreConfigMapHashValue; got != oldStatus.CoreConfigMapHashValue {
 				errors <- fmt.Errorf("unchanged BE configuration changed hash at iteration %d: %s", i, got)
 				return
 			}
@@ -111,8 +136,11 @@ func TestChangedConfigStillTriggersRestart(t *testing.T) {
 	if err := c.Update(context.Background(), cm); err != nil {
 		t.Fatal(err)
 	}
-	d.CompareConfigmapAndTriggerRestart(cluster, oldStatus, dorisv1.Component_BE)
-	if cluster.Annotations[dorisv1.BERestartAt] == "" || cluster.Status.BEStatus.ComponentCondition.Phase != dorisv1.Restarting {
+	st, err := prepareBEConfig(d, cluster, oldStatus)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Spec.Template.Annotations[CoreConfigHashAnnotation] == "" || cluster.Status.BEStatus.ComponentCondition.Phase != dorisv1.Restarting {
 		t.Fatal("real configuration change did not trigger restart")
 	}
 }
@@ -124,12 +152,53 @@ func TestInvalidConfigDoesNotTriggerRestart(t *testing.T) {
 	if err := c.Update(context.Background(), cm); err != nil {
 		t.Fatal(err)
 	}
-	d.CompareConfigmapAndTriggerRestart(cluster, oldStatus, dorisv1.Component_BE)
-	if cluster.Annotations[dorisv1.BERestartAt] != "" || cluster.Status.BEStatus.ComponentCondition.Phase != dorisv1.Available {
-		t.Fatal("invalid configuration triggered restart")
+	if _, err := prepareBEConfig(d, cluster, oldStatus); err == nil || cluster.Status.BEStatus.CoreConfigMapHashValue != oldStatus.CoreConfigMapHashValue {
+		t.Fatal("invalid configuration advanced status")
 	}
-	if hash := d.BuildCoreConfigmapStatusHash(context.Background(), cluster, dorisv1.Component_BE); hash != "" {
-		t.Errorf("invalid configuration produced usable hash %q", hash)
+}
+
+func TestConfigRolloutAcceptsCorrectionsWhileUnready(t *testing.T) {
+	d, c, cluster, cm := configRestartFixture(t)
+	ctx := context.Background()
+	old := *cluster.Status.BEStatus.DeepCopy()
+	var live appsv1.StatefulSet
+	key := client.ObjectKey{Name: "test-be", Namespace: cluster.Namespace}
+	if err := c.Get(ctx, key, &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Spec.Template.Annotations = map[string]string{CoreConfigHashAnnotation: old.CoreConfigMapHashValue}
+	if err := c.Update(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Status.UpdateRevision = "r2"
+	live.Status.ReadyReplicas = 0
+	if err := c.Status().Update(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	var expected string
+	for _, level := range []string{"WARN", "ERROR"} {
+		cm.Data["be.conf"] = "sys_log_level = " + level
+		if err := c.Update(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		st, err := prepareBEConfig(d, cluster, old)
+		if err != nil {
+			t.Fatal(err)
+		}
+		expected = set.Map2Hash(map[string]interface{}{"sys_log_level": level})
+		if st.Spec.Template.Annotations[CoreConfigHashAnnotation] != expected {
+			t.Fatalf("lost %s while unready", level)
+		}
+		live.Spec.Template = st.Spec.Template
+		if err := c.Update(ctx, &live); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Replay with stale status, as after a failed status write.
+	cluster.Status.BEStatus = old.DeepCopy()
+	next, err := prepareBEConfig(d, cluster, old)
+	if err != nil || next.Spec.Template.Annotations[CoreConfigHashAnnotation] != expected || cluster.Status.BEStatus.ComponentCondition.Phase != dorisv1.Available {
+		t.Fatalf("duplicate rollout after retry: %v", err)
 	}
 }
 
@@ -155,5 +224,45 @@ func TestDdcConfigParsingPreservesLocalExpansionAndEnvironmentPolicy(t *testing.
 	}
 	if got := os.Getenv("DORIS_HOME"); got != "/operator-home" {
 		t.Errorf("process home changed to %q", got)
+	}
+}
+
+func TestConfigRestartReenable(t *testing.T) {
+	for _, legacy := range []bool{true, false} {
+		d, c, cluster, cm := configRestartFixture(t)
+		ctx := context.Background()
+		original := *cluster.Status.BEStatus.DeepCopy()
+		if !legacy {
+			var live appsv1.StatefulSet
+			if err := c.Get(ctx, client.ObjectKey{Name: "test-be", Namespace: cluster.Namespace}, &live); err != nil {
+				t.Fatal(err)
+			}
+			live.Spec.Template.Annotations = map[string]string{CoreConfigHashAnnotation: original.CoreConfigMapHashValue}
+			if err := c.Update(ctx, &live); err != nil {
+				t.Fatal(err)
+			}
+		}
+		cluster.Spec.EnableRestartWhenConfigChange = false
+		cm.Data["be.conf"] = "sys_log_level=WARN"
+		if err := c.Update(ctx, cm); err != nil {
+			t.Fatal(err)
+		}
+		disabled, err := prepareBEConfig(d, cluster, original)
+		if err != nil || disabled.Spec.Template.Annotations[CoreConfigHashAnnotation] != "" {
+			t.Fatalf("disabled option triggered restart: %v", err)
+		}
+		observed := *cluster.Status.BEStatus.DeepCopy()
+		cluster.Spec.EnableRestartWhenConfigChange = true
+		enabled, err := prepareBEConfig(d, cluster, observed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := enabled.Spec.Template.Annotations[CoreConfigHashAnnotation]
+		if legacy && hash != "" {
+			t.Fatal("legacy baseline adoption triggered restart")
+		}
+		if !legacy && (hash == original.CoreConfigMapHashValue || hash != observed.CoreConfigMapHashValue) {
+			t.Fatal("missed change since last submitted digest")
+		}
 	}
 }

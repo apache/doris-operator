@@ -43,7 +43,7 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
-	beContainer := be.beContainer(dcr)
+	beContainer := be.beContainer(dcr, config)
 	containers = append(containers, beContainer)
 
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.BeSpec.ContainerSecurityContext)
@@ -108,8 +108,7 @@ func (be *Controller) addFeAffinity(tplSpec *corev1.PodTemplateSpec) {
 		pst)
 }
 
-func (be *Controller) beContainer(dcr *v1.DorisCluster) corev1.Container {
-	config, _ := be.GetConfig(context.Background(), &dcr.Spec.BeSpec.ConfigMapInfo, dcr.Namespace, v1.Component_BE)
+func (be *Controller) beContainer(dcr *v1.DorisCluster, config map[string]interface{}) corev1.Container {
 	c := resource.NewBaseMainContainer(dcr, config, v1.Component_BE)
 	addr, port := v1.GetConfigFEAddrForAccess(dcr, v1.Component_BE)
 	var feConfig map[string]interface{}

@@ -327,3 +327,16 @@ computeGroupOverrides:
 		t.Fatalf("unexpected priorities: %v", got)
 	}
 }
+
+func TestHelmConfigRestart(t *testing.T) {
+	for values, enabled := range map[string]bool{"": false, "dorisCluster: {enableRestartWhenConfigChange: true}": true} {
+		data := renderTemplate(t, "doris", "templates/doriscluster.yaml", values)
+		var cluster dorisv1.DorisCluster
+		if err := yaml.Unmarshal(data, &cluster); err != nil {
+			t.Fatal(err)
+		}
+		if cluster.Spec.EnableRestartWhenConfigChange != enabled {
+			t.Fatalf("config restart enabled: want %v", enabled)
+		}
+	}
+}

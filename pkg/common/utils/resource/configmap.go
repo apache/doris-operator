@@ -20,6 +20,7 @@ package resource
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -213,53 +214,53 @@ func GetMountConfigMapInfo(c dorisv1.ConfigMapInfo) (finalConfigMaps []dorisv1.M
 	return finalConfigMaps
 }
 
-// getDorisCoreConfigMapName return a configmap`s name include doris configurations such as fe.conf/be.conf
-func getDorisCoreConfigMapName(dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) string {
-	var cmInfo dorisv1.ConfigMapInfo
-	switch componentType {
-	case dorisv1.Component_FE:
-		cmInfo = dcr.Spec.FeSpec.ConfigMapInfo
-	case dorisv1.Component_BE:
-		cmInfo = dcr.Spec.BeSpec.ConfigMapInfo
-	case dorisv1.Component_CN:
-		cmInfo = dcr.Spec.CnSpec.ConfigMapInfo
-	case dorisv1.Component_Broker:
-		cmInfo = dcr.Spec.BrokerSpec.ConfigMapInfo
-	default:
-		klog.Infof("getCoreCmName: the componentType: %s have not default ResolveKey", componentType)
-	}
-
-	maps := GetMountConfigMapInfo(cmInfo)
-	for i := range maps {
-		if maps[i].MountPath == "" || maps[i].MountPath == ConfigEnvPath {
-			return maps[i].ConfigMapName
+// CoreConfigMapName is shared by the ConfigMap watch and the startup parser.
+func CoreConfigMapName(info dorisv1.ConfigMapInfo) string {
+	for _, ref := range GetMountConfigMapInfo(info) {
+		if ref.MountPath == "" || ref.MountPath == ConfigEnvPath {
+			return ref.ConfigMapName
 		}
 	}
 	return ""
 }
 
+// ResolveMountedConfigMaps prevents an auxiliary mount containing a copy of
+// fe.conf or be.conf from masking the watched file. With custom paths only,
+// retain the existing file search without opting into restart monitoring.
+func ResolveMountedConfigMaps(info dorisv1.ConfigMapInfo, cms []*corev1.ConfigMap, component dorisv1.ComponentType) (map[string]interface{}, error) {
+	if name := CoreConfigMapName(info); name != "" {
+		for _, cm := range cms {
+			if cm != nil && cm.Name == name {
+				return ResolveConfigMaps([]*corev1.ConfigMap{cm}, component)
+			}
+		}
+		return nil, fmt.Errorf("core ConfigMap %q not found", name)
+	}
+	return ResolveConfigMaps(cms, component)
+}
+
 func GetDorisCoreConfigMapNames(dcr *dorisv1.DorisCluster) map[dorisv1.ComponentType]string {
 	dorisCoreConfigMaps := map[dorisv1.ComponentType]string{}
 	if dcr.Spec.FeSpec != nil {
-		if cm := getDorisCoreConfigMapName(dcr, dorisv1.Component_FE); cm != "" {
+		if cm := CoreConfigMapName(dcr.Spec.FeSpec.ConfigMapInfo); cm != "" {
 			dorisCoreConfigMaps[dorisv1.Component_FE] = cm
 		}
 	}
 
 	if dcr.Spec.BeSpec != nil {
-		if cm := getDorisCoreConfigMapName(dcr, dorisv1.Component_BE); cm != "" {
+		if cm := CoreConfigMapName(dcr.Spec.BeSpec.ConfigMapInfo); cm != "" {
 			dorisCoreConfigMaps[dorisv1.Component_BE] = cm
 		}
 	}
 
 	if dcr.Spec.CnSpec != nil {
-		if cm := getDorisCoreConfigMapName(dcr, dorisv1.Component_CN); cm != "" {
+		if cm := CoreConfigMapName(dcr.Spec.CnSpec.ConfigMapInfo); cm != "" {
 			dorisCoreConfigMaps[dorisv1.Component_CN] = cm
 		}
 	}
 
 	if dcr.Spec.BrokerSpec != nil {
-		if cm := getDorisCoreConfigMapName(dcr, dorisv1.Component_Broker); cm != "" {
+		if cm := CoreConfigMapName(dcr.Spec.BrokerSpec.ConfigMapInfo); cm != "" {
 			dorisCoreConfigMaps[dorisv1.Component_Broker] = cm
 		}
 	}

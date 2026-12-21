@@ -137,3 +137,39 @@ Keep local backups until validation is complete.
 Persistence closes the loss of mutable configuration during Pod replacement.
 A new cloud BE still needs its first FE heartbeat. Kernel query admission and FE
 scheduling must independently prevent queries before required initialization.
+
+## Roll out changes to startup configuration
+
+Set `spec.enableRestartWhenConfigChange: true` in a DorisCluster, or
+`dorisCluster.enableRestartWhenConfigChange: true` in the doris Helm chart.
+This option defaults to false. The Operator watches the core ConfigMaps for
+FE (`fe.conf`), BE and CN (`be.conf`). It compares parsed settings, so a change
+to a comment, an unrelated file or ConfigMap metadata alone does not restart
+the component. Broker and additional mounted files are outside this option.
+
+The Operator puts the digest of the startup settings in the Pod template
+annotation `doris.apache.org/core-config-hash`. A manual restart still uses
+the component's `restartedAt` timestamp. Existing workloads without the
+digest keep their templates until a configuration change requires an update.
+The first observation of a legacy workload with no stored hash sets a baseline.
+
+The default startup mount (`/etc/doris`) takes precedence over copies of
+the same file mounted elsewhere. With only custom mount paths, the existing
+file search applies and the component has no automatic restart trigger.
+
+The Operator submits the latest template even while an earlier version is
+starting. A failed startup must not prevent a corrected template from being
+submitted. Kubernetes controls Pod replacement. Check the StatefulSet rollout
+and the effective settings in Doris. A mounted ConfigMap can change during
+startup and persisted runtime overrides survive a restart.
+
+Disabling automatic restarts does not undo an existing template annotation.
+The status hash may reflect a newer observation than the running Pods.
+Re-enabling the option can roll a workload that has an older template digest.
+A legacy workload without a digest uses the stored status as its baseline.
+
+If startup fails, correct the configuration and verify the new template
+before replacing a stuck Pod. Ensure FE voting quorum and durable storage
+before a rollout. Single-replica components can be unavailable during a
+restart, and Pod replacement discards emptyDir contents. This option leaves
+replica balancing and repair settings unchanged.

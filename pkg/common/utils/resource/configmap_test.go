@@ -192,8 +192,8 @@ func Test_getCoreCmName(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := getDorisCoreConfigMapName(tt.args.dcr, tt.args.componentType); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("getDorisCoreConfigMapName() = %v, want %v", got, tt.want)
+			if got := GetDorisCoreConfigMapNames(tt.args.dcr)[tt.args.componentType]; !reflect.DeepEqual(got, tt.want) {
+				t.Errorf("GetDorisCoreConfigMapNames() = %v, want %v", got, tt.want)
 			}
 		})
 	}
@@ -219,5 +219,33 @@ func TestIsComputationNode(t *testing.T) {
 	}
 	if IsComputationNode(nil) || IsComputationNode(map[string]interface{}{BE_NODE_ROLE: 1}) {
 		t.Fatal("a missing or non-string role is not computation")
+	}
+}
+
+func TestResolveMountedConfigMaps(t *testing.T) {
+	for _, role := range []dorisv1.ComponentType{"fe", "be", "cn"} {
+		t.Run(string(role), func(t *testing.T) {
+			file := getDefaultResolveKey(role)
+			main, other := &corev1.ConfigMap{}, &corev1.ConfigMap{}
+			main.Name, main.Data = "core", map[string]string{file: "sys_log_level=INFO"}
+			other.Name, other.Data = "archive", map[string]string{file: "sys_log_level=ERROR"}
+			coreRef := dorisv1.MountConfigMapInfo{ConfigMapName: main.Name, MountPath: ConfigEnvPath}
+			aux := dorisv1.MountConfigMapInfo{ConfigMapName: other.Name, MountPath: "/extra"}
+			for _, refs := range [][]dorisv1.MountConfigMapInfo{{aux, coreRef}, {coreRef, aux}} {
+				info := dorisv1.ConfigMapInfo{ConfigMaps: refs}
+				got, err := ResolveMountedConfigMaps(info, []*corev1.ConfigMap{other, main}, role)
+				if err != nil || got["sys_log_level"] != "INFO" || CoreConfigMapName(info) != "core" {
+					t.Fatalf("wrong source: %v %v", got, err)
+				}
+				if _, err := ResolveMountedConfigMaps(info, []*corev1.ConfigMap{other}, role); err == nil {
+					t.Fatal("missing core file was masked")
+				}
+			}
+			custom := dorisv1.ConfigMapInfo{ConfigMaps: []dorisv1.MountConfigMapInfo{aux}}
+			got, err := ResolveMountedConfigMaps(custom, []*corev1.ConfigMap{other}, role)
+			if err != nil || got["sys_log_level"] != "ERROR" || CoreConfigMapName(custom) != "" {
+				t.Fatalf("custom-only lookup changed: %v %v", got, err)
+			}
+		})
 	}
 }

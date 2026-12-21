@@ -20,9 +20,9 @@ import (
 	"context"
 	"strings"
 	"testing"
-	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -126,12 +126,15 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 	cc := newCnController(t, cm, feEndpoints)
 	ctx := context.Background()
 	stName := v1.GenerateComponentStatefulSetName(cluster, v1.Component_CN)
-	restartedAt := func() string {
+	digest := func() string {
 		var st appv1.StatefulSet
 		if err := cc.K8sclient.Get(ctx, types.NamespacedName{Namespace: "default", Name: stName}, &st); err != nil {
 			t.Fatalf("get cn statefulset failed, err=%s", err.Error())
 		}
-		return st.Spec.Template.Annotations[v1.CNRestartAt]
+		if st.Spec.Template.Annotations[v1.CNRestartAt] != "" {
+			t.Fatal("config change wrote a manual restart timestamp")
+		}
+		return st.Spec.Template.Annotations[sub_controller.CoreConfigHashAnnotation]
 	}
 	// the reconciler reads the cr fresh each pass and only writes status back, so drop in-memory spec edits.
 	stored := cluster.DeepCopy()
@@ -153,8 +156,17 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 	if cluster.Status.CnStatus.CoreConfigMapHashValue == "" {
 		t.Fatal("cn status should record the core configmap hash")
 	}
-	if got := restartedAt(); got != "" {
-		t.Fatalf("first deploy must not restart cn, restartedAt=%s", got)
+	initial := digest()
+	if initial != cluster.Status.CnStatus.CoreConfigMapHashValue {
+		t.Fatal("first template did not record its configuration")
+	}
+	var live appv1.StatefulSet
+	if err := cc.K8sclient.Get(ctx, types.NamespacedName{Namespace: "default", Name: stName}, &live); err != nil {
+		t.Fatal(err)
+	}
+	live.Status = appv1.StatefulSetStatus{CurrentRevision: "r1", UpdateRevision: "r1", ReadyReplicas: 1, UpdatedReplicas: 1}
+	if err := cc.K8sclient.Status().Update(ctx, &live); err != nil {
+		t.Fatal(err)
 	}
 
 	cm.Data["be.conf"] = "file_cache_path = new\n"
@@ -169,14 +181,13 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 	if cluster.Status.CnStatus.ComponentCondition.Phase != v1.Restarting {
 		t.Errorf("cn phase should be restarting, got %s", cluster.Status.CnStatus.ComponentCondition.Phase)
 	}
-	first := restartedAt()
-	if _, err := time.Parse(time.RFC3339, first); err != nil {
-		t.Fatalf("cn pod template should carry an RFC3339 restartedAt, got %q", first)
+	first := digest()
+	if first == "" || first == initial {
+		t.Fatal("changed configuration did not reach the CN template")
 	}
-
 	reconcile()
-	if got := restartedAt(); got != first {
-		t.Errorf("an unchanged configmap must leave restartedAt alone, was %s now %s", first, got)
+	if got := digest(); got != first {
+		t.Fatalf("digest changed on a retry: %q != %q", got, first)
 	}
 }
 

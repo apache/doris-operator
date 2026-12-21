@@ -19,6 +19,7 @@ package fe
 import (
 	"context"
 	"testing"
+	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -216,5 +217,146 @@ func TestSyncRejectsIPModeForNewCluster(t *testing.T) {
 	}
 	if err := c.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: v1.GenerateExternalServiceName(cluster, v1.Component_FE)}, &corev1.Service{}); err != nil {
 		t.Fatalf("FE Service missing: %v", err)
+	}
+}
+
+func TestFERestartOnRenderedTemplate(t *testing.T) {
+	for _, manual := range []bool{false, true} {
+		ctx := context.Background()
+		cluster := rootTestCluster()
+		cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass = ""
+		cluster.Spec.EnableRestartWhenConfigChange = !manual
+		cluster.Spec.FeSpec.ConfigMapInfo.ConfigMapName = "fe-config"
+		cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: "fe-config"}, Data: map[string]string{"fe.conf": "enable_fqdn_mode=true\nsys_log_level=INFO\n"}}
+		fc, c := newFeController(t, cm)
+		key := client.ObjectKey{Name: "test-fe", Namespace: cluster.Namespace}
+		reconcile := func() *appv1.StatefulSet {
+			t.Helper()
+			current := cluster.DeepCopy()
+			if err := fc.Sync(ctx, current, nil); err != nil {
+				t.Fatal(err)
+			}
+			if current.Spec.FeSpec.Annotations != nil {
+				t.Fatal("restart mutated feSpec.annotations")
+			}
+			cluster.Status = current.Status
+			var st appv1.StatefulSet
+			if err := c.Get(ctx, key, &st); err != nil {
+				t.Fatal(err)
+			}
+			return &st
+		}
+		st := reconcile()
+		initial := st.Spec.Template.Annotations[sc.CoreConfigHashAnnotation]
+		st.Status = appv1.StatefulSetStatus{ObservedGeneration: st.Generation, CurrentRevision: "r1", UpdateRevision: "r1", ReadyReplicas: 1, UpdatedReplicas: 1}
+		if err := c.Status().Update(ctx, st); err != nil {
+			t.Fatal(err)
+		}
+		cluster.Status.FEStatus.ComponentCondition.Phase = v1.Available
+		if manual {
+			if initial != "" {
+				t.Fatal("opted out but saw hash")
+			}
+			cluster.Annotations = map[string]string{v1.FERestartAt: time.Now().Format(time.RFC3339)}
+		} else {
+			if initial == "" {
+				t.Fatal("missing initial hash")
+			}
+			cm.Data["fe.conf"] += "\n# comment\n"
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			if reconcile().Spec.Template.Annotations[sc.CoreConfigHashAnnotation] != initial {
+				t.Fatal("comment changed digest")
+			}
+			cm.Data["fe.conf"] = "enable_fqdn_mode=true\nsys_log_level=WARN\n"
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+		}
+		last := reconcile().Spec.Template.Annotations
+		if manual {
+			if last[v1.FERestartAt] != cluster.Annotations[v1.FERestartAt] || last[sc.CoreConfigHashAnnotation] != "" {
+				t.Fatalf("manual restart missing: %v", last)
+			}
+		} else if last[sc.CoreConfigHashAnnotation] == initial || last[sc.CoreConfigHashAnnotation] == "" || last[v1.FERestartAt] != "" {
+			t.Fatalf("config change did not update the rendered FE template: %v", last)
+		}
+	}
+}
+
+func TestFERolloutRecoversWhileUnready(t *testing.T) {
+	ctx := context.Background()
+	cluster := rootTestCluster()
+	cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass = ""
+	cluster.Spec.EnableRestartWhenConfigChange = true
+	cluster.Spec.FeSpec.ConfigMapInfo.ConfigMaps = []v1.MountConfigMapInfo{
+		{ConfigMapName: "archive", MountPath: "/other"}, {ConfigMapName: "real", MountPath: resource.ConfigEnvPath},
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: cluster.Namespace}, Data: map[string]string{"fe.conf": "enable_fqdn_mode=true\nquery_port=9030\nsys_log_level=INFO"}}
+	archive := cm.DeepCopy()
+	archive.Name = "archive"
+	archive.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9130"
+	fc, c := newFeController(t, cm, archive)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: v1.GenerateComponentStatefulSetName(cluster, v1.Component_FE)}
+	reconcile := func() *appv1.StatefulSet {
+		t.Helper()
+		current := cluster.DeepCopy()
+		check(fc.Sync(ctx, current, nil))
+		check(fc.UpdateComponentStatus(current))
+		cluster.Status = current.Status
+		var got appv1.StatefulSet
+		check(c.Get(ctx, key, &got))
+		return &got
+	}
+	hash := func(st *appv1.StatefulSet) string { return st.Spec.Template.Annotations[sc.CoreConfigHashAnnotation] }
+	first := reconcile()
+	archive.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9230"
+	check(c.Update(ctx, archive))
+	if hash(reconcile()) != hash(first) {
+		t.Fatal("archive triggered a rollout")
+	}
+	cm.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9030\nsys_log_level=WARN"
+	check(c.Update(ctx, cm))
+	second := reconcile()
+	if hash(first) == hash(second) {
+		t.Fatal("auxiliary config masked the watched file")
+	}
+	second.Status = appv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 1, ReadyReplicas: 0}
+	check(c.Status().Update(ctx, second))
+	cluster.Spec.FeSpec.Image = "fe:fixed"
+	cm.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9040"
+	check(c.Update(ctx, cm))
+	corrected := reconcile()
+	container := corrected.Spec.Template.Spec.Containers[0]
+	if container.Image != "fe:fixed" || hash(corrected) == hash(second) {
+		t.Fatal("unready revision blocked a correction")
+	}
+	for _, name := range []string{v1.GenerateExternalServiceName(cluster, "fe"), v1.GenerateInternalCommunicateServiceName(cluster, "fe")} {
+		var service corev1.Service
+		check(c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, &service))
+		var target, port int32
+		for _, p := range service.Spec.Ports {
+			if p.Name == "query-port" {
+				target = p.TargetPort.IntVal
+			}
+		}
+		for _, p := range container.Ports {
+			if p.Name == "query-port" {
+				port = p.ContainerPort
+			}
+		}
+		if target != 9040 || port != target {
+			t.Fatalf("%s: service points to %d but pod listens on %d", name, target, port)
+		}
+	}
+	if hash(reconcile()) != hash(corrected) {
+		t.Fatal("correction retriggered")
 	}
 }

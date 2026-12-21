@@ -67,10 +67,7 @@ func (fc *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
 		return nil
 	}
 
-	newCmHash := fc.BuildCoreConfigmapStatusHash(context.Background(), cluster, v1.Component_FE)
-	cluster.Status.FEStatus.CoreConfigMapHashValue = newCmHash
-
-	return fc.ClassifyPodsByStatus(cluster.Namespace, cluster.Status.FEStatus, v1.GenerateStatefulSetSelector(cluster, v1.Component_FE), *cluster.Spec.FeSpec.Replicas, v1.Component_FE)
+	return fc.ClassifyConfigPods(cluster, v1.Component_FE, *cluster.Spec.FeSpec.Replicas)
 }
 
 // New construct a FeController.
@@ -98,10 +95,6 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		oldStatus = *(cluster.Status.FEStatus.DeepCopy())
 	}
 	fc.InitStatus(cluster, v1.Component_FE)
-
-	if cluster.Spec.EnableRestartWhenConfigChange {
-		fc.CompareConfigmapAndTriggerRestart(cluster, oldStatus, v1.Component_FE)
-	}
 
 	feSpec := cluster.Spec.FeSpec
 	//get the fe configMap for resolve ports.
@@ -151,10 +144,13 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		return err
 	}
 
-	if err = fc.prepareStatefulsetApply(ctx, cluster, oldStatus); err != nil {
+	if err = fc.prepareStatefulsetApply(ctx, cluster); err != nil {
 		return err
 	}
 
+	if err := fc.PrepareRestart(ctx, cluster, v1.Component_FE, oldStatus, config, st); err != nil {
+		return err
+	}
 	if err = k8s.ApplyStatefulSet(ctx, fc.K8sclient, st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {
 		fc.RestrictConditionsEqual(new, old)
 		return resource.StatefulSetDeepEqual(new, old, false)

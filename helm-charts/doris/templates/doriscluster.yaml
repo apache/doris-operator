@@ -31,6 +31,9 @@ metadata:
     {{- toYaml .Values.dorisCluster.annotations | nindent 4 }}
   {{- end }}
 spec:
+  {{- if .Values.dorisCluster.enableRestartWhenConfigChange }}
+  enableRestartWhenConfigChange: true
+  {{- end }}
   {{- if ne .Values.runtimeConfigPersistence nil }}
   runtimeConfigPersistence:
     {{- toYaml .Values.runtimeConfigPersistence | nindent 4 }}

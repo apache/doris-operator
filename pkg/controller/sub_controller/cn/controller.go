@@ -24,7 +24,6 @@ import (
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -80,10 +79,6 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 		return err
 	}
 
-	if dcr.Spec.EnableRestartWhenConfigChange {
-		cn.CompareConfigmapAndTriggerRestart(dcr, oldStatus, dorisv1.Component_CN)
-	}
-
 	cnSpec := dcr.Spec.CnSpec
 
 	config, err := cn.GetConfig(ctx, &cnSpec.ConfigMapInfo, dcr.Namespace)
@@ -112,11 +107,6 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 	if err := cn.CheckHostType(ctx, dcr, dorisv1.Component_CN); err != nil {
 		return err
 	}
-	// cn rolling restart, same checks as be: phase is Available and the restart time is useful.
-	if oldStatus.ComponentCondition.Phase == dorisv1.Available && cn.CheckRestartTimeAndInject(dcr, dorisv1.Component_CN) {
-		dcr.Status.CnStatus.ComponentCondition.Phase = dorisv1.Restarting
-	}
-
 	cnStatefulSet, err := cn.RenderStatefulSet(ctx, dcr, config)
 	if err != nil {
 		return err
@@ -142,6 +132,12 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 		return err
 	} else if pool := scaling.Find(dcr.Status.Elasticity, "cn"); pool != nil && pool.Action != nil {
 		return fmt.Errorf("cannot recreate CN with an active scaling action")
+	}
+	if dcr.Status.CnStatus == nil {
+		dcr.Status.CnStatus = &dorisv1.CnStatus{}
+	}
+	if err := cn.PrepareRestart(ctx, dcr, dorisv1.Component_CN, oldStatus, config, cnStatefulSet); err != nil {
+		return err
 	}
 	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
 		klog.Errorf("cn controller sync statefulset name=%s, namespace=%s,failed. message=%s.",
@@ -182,7 +178,12 @@ func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error
 		}
 	}
 
-	cs.CoreConfigMapHashValue = cn.BuildCoreConfigmapStatusHash(context.Background(), cluster, dorisv1.Component_CN)
+	if prev := cluster.Status.CnStatus; prev != nil {
+		cs.CoreConfigMapHashValue = prev.CoreConfigMapHashValue
+		if prev.ComponentCondition.Phase == dorisv1.Restarting {
+			cs.ComponentCondition.Phase = dorisv1.Restarting
+		}
+	}
 	cluster.Status.CnStatus = cs
 
 	// start autoscaler, the replicas should get from statefulset, statefulset's replicas will update by autoscaler when not set.
@@ -194,7 +195,7 @@ func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error
 
 	replicas := *est.Spec.Replicas
 	cs.AccessService = dorisv1.GenerateExternalServiceName(cluster, dorisv1.Component_CN)
-	return cn.ClassifyPodsByStatus(cluster.Namespace, &cs.ComponentStatus, dorisv1.GenerateStatefulSetSelector(cluster, dorisv1.Component_CN), replicas, dorisv1.Component_CN)
+	return cn.ClassifyConfigPods(cluster, dorisv1.Component_CN, replicas)
 }
 
 // autoscaler represents start autoscaler or not.
@@ -218,12 +219,13 @@ func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSe
 
 	//the statefulset equal should exclude pvc. pvc not allowed update when use statefulset manage, when use `operator` mode for management that pvc not allow updated in statetfulset spec.
 	cn.RestrictConditionsEqual(st, &est)
-	// Update replaces the template, so keep the last restart or the next pass rolls the pods again.
-	if restartedAt, ok := est.Spec.Template.Annotations[dorisv1.CNRestartAt]; ok && st.Spec.Template.Annotations[dorisv1.CNRestartAt] == "" {
-		if st.Spec.Template.Annotations == nil {
-			st.Spec.Template.Annotations = map[string]string{}
+	// Unlike a patch, a CN update replaces all template annotations.
+	for _, key := range []string{dorisv1.CNRestartAt, sub_controller.CoreConfigHashAnnotation} {
+		if prev, ok := est.Spec.Template.Annotations[key]; ok {
+			if _, supplied := st.Spec.Template.Annotations[key]; !supplied {
+				metav1.SetMetaDataAnnotation(&st.Spec.Template.ObjectMeta, key, prev)
+			}
 		}
-		st.Spec.Template.Annotations[dorisv1.CNRestartAt] = restartedAt
 	}
 	if !resource.StatefulSetDeepEqual(st, &est, excludeReplica) {
 		//if the replicas not zero, represent user have cancel autoscaler.
@@ -324,30 +326,12 @@ func (cn *Controller) DeleteAutoscaler(ctx context.Context, dcr *dorisv1.DorisCl
 	return nil
 }
 
-func (cn *Controller) GetConfig(ctx context.Context, configMapInfo *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	cms := resource.GetMountConfigMapInfo(*configMapInfo)
-	if len(cms) == 0 {
-		return make(map[string]interface{}), nil
-	}
-	configMaps, err := k8s.GetConfigMaps(ctx, cn.K8sclient, namespace, cms)
-	if err != nil {
-		klog.Errorf("CnController GetConfig get configmap failed, namespace: %s, err: %s \n", namespace, err.Error())
-	}
-	res, resolveErr := resource.ResolveConfigMaps(configMaps, dorisv1.Component_CN)
-	return res, utils.MergeError(err, resolveErr)
+func (cn *Controller) GetConfig(ctx context.Context, info *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, cn.K8sclient, info, namespace, dorisv1.Component_CN)
 }
 
-func (cn *Controller) getFeConfig(ctx context.Context, configMapInfo *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	cms := resource.GetMountConfigMapInfo(*configMapInfo)
-	if len(cms) == 0 {
-		return make(map[string]interface{}), nil
-	}
-	configMaps, err := k8s.GetConfigMaps(ctx, cn.K8sclient, namespace, cms)
-	if err != nil {
-		klog.Errorf("CnController GetFeConfig get configmap failed, namespace: %s, err: %s \n", namespace, err.Error())
-	}
-	res, resolveErr := resource.ResolveConfigMaps(configMaps, dorisv1.Component_FE)
-	return res, utils.MergeError(err, resolveErr)
+func (cn *Controller) getFeConfig(ctx context.Context, info *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, cn.K8sclient, info, namespace, dorisv1.Component_FE)
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
