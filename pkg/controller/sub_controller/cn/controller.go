@@ -352,9 +352,6 @@ func (cn *Controller) getFeConfig(ctx context.Context, configMapInfo *dorisv1.Co
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
-	if err := cn.CheckSharedPVCs(ctx, dcr, dorisv1.Component_CN, config); err != nil {
-		return nil, err
-	}
 	cnSpec := dcr.Spec.CnSpec
 	cnStatefulSet, err := cn.buildCnStatefulSet(dcr, config)
 	if err != nil {

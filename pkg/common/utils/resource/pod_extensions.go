@@ -20,6 +20,7 @@ package resource
 import (
 	"fmt"
 	"path"
+	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -118,7 +119,7 @@ func validateTemplateConflicts(st *appsv1.StatefulSet, ext *dorisv1.PodExtension
 	}
 	for i, m := range ext.ExtraVolumeMounts {
 		for _, p := range protected {
-			if MountPathsOverlap(p, m.MountPath) {
+			if p == m.MountPath || strings.HasPrefix(m.MountPath, p+"/") || strings.HasPrefix(p, m.MountPath+"/") {
 				return fmt.Errorf("extraVolumeMounts[%d].mountPath %q overlaps managed path %q", i, m.MountPath, p)
 			}
 		}

@@ -475,8 +475,8 @@ An empty component list selects all components. Both `$DORIS_HOME` and
 `${DORIS_HOME}` expand to the component directory. Updating the PVC contents
 does not trigger a restart.
 
-The Operator waits for a missing claim and rejects a claim without ReadWriteMany.
-Use a dedicated path outside configuration, data and other mounts. A legacy
-overlap with the same claim and path on the running StatefulSet produces a
-warning so you can migrate the files. The Operator does not provision, resize
-or remove the shared claim.
+Use a dedicated path outside configuration, data and other mounts. A shared
+path takes precedence over a component claim at the same path. Never point
+FE metadata or BE storage at a shared directory. Check the generated Pod
+mounts before changing an existing cluster. The Operator does not provision,
+resize or remove the shared claim.

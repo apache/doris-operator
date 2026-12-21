@@ -113,6 +113,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	fc.CheckConfigMountPath(cluster, v1.Component_FE)
 	fc.CheckSecretMountPath(cluster, v1.Component_FE)
 	fc.CheckSecretExist(ctx, cluster, v1.Component_FE)
+	fc.CheckSharedPVC(ctx, cluster)
 
 	//generate new fe service.
 	svc := resource.BuildExternalService(cluster, v1.Component_FE, config)
@@ -168,9 +169,6 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
-	if err := fc.CheckSharedPVCs(ctx, cluster, v1.Component_FE, config); err != nil {
-		return nil, err
-	}
 	st := fc.buildFEStatefulSet(cluster, config)
 	class := cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass
 	if class != "" {
