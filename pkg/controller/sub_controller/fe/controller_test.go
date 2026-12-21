@@ -284,3 +284,79 @@ func TestFERestartOnRenderedTemplate(t *testing.T) {
 		}
 	}
 }
+
+func TestFERolloutRecoversWhileUnready(t *testing.T) {
+	ctx := context.Background()
+	cluster := rootTestCluster()
+	cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass = ""
+	cluster.Spec.EnableRestartWhenConfigChange = true
+	cluster.Spec.FeSpec.ConfigMapInfo.ConfigMaps = []v1.MountConfigMapInfo{
+		{ConfigMapName: "archive", MountPath: "/other"}, {ConfigMapName: "real", MountPath: resource.ConfigEnvPath},
+	}
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "real", Namespace: cluster.Namespace}, Data: map[string]string{"fe.conf": "enable_fqdn_mode=true\nquery_port=9030\nsys_log_level=INFO"}}
+	archive := cm.DeepCopy()
+	archive.Name = "archive"
+	archive.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9130"
+	fc, c := newFeController(t, cm, archive)
+	check := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := client.ObjectKey{Namespace: cluster.Namespace, Name: v1.GenerateComponentStatefulSetName(cluster, v1.Component_FE)}
+	reconcile := func() *appv1.StatefulSet {
+		t.Helper()
+		current := cluster.DeepCopy()
+		check(fc.Sync(ctx, current, nil))
+		check(fc.UpdateComponentStatus(current))
+		cluster.Status = current.Status
+		var got appv1.StatefulSet
+		check(c.Get(ctx, key, &got))
+		return &got
+	}
+	hash := func(st *appv1.StatefulSet) string { return st.Spec.Template.Annotations[sc.CoreConfigHashAnnotation] }
+	first := reconcile()
+	archive.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9230"
+	check(c.Update(ctx, archive))
+	if hash(reconcile()) != hash(first) {
+		t.Fatal("archive triggered a rollout")
+	}
+	cm.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9030\nsys_log_level=WARN"
+	check(c.Update(ctx, cm))
+	second := reconcile()
+	if hash(first) == hash(second) {
+		t.Fatal("auxiliary config masked the watched file")
+	}
+	second.Status = appv1.StatefulSetStatus{CurrentRevision: "a", UpdateRevision: "b", UpdatedReplicas: 1, ReadyReplicas: 0}
+	check(c.Status().Update(ctx, second))
+	cluster.Spec.FeSpec.Image = "fe:fixed"
+	cm.Data["fe.conf"] = "enable_fqdn_mode=true\nquery_port=9040"
+	check(c.Update(ctx, cm))
+	corrected := reconcile()
+	container := corrected.Spec.Template.Spec.Containers[0]
+	if container.Image != "fe:fixed" || hash(corrected) == hash(second) {
+		t.Fatal("unready revision blocked a correction")
+	}
+	for _, name := range []string{v1.GenerateExternalServiceName(cluster, "fe"), v1.GenerateInternalCommunicateServiceName(cluster, "fe")} {
+		var service corev1.Service
+		check(c.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: name}, &service))
+		var target, port int32
+		for _, p := range service.Spec.Ports {
+			if p.Name == "query-port" {
+				target = p.TargetPort.IntVal
+			}
+		}
+		for _, p := range container.Ports {
+			if p.Name == "query-port" {
+				port = p.ContainerPort
+			}
+		}
+		if target != 9040 || port != target {
+			t.Fatalf("%s: service points to %d but pod listens on %d", name, target, port)
+		}
+	}
+	if hash(reconcile()) != hash(corrected) {
+		t.Fatal("correction retriggered")
+	}
+}

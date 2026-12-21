@@ -246,7 +246,7 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 		if c.renderErr == nil {
 			config := make(map[string]interface{})
 			if len(configMaps) != 0 {
-				config, c.renderErr = resource.ResolveConfigMaps(configMaps, item.kind)
+				config, c.renderErr = resource.ResolveMountedConfigMaps(item.base.ConfigMapInfo, configMaps, item.kind)
 			}
 			if c.renderErr == nil {
 				api.source, api.target = nil, nil

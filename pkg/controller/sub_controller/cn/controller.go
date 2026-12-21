@@ -24,7 +24,6 @@ import (
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -327,30 +326,12 @@ func (cn *Controller) DeleteAutoscaler(ctx context.Context, dcr *dorisv1.DorisCl
 	return nil
 }
 
-func (cn *Controller) GetConfig(ctx context.Context, configMapInfo *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	cms := resource.GetMountConfigMapInfo(*configMapInfo)
-	if len(cms) == 0 {
-		return make(map[string]interface{}), nil
-	}
-	configMaps, err := k8s.GetConfigMaps(ctx, cn.K8sclient, namespace, cms)
-	if err != nil {
-		klog.Errorf("CnController GetConfig get configmap failed, namespace: %s, err: %s \n", namespace, err.Error())
-	}
-	res, resolveErr := resource.ResolveConfigMaps(configMaps, dorisv1.Component_CN)
-	return res, utils.MergeError(err, resolveErr)
+func (cn *Controller) GetConfig(ctx context.Context, info *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, cn.K8sclient, info, namespace, dorisv1.Component_CN)
 }
 
-func (cn *Controller) getFeConfig(ctx context.Context, configMapInfo *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	cms := resource.GetMountConfigMapInfo(*configMapInfo)
-	if len(cms) == 0 {
-		return make(map[string]interface{}), nil
-	}
-	configMaps, err := k8s.GetConfigMaps(ctx, cn.K8sclient, namespace, cms)
-	if err != nil {
-		klog.Errorf("CnController GetFeConfig get configmap failed, namespace: %s, err: %s \n", namespace, err.Error())
-	}
-	res, resolveErr := resource.ResolveConfigMaps(configMaps, dorisv1.Component_FE)
-	return res, utils.MergeError(err, resolveErr)
+func (cn *Controller) getFeConfig(ctx context.Context, info *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, cn.K8sclient, info, namespace, dorisv1.Component_FE)
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.

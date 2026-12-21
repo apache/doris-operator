@@ -19,12 +19,10 @@ package sub_controller
 
 import (
 	"context"
-	"fmt"
 	"maps"
 	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	apps "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -73,11 +71,8 @@ func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.D
 			}
 		}
 		if current != hash {
-			if !configRolloutComplete(live) {
-				// Held components retain their stored status. Retry from the
-				// latest ConfigMap, coalescing changes during this rollout.
-				return condition.Wait(condition.ReasonWaitConfigRollout, fmt.Errorf("waiting for %s to finish its current rollout before applying the next configuration", live.Name))
-			}
+			// Let the StatefulSet accept a correction even when the previous
+			// template cannot start. Readiness only controls progress reporting.
 			status.ComponentCondition.Phase = v1.Restarting
 		}
 	}

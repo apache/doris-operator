@@ -20,7 +20,6 @@ package broker
 import (
 	"context"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
@@ -156,16 +155,6 @@ func (bk *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) 
 	return true, nil
 }
 
-func (bk *Controller) getFeConfig(ctx context.Context, feconfigMapInfo *v1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	cms := resource.GetMountConfigMapInfo(*feconfigMapInfo)
-	if len(cms) == 0 {
-		return make(map[string]interface{}), nil
-	}
-	feconfigMaps, err := k8s.GetConfigMaps(ctx, bk.K8sclient, namespace, cms)
-	if err != nil {
-		klog.Errorf("BrokerController getFeConfig fe config failed, namespace: %s,err: %s \n", namespace, err.Error())
-	}
-	res, resolveErr := resource.ResolveConfigMaps(feconfigMaps, v1.Component_FE)
-
-	return res, utils.MergeError(err, resolveErr)
+func (bk *Controller) getFeConfig(ctx context.Context, info *v1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, bk.K8sclient, info, namespace, v1.Component_FE)
 }

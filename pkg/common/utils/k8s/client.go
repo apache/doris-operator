@@ -434,7 +434,7 @@ func GetConfig(ctx context.Context, k8sclient client.Client, configMapInfo *dori
 	if err != nil {
 		klog.Errorf("GetConfig get configmap failed, namespace: %s,err: %s \n", namespace, err.Error())
 	}
-	res, resolveErr := resource.ResolveConfigMaps(configMaps, componentType)
+	res, resolveErr := resource.ResolveMountedConfigMaps(*configMapInfo, configMaps, componentType)
 	return res, utils.MergeError(err, resolveErr)
 }
 

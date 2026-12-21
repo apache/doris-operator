@@ -70,8 +70,6 @@ const (
 	ReasonManagementLoginFailed           = "ManagementLoginFailed"
 	// ReasonWaitFEAvailable means the FE access Service has no ready address yet.
 	ReasonWaitFEAvailable = "WaitFEAvailable"
-	// ReasonWaitConfigRollout defers a new config digest while a component rolls.
-	ReasonWaitConfigRollout = "WaitConfigRollout"
 	// ReasonWaitBackendUpgrade is a normal wait of an FE image update for the
 	// backends to finish their update.
 	ReasonWaitBackendUpgrade = "WaitBackendUpgrade"

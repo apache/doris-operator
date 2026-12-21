@@ -153,15 +153,23 @@ the component's `restartedAt` timestamp. Existing workloads without the
 digest keep their templates until a configuration change requires an update.
 The first observation of a legacy workload with no stored hash sets a baseline.
 
-If another edit arrives while the StatefulSet is rolling, the Reconciled
-condition reports `WaitConfigRollout`. When the current revision is ready,
-the Operator reads the latest settings again. The component status hash
-identifies the submitted configuration. Check the StatefulSet rollout and
-the effective settings in Doris as well. Runtime overrides on disk survive
-a restart, and a mounted ConfigMap may change while a Pod is starting.
+The default startup mount (`/etc/doris`) takes precedence over copies of
+the same file mounted elsewhere. With only custom mount paths, the existing
+file search applies and the component has no automatic restart trigger.
 
-If a bad startup configuration prevents a Pod from becoming Ready, correct
-the ConfigMap and check the failing Pod's logs. A Pod that already copied
-the bad file may require replacement to repeat startup preparation. Keep
-enough healthy voting FE replicas during maintenance. This option does
-not change replica balancing or repair settings.
+The Operator submits the latest template even while an earlier version is
+starting. A failed startup must not prevent a corrected template from being
+submitted. Kubernetes controls Pod replacement. Check the StatefulSet rollout
+and the effective settings in Doris. A mounted ConfigMap can change during
+startup and persisted runtime overrides survive a restart.
+
+Disabling automatic restarts does not undo an existing template annotation.
+The status hash may reflect a newer observation than the running Pods.
+Re-enabling the option can roll a workload that has an older template digest.
+A legacy workload without a digest uses the stored status as its baseline.
+
+If startup fails, correct the configuration and verify the new template
+before replacing a stuck Pod. Ensure FE voting quorum and durable storage
+before a rollout. Single-replica components can be unavailable during a
+restart, and Pod replacement discards emptyDir contents. This option leaves
+replica balancing and repair settings unchanged.
