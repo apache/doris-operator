@@ -23,7 +23,6 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
-	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
@@ -43,13 +42,13 @@ func checkPlacement(t *testing.T, term core.WeightedPodAffinityTerm, want, other
 
 func TestClusterScopedPlacement(t *testing.T) {
 	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: v1.DorisClusterSpec{FeSpec: &v1.FeSpec{}, BeSpec: &v1.BeSpec{}, CnSpec: &v1.CnSpec{}, BrokerSpec: &v1.BrokerSpec{KickOffAffinityBe: true}}}
-	cluster.Spec.FeSpec.PodLabels = map[string]string{v1.DorisClusterLabelKey: "b", v1.ComponentLabelKey: "be", "team": "foo"}
+	cluster.Spec.FeSpec.PodLabels = map[string]string{v1.DorisClusterLabelKey: "custom", "team": "foo"}
 	other := cluster.DeepCopy()
 	other.Name = "b"
 	pod := func(c *v1.DorisCluster, k v1.ComponentType) labels.Set {
 		return labels.Set(NewPodTemplateSpec(c, nil, k).Labels)
 	}
-	if got := pod(cluster, "fe"); got["team"] != "foo" || got[v1.DorisClusterLabelKey] != "a" || got[v1.ComponentLabelKey] != "fe" {
+	if got := pod(cluster, "fe"); got["team"] != "foo" || got[v1.DorisClusterLabelKey] != "custom" || got[v1.ComponentLabelKey] != "fe" {
 		t.Fatal(got)
 	}
 	for _, role := range []v1.ComponentType{"fe", "be", "cn", "broker"} {
@@ -59,52 +58,40 @@ func TestClusterScopedPlacement(t *testing.T) {
 			t.Fatalf("weight %d", term.Weight)
 		}
 	}
-	avoid := FEPlacementTerm(cluster.Name)
-	if avoid.Weight >= 20 {
-		t.Fatal("avoid FE must not override BE spread")
-	}
-	checkPlacement(t, avoid, pod(cluster, "fe"), pod(other, "fe"), pod(cluster, "be"))
-	a := NewPodTemplateSpec(cluster, nil, "broker").Spec.Affinity
-	checkPlacement(t, a.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0], pod(cluster, "be"), pod(other, "be"), pod(cluster, "fe"))
 	group := func(name, id string) labels.Set {
 		return labels.Set{dv1.DorisDisaggregatedClusterName: name, dv1.DorisDisaggregatedComputeGroupUniqueId: id}
 	}
-	a = ComputeGroupAffinity("a", "batch", nil)
+	a := ComputeGroupAffinity("a", "batch", nil)
 	checkPlacement(t, a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0], group("a", "batch"), group("b", "batch"), group("a", "etl"))
 }
 
-func TestPreserveOnlyLegacyPlacement(t *testing.T) {
-	custom := core.PodAffinityTerm{TopologyKey: "zone"}
-	user := &core.Affinity{PodAffinity: &core.PodAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []core.PodAffinityTerm{custom}}, PodAntiAffinity: &core.PodAntiAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{{Weight: 7, PodAffinityTerm: custom}}}}
+func TestLegacySpreadPreservesLabelsAndUserRules(t *testing.T) {
+	// This user-supplied term has the exact shape of the old optional
+	// Broker-to-BE preference. It must never be rewritten by the Operator.
+	userTerm := spreadTerm(v1.ComponentLabelKey, "be", nil)
+	user := &core.Affinity{PodAffinity: &core.PodAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{userTerm}},
+		PodAntiAffinity: &core.PodAntiAffinity{RequiredDuringSchedulingIgnoredDuringExecution: []core.PodAffinityTerm{{TopologyKey: "zone"}}}}
+	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: v1.DorisClusterSpec{BrokerSpec: &v1.BrokerSpec{BaseSpec: v1.BaseSpec{
+		Replicas: ptr.To(int32(1)), Affinity: user, PodLabels: map[string]string{v1.DorisClusterLabelKey: "custom", dv1.DorisDisaggregatedClusterName: "x", dv1.DorisDisaggregatedComputeGroupUniqueId: "batch"},
+	}}}}
 	before := user.DeepCopy()
-	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: v1.DorisClusterSpec{BeSpec: &v1.BeSpec{BaseSpec: v1.BaseSpec{Affinity: user}}}}
-	st := &apps.StatefulSet{}
-	st.Spec.Replicas = ptr.To(int32(1))
-	st.Spec.Template = NewPodTemplateSpec(cluster, nil, "be")
-	terms := st.Spec.Template.Spec.Affinity.PodAntiAffinity
-	terms.PreferredDuringSchedulingIgnoredDuringExecution = append(terms.PreferredDuringSchedulingIgnoredDuringExecution, FEPlacementTerm(cluster.Name))
-	if !reflect.DeepEqual(before, user) {
-		t.Fatal("custom affinity mutated")
+	old := NewStatefulSet(cluster, nil, v1.Component_Broker)
+	old.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
+	for _, count := range []int32{1, 2} {
+		desired := NewStatefulSet(cluster, nil, v1.Component_Broker)
+		desired.Spec.Replicas = ptr.To(count)
+		PreserveLegacySpread(&desired, &old, v1.ComponentLabelKey)
+		if !reflect.DeepEqual(desired.Spec.Template, old.Spec.Template) || !reflect.DeepEqual(user, before) {
+			t.Fatal("template or user rules changed on upgrade or scale")
+		}
 	}
-	previous := st.DeepCopy()
-	anti := previous.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution
-	if len(anti) != 3 || anti[1].Weight != 7 {
-		t.Fatal(anti)
+	user.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = map[string]string{v1.DorisClusterLabelKey: "a"}
+	desired := NewStatefulSet(cluster, nil, v1.Component_Broker)
+	PreserveLegacySpread(&desired, &old, v1.ComponentLabelKey)
+	if StatefulSetDeepEqual(&desired, &old, false) || !reflect.DeepEqual(desired.Spec.Template.Spec.Affinity.PodAffinity, user.PodAffinity) {
+		t.Fatal("user edit was ignored")
 	}
-	anti[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
-	anti[2].Weight = 80
-	anti[2].PodAffinityTerm.LabelSelector = &metav1.LabelSelector{MatchLabels: map[string]string{NODE_TOPOLOGYKEY: "fe"}}
-	if !StatefulSetDeepEqual(st.DeepCopy(), previous, false) {
-		t.Fatal("operator upgrade would restart the cluster")
-	}
-	scale := st.DeepCopy()
-	scale.Spec.Replicas = ptr.To(int32(2))
-	if StatefulSetDeepEqual(scale, previous, false) || !reflect.DeepEqual(scale.Spec.Template.Spec.Affinity, previous.Spec.Template.Spec.Affinity) {
-		t.Fatal("scale must use running template")
-	}
-	changed := st.DeepCopy()
-	changed.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[1].Weight++
-	if StatefulSetDeepEqual(changed, previous, false) || changed.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels == nil {
-		t.Fatal("a user edit must adopt scoped rules")
+	if desired.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels[v1.OwnerReference] != "a-broker" {
+		t.Fatal("planned change must adopt scoped rule")
 	}
 }

@@ -263,7 +263,7 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 
 	builtIn := !skipInit && (componentType == v1.Component_BE || componentType == v1.Component_CN)
 	constructInitContainers(&pts.Spec, builtIn, spec.Image, spec.ImagePullPolicy, spec.SystemInitialization)
-	pts.Spec.Affinity = ClusterAffinity(dcr, componentType, spec.Affinity)
+	pts.Spec.Affinity = clusterAffinity(dcr, componentType, spec.Affinity)
 
 	return pts
 }

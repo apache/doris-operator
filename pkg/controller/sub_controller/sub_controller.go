@@ -402,6 +402,7 @@ func (d *SubDefaultController) RestrictConditionsEqual(nst *appv1.StatefulSet, e
 	if len(est.Spec.VolumeClaimTemplates) != 0 {
 		nst.Spec.VolumeClaimTemplates = est.Spec.VolumeClaimTemplates
 	}
+	resource.PreserveLegacySpread(nst, est, dorisv1.ComponentLabelKey)
 }
 
 // RecycleResources pvc resource for recycle

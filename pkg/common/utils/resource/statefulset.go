@@ -240,14 +240,6 @@ func StatefulsetDeepEqualWithKey(new, old *appv1.StatefulSet, annoKey string, ex
 	if annoKey == "" {
 		annoKey = v1.ComponentResourceHash
 	}
-	// Avoid an unrequested rollout when upgrading the Operator or scaling.
-	// A subsequent change to the Pod template adopts the scoped rules.
-	if new.Spec.Template.Spec.Affinity != nil && old.Spec.Template.Spec.Affinity != nil && !equality.Semantic.DeepEqual(new.Spec.Template.Spec.Affinity, old.Spec.Template.Spec.Affinity) {
-		candidate := normalizedPodTemplate(new.Spec.Template, new.Spec.Template)
-		if legacyAffinity(&candidate) && equality.Semantic.DeepEqual(candidate, normalizedPodTemplate(old.Spec.Template, new.Spec.Template)) {
-			new.Spec.Template.Spec.Affinity = old.Spec.Template.Spec.Affinity.DeepCopy()
-		}
-	}
 	annotations := NewAnnotations(Annotations(new.Annotations))
 	annotations[annoKey] = hash.HashObject(statefulSetHashObject(new, excludeReplicas))
 	new.Annotations = annotations

@@ -30,20 +30,19 @@ The Operator dry-runs Pod admission when a nonempty class changes. If admission 
 
 ## Default placement
 
-The Operator prefers separate hosts for replicas of the same component in
-one DorisCluster (weight 20). It matches both `app.doris.cluster` and
-`app.kubernetes.io/component`. The Operator sets these identity labels even
-if a component supplies conflicting Pod labels. BE Pods also prefer to avoid
-FE Pods of this cluster (weight 15). Set `beSpec.enableFeAffinity: true` to
-prefer placing them together instead. The optional Broker preference for
-BE also targets only this cluster.
+The Operator prefers separate hosts for replicas of a component in the
+same DorisCluster (weight 20). It matches the component together with the
+existing StatefulSet owner label, which contains the cluster name. For
+example, BE Pods of cluster `east` use `app.doris.ownerreference/name=east-be`.
+This also works with a custom `app.doris.cluster` label. The Operator keeps
+the existing cross-component preferences and user rules.
 
-In a DorisDisaggregatedCluster, compute groups match both cluster and group
-name. FE and MetaService keep their existing cluster-wide preference.
-These preferences add to user rules and do not guarantee separate hosts.
-Use required Pod anti-affinity when separation is mandatory and capacity
-allows it.
+Compute groups match both the disaggregated cluster name and the group ID.
+FE and MetaService keep their cluster-wide preferences. These are soft
+preferences. Use required anti-affinity if separation is mandatory and
+capacity permits it.
 
-An Operator upgrade preserves an otherwise unchanged legacy template.
-The next Pod template change, such as a planned image update, adopts
-the new preferences. Changing the replica count alone keeps the old rules.
+Upgrading the Operator or changing only the replica count preserves the
+previous spread rule. A planned template change, such as an image update,
+adopts the scoped rule. Until then, existing Pods with old preferences
+can still affect the scheduling of Pods from another cluster.
