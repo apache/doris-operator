@@ -1,3 +1,32 @@
-# example guide
-example guide to explain all examples usage scenarios. examples not cover all situation on real environment, it help user how to custom dorisCluster resource more easily.
-if `examples` not match your all demand, you can reference the [api.md](../../doc/api.md) and [crd](../../api/doris/v1/types.go) definition to config.
+# Example manifests
+
+[Choose a deployment mode](../operation/multi_deployment.md) and start with
+one example. Several manifests use the same cluster name. Applying them in
+sequence can change an existing cluster. Review image tags, namespaces,
+credentials, storage and placeholders before running
+[`dorisctl preflight`](../dorisctl_usage.md#preflight).
+
+## DorisCluster
+
+- [FE and BE test cluster](doriscluster-sample.yaml) with ephemeral storage
+- [Persistent volumes with a StorageClass](doriscluster-sample-storageclass.yaml)
+- [ConfigMaps](doriscluster-sample-configmap.yaml) with [fe.conf](fe.conf) and [be.conf](be.conf)
+- [BE node initialization](doriscluster-sample-system-params.yaml)
+- [FE Observers](doriscluster-sample-fe-observer.yaml) and [Brokers](doriscluster-sample-broker.yaml)
+- [Compute nodes](doriscluster-sample-cn.yaml) and [legacy CN autoscaling](doriscluster-sample-cn-autoscaler.yaml)
+
+See the [API reference](../api.md) and [DorisCluster types](../../api/doris/v1/types.go)
+for field definitions.
+
+## DorisDisaggregatedCluster
+
+- [Two compute groups](disaggregated/cluster/ddc-sample.yaml) or [a single FE](disaggregated/cluster/ddc-single-fe.yaml)
+- [FoundationDB ConfigMap](disaggregated/cluster/ddc-fdb-conf.yaml) or [connection string](disaggregated/cluster/ddc-fdb-address.yaml)
+- [Persistent volumes](disaggregated/cluster/ddc-pvc.yaml) and [ConfigMaps](disaggregated/cluster/ddc-configmap.yaml)
+- [Affinity](disaggregated/cluster/ddc-affinity.yaml), [host aliases and environment variables](disaggregated/cluster/ddc-hosts-and-env.yaml)
+- [ClusterIP](disaggregated/cluster/ddc-service-clusterip.yaml), [NodePort](disaggregated/cluster/ddc-service-nodeport.yaml) and [LoadBalancer](disaggregated/cluster/ddc-service-loadbalancer.yaml) Services
+
+See the [API reference](../disaggregated_api.md) and
+[DorisDisaggregatedCluster types](../../api/disaggregated/v1/types.go).
+Before reducing replicas or removing a group, review the
+[scale-in procedure](../operation/scale_up_down.md#disaggregated-compute-group-decommission).

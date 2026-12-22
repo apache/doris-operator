@@ -470,7 +470,7 @@ map[string]string
 </td>
 <td>
 <em>(Optional)</em>
-<p>(Optional) If specified, the pod&rsquo;s nodeSelector，displayName=&ldquo;Map of nodeSelectors to match when scheduling pods on nodes&rdquo;</p>
+<p>(Optional) If specified, the pod&rsquo;s nodeSelector, displayName=&ldquo;Map of nodeSelectors to match when scheduling pods on nodes&rdquo;</p>
 </td>
 </tr>
 <tr>
@@ -647,7 +647,7 @@ bool
 Default value is &lsquo;false&rsquo;.
 Enabling it means that the container must be started in privileged mode.
 Please confirm whether the host machine and k8s cluster allow it.
-Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/admin-manual/resource-admin/workload-group">https://doris.apache.org/docs/admin-manual/resource-admin/workload-group</a></p>
+Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/4.x/admin-manual/workload-management/workload-group/">https://doris.apache.org/docs/4.x/admin-manual/workload-management/workload-group/</a></p>
 </td>
 </tr>
 <tr>

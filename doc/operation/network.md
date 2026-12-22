@@ -1,19 +1,24 @@
-[中文](network_cn.md) | English
-
-
 # Access the Doris cluster
 
-
-In Kubernetes, a Service is a resource that defines a set of pods and provides stable access to this set of pods, so it can be associated with a set of pods.
-Deploying a cluster through Doris-Operator will automatically generate corresponding Service resources according to the `spec.*Spec.service` configuration. Currently, ClusterIP, LoadBalancer and NodePort modes are supported. Support users’ access needs in different scenarios.
+The Operator creates Kubernetes Services so clients can reach Doris as Pods
+change. For a `DorisCluster`, set `spec.feSpec.service.type` and
+`spec.beSpec.service.type` independently. Each supports `ClusterIP`,
+`LoadBalancer` and `NodePort`.
 
 ## Access within the Kubernetes cluster
+
 ### ClusterIP mode
-Doris provides `ClusterIP` access within the kubernetes cluster by default on kubernetes. For FE and BE components, we provide corresponding Service resources for users to use on demand on kubernetes. Use the following command to view the Service of the corresponding component. The Service naming rule provided by Doris-Operator is `{clusterName}-{fe/be}-service`.
-```shell
-$ kubectl -n {namespace} get service
+
+By default, clients inside Kubernetes can connect to the ClusterIP Services
+`<cluster-name>-fe-service` and `<cluster-name>-be-service`. List them in
+the namespace where you deployed Doris.
+
+```sh
+kubectl -n "$namespace" get service
 ```
-During use, please replace {namespace} with the namespace specified during deployment. Take our default sample deployed Doris cluster as an example:
+
+The examples below use a cluster with three FEs and three BEs.
+
 ```yaml
 apiVersion: doris.selectdb.com/v1
 kind: DorisCluster
@@ -232,128 +237,83 @@ doriscluster-sample-be-service    NodePort    10.152.183.24    <none>        906
 ```
 
 ## Doris data exchange
-### Stream load
-[Stream load](https://doris.apache.org/docs/dev/data-operate/import/import-way/stream-load-manual) is a synchronous import method. Users send requests to import local files or data streams into Doris by sending HTTP protocol.
-In a regular deployment, users submit import commands via the HTTP protocol. Generally, users will submit the request to FE, and FE will forward the request to a certain BE through the HTTP redirect command. However, in a Kubernetes-based deployment scenario, it is recommended that users **directly submit the import command to BE's Srevice**, and then the Service will be load balanced to a certain BE pod based on Kubernetes rules.
-The actual effects of these two operations are the same. When Flink or Spark uses the official connector to submit, the write request can also be submitted to the BE Service.
+
+### Stream Load
+
+[Stream Load](https://doris.apache.org/docs/4.x/data-operate/import/import-way/stream-load-manual/)
+imports files or streams over HTTP. An FE normally redirects the request to
+a BE. A client outside Kubernetes may be unable to resolve the BE's Pod name.
+In that case, send the request directly to the BE Service, which routes it
+to a BE Pod. Flink and Spark connectors can also use the BE Service for writes.
 
 ### ErrorURL
-When import methods such as [Stream load](https://doris.apache.org/docs/dev/data-operate/import/import-way/stream-load-manual) and [Routine load](https://doris.apache.org/docs/dev/data-operate/import/import-way/routine-load-manual)
-These import methods will print `errorURL` or `tracking_url` in the return structure or log when encountering errors such as incorrect data format. You can locate the cause of the import error by visiting this link.
-However, this URL is only accessible within the internal environment of a specific BE node container in a Kubernetes deployed cluster.
 
-The following scenario takes the errorURL returned by Doris as an example:
-```http://doriscluster-sample-be-2.doriscluster-sample-be-internal.doris.svc.cluster.local:8040/api/_load_error_log?file=__shard_1/error_log_insert_stmt_af474190276a2e9c-49bb9d175b8e968e_af474190276a2e9c_49bb9d175b8e968e```
+Stream Load and [Routine Load](https://doris.apache.org/docs/4.x/data-operate/import/import-way/routine-load-manual/)
+can report a URL in the response or logs when a row fails to load. The
+error log belongs to the BE that processed the request. A load-balanced
+Service could send you to a different BE.
 
-**1. Kubernetes cluster internal access**
+For example, suppose the returned `ErrorURL` or `tracking_url` is
+`http://doriscluster-sample-be-2.doriscluster-sample-be-internal.doris.svc.cluster.local:8040/api/_load_error_log?file=__shard_1/error_log_insert_stmt_example`.
+The first DNS label identifies the Pod, `doriscluster-sample-be-2`, in
+namespace `doris`. Keep the full path and query string from your own URL
+when replacing the host and port.
 
-You need to obtain the access method of BE's Service or pod through the `kubectl get service` or `kubectl get pod -o wide` command, replace the domain name and port of the original URL, and then access again.
+#### From inside the cluster
 
-for example:
-```shell
-$ kubectl get pod -o wide
-NAME                       READY   STATUS    RESTARTS     AGE   IP           NODE                      NOMINATED NODE   READINESS GATES
-doriscluster-sample-be-0   1/1     Running   0            9h    10.0.2.105   10-0-2-47.ec2.internal    <none>           <none>
-doriscluster-sample-be-1   1/1     Running   0            9h    10.0.2.104   10-0-2-5.ec2.internal     <none>           <none>
-doriscluster-sample-be-2   1/1     Running   0            9h    10.0.2.103   10-0-2-6.ec2.internal     <none>           <none>
-doriscluster-sample-fe-0   1/1     Running   0            9h    10.0.2.102   10-0-2-47.ec2.internal    <none>           <none>
-doriscluster-sample-fe-1   1/1     Running   0            9h    10.0.2.101   10-0-2-5.ec2.internal     <none>           <none>
-doriscluster-sample-fe-2   1/1     Running   0            9h    10.0.2.100   10-0-2-6.ec2.internal     <none>           <none>
+Use the Pod hostname directly. If it does not resolve, look up that Pod's
+IP address and substitute it in the URL, keeping port `8040` in this example.
+
+```sh
+kubectl -n doris get pod doriscluster-sample-be-2 -o wide
 ```
-The above errorURL is changed to:
-```http://10.0.2.103:8040/api/_load_error_log?file=__shard_1/error_log_insert_stmt_af474190276a2e9c-49bb9d175b8e968e_af474190276a2e9c_49bb9d175b8e968e```
 
+#### From outside the cluster
 
-**2. NodePort mode for external access to Kubernetes cluster**
+For a one-time check, forward a local port to the specific Pod and use
+`127.0.0.1:18040` in the URL. Stop the forwarding session after the check.
 
-Obtaining error report details from outside Kubernetes requires additional bridging means. The following are the processing steps for using NodePort mode Service when deploying Doris. Obtain error report details by creating a new Service:
-Handle Service template be_streamload_errror_service.yaml:
+```sh
+kubectl -n doris port-forward pod/doriscluster-sample-be-2 18040:8040
+```
+
+If you need a temporary NodePort or LoadBalancer Service, restrict access
+to trusted clients. Save the following as `be-error-service.yaml`, replacing
+the Pod name and web server port with the values from your URL. For a
+load balancer, change `type` to `LoadBalancer` before applying the file.
+
 ```yaml
 apiVersion: v1
 kind: Service
 metadata:
-  labels:
-    app.doris.service/role: debug
-    app.kubernetes.io/component: be
   name: doriscluster-detail-error
 spec:
-  externalTrafficPolicy: Cluster
-  internalTrafficPolicy: Cluster
-  ipFamilies:
-    - IPv4
-  ipFamilyPolicy: SingleStack
-  ports:
-    - name: webserver-port
-      port: 8040
-      protocol: TCP
-      targetPort: 8040
-  selector:
-    app.kubernetes.io/component: be
-    statefulset.kubernetes.io/pod-name: ${podName}
-  sessionAffinity: None
   type: NodePort
-```
-Use the following command to view the mapping of Service 8040 port on the host machine
-```shell
-$ kubectl get service -n doris doriscluster-detail-error
-NAME TYPE CLUSTER-IP EXTERNAL-IP PORT(S) AGE
-doriscluster-detail-error NodePort 10.152.183.35 <none> 8040:31201/TCP 32s
-```
-Use the IP of any host and the NodePort (31201) port obtained above to access and replace errorURL to obtain a detailed error report.
-The above errorURL is changed to:
-```http://10.152.183.35:31201/api/_load_error_log?file=__shard_1/error_log_insert_stmt_af474190276a2e9c-49bb9d175b8e968e_af474190276a2e9c_49bb9d175b8e968e```
-
-**3. Access LoadBalancer mode from outside the Kubernetes cluster**
-
-Obtaining error report details from outside Kubernetes requires additional bridging means. The following are the processing steps for using the LoadBalancer mode Service when deploying Doris. Obtain error report details by creating a new Service:
-Handle Service template be_streamload_errror_service.yaml:
-```yaml
-apiVersion: v1
-kind: Service
-metadata:
-  labels:
-    app.doris.service/role: debug
+  selector:
     app.kubernetes.io/component: be
-  name: doriscluster-detail-error
-spec:
-  externalTrafficPolicy: Cluster
-  internalTrafficPolicy: Cluster
-  ipFamilies:
-    - IPv4
-  ipFamilyPolicy: SingleStack
+    statefulset.kubernetes.io/pod-name: doriscluster-sample-be-2
   ports:
     - name: webserver-port
       port: 8040
-      protocol: TCP
       targetPort: 8040
-  selector:
-    app.kubernetes.io/component: be
-    statefulset.kubernetes.io/pod-name: ${podName}
-  sessionAffinity: None
-  type: LoadBalancer
-```
-`podName` is replaced with the highest-level domain name of errorURL: `doriscluster-sample-be-2`.
-
-In the `namespace` deployed by Doris (generally the default is `doris`, use `doris` for the following operations), use the following command to deploy the service processed above:
-
-```shell
-$ kubectl apply -n doris -f be_streamload_errror_service.yaml
 ```
 
-Use the following command to view the mapping of Service 8040 port on the host machine
-```shell
-$ kubectl get service -n doris doriscluster-detail-error
-NAME                         TYPE          CLUSTER-IP       EXTERNAL-IP                                                              PORT(S)           AGE
-doriscluster-detail-error    LoadBalancer  172.20.183.136   ac4828493dgrftb884g67wg4tb68gyut-1137856348.us-east-1.elb.amazonaws.com  8040:32003/TCP    14s
+Create the Service in the BE Pod's namespace and check its address and port.
+
+```sh
+kubectl -n doris apply -f be-error-service.yaml
+kubectl -n doris get service doriscluster-detail-error
 ```
 
-Use `EXTERNAL-IP` and Port (8040) port access to replace errorURL to obtain a detailed error report.
-The above errorURL is changed to:
-```http://ac4828493dgrftb884g67wg4tb68gyut-1137856348.us-east-1.elb.amazonaws.com:8040/api/_load_error_log?file=__shard_1/error_log_insert_stmt_af474190276a2e9c-49bb9d175b8e968 e_af474190276a2e9c_49bb9d175b8e968e```
+- **NodePort** — If `PORT(S)` shows `8040:31201/TCP`, use a reachable node IP
+  from `kubectl get nodes -o wide` and port `31201`, for example `10.16.10.8:31201`.
+- **LoadBalancer** — Wait for `EXTERNAL-IP` to show an address or hostname.
+  Use that address with the Service port, for example `lb.example.com:8040`.
 
-Note: For the above method of setting up access outside the cluster, it is recommended to clear the current Service after use. The reference command is as follows:
-```shell
-$ kubectl delete service -n doris doriscluster-detail-error
+Delete the temporary Service after reading the error log.
+
+```sh
+kubectl -n doris delete service doriscluster-detail-error
 ```
 
 ## Compute group Services in a disaggregated cluster

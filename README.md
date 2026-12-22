@@ -1,7 +1,8 @@
-English | [中文](README-CN.md)
 # doris-operator
-Doris-Operator for doris creates, configures and manages doris cluster running on kubernetes. Operator provide deploy and manage fe, be, cn，broker components.
-Users custom `DorisCluster` CRD to deploy doris as demand.
+
+Doris Operator creates, configures and manages Apache Doris clusters on Kubernetes.
+Use a `DorisCluster` resource for integrated storage and compute, or a
+`DorisDisaggregatedCluster` resource for separate storage and compute.
 
 [![License](https://img.shields.io/badge/license-Apache%202-4EB1BA.svg?color=f5deb3)](https://www.apache.org/licenses/LICENSE-2.0.html)
 [![Operator Release](https://img.shields.io/github/v/release/apache/doris-operator?color=00FFFF)](https://github.com/apache/doris-operator/releases)
@@ -12,15 +13,18 @@ Users custom `DorisCluster` CRD to deploy doris as demand.
 [![docs](https://img.shields.io/website?url=https%3A%2F%2Fdoris.apache.org%2Fdocs%2F4.x%2Finstall%2Fdeploy-on-kubernetes%2Fintegrated-storage-compute%2Finstall-doris-operator%2F&label=docs&color=7FFF00)](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-operator/)
 
 ## Features
-- Realized Doris management by custom DorisCluster resource.
-- Safe Doris cluster configuration & topology changes.
-- Custom node configuration and attributes.
-- Provide the debug ability in container when the service crashed.
-- Support deploy storage-compute separation mode of Doris.
+
+- Deploy and scale frontends (FEs), backends (BEs), compute nodes (CNs) and Brokers.
+- Manage the Meta Service and compute groups in disaggregated clusters.
+- Customize [persistent storage and configuration](doc/operation/persistent_volume.md) for each component.
+- Mount Kerberos configuration and keytabs with `spec.kerberosInfo`.
+- Coordinate [rolling image upgrades](doc/operation/upgrade_order.md) across components.
+- [Debug a container](doc/operation/doris_debug_crashloopbackoff.md) when a Doris process fails to start.
 
 ## Requirements
+
 - Kubernetes 1.19+
-- Doris's components need 8c cpu and 8G memory at least to normal start.
+- At least 8 CPU cores and 8 GB of memory for FE and BE startup.
 
 ## Installation
 
@@ -57,7 +61,7 @@ kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample.yaml"
 >[!WARNING]
 >When you provide `fe.conf` in a ConfigMap, it must set `enable_fqdn_mode = true`. Kubernetes deployments support only FQDN mode, and the Operator rejects a new cluster whose `fe.conf` leaves it out, or whose BE, CN or Broker sets the environment variable `HOST_TYPE=IP`. Please refer to [the official doc](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster) for how to use, and to [FQDN mode](doc/operation/fqdn_mode.md) for clusters that already run in IP mode.
 
-For installations from this branch, see [Operator permissions and optional validation](doc/operation/operator_rbac.md).
+The default installation from this branch runs without an admission webhook. See [Operator permissions and optional validation](doc/operation/operator_rbac.md).
 When upgrading standalone YAML, check for old webhook registrations left behind by `kubectl apply`.
 
 ### Installing from source
@@ -78,25 +82,32 @@ definitions, use `make uninstall`. It checks all namespaces first and stops if
 either kind of Doris cluster still exists or the check fails.
 
 ## Documentation
-- integration of storage and computation
-  - [deploy doris operator on kubernetes](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-operator/)
-  - [config doris to deploy](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)
-  - [deploy doris on kubernetes](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-cluster/)
-  - [how to access doris cluster in kubernetes](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/access-cluster/)
-  - [cluster operation](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/cluster-operation/)
-- separation of storage and computation
-  - [quick start](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/install-doris-cluster/)
-  - [deploy foundationDB](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/install-fdb/)
-  - [config meta service](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/config-ms/)
-  - [config fe specification](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/config-fe/)
-  - [config compute specification](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/config-cg/)
 
-## Documentation
+Start with the [Operator user guide](doc/how_to_use.md) for deployment examples,
+cluster operations and API references. Use [`dorisctl`](doc/dorisctl_usage.md)
+to check a deployment or inspect a running node.
 
 - [Runtime configuration persistence and migration](doc/operation/runtime_config_persistence.md)
 - [Custom init containers and shared volumes](doc/operation/custom_init_containers.md)
 
+### Integrated storage and compute
+
+- [Install Doris Operator](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-operator/)
+- [Configure the cluster](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)
+- [Deploy the cluster](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-doris-cluster/)
+- [Connect to the cluster](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/access-cluster/)
+- [Operate the cluster](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/cluster-operation/)
+
+### Separate storage and compute
+
+- [Deploy a disaggregated cluster](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/install-doris-cluster/)
+- [Deploy FoundationDB](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/install-fdb/)
+- [Configure the Meta Service](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/config-ms/)
+- [Configure FEs](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/config-fe/)
+- [Configure compute groups](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/config-cg/)
+
 ## Open source support
-- [CN Forum](https://ask.selectdb.com/)
-- [github issues](https://github.com/apache/doris-operator/issues)
+
+- [Community forum (Chinese)](https://ask.selectdb.com/)
+- [GitHub issues](https://github.com/apache/doris-operator/issues)
 - [Slack](https://apachedoriscommunity.slack.com/archives/C02T886T5AR)

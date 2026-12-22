@@ -33,6 +33,7 @@ kubectl -n default patch doriscluster doriscluster-sample --type merge --patch '
 ```
 **check result**
 ```shell
+kubectl -n default get pods -l "app.kubernetes.io/component=fe"
 NAME                       READY   STATUS    RESTARTS   AGE
 doriscluster-sample-fe-2   1/1     Running   0          9m37s
 doriscluster-sample-fe-1   1/1     Running   0          9m37s

@@ -1,5 +1,3 @@
-English | [中文](delete_cluster_cn.md)
-
 # Delete a Doris Cluster
 
 Deleting a DorisCluster or a DorisDisaggregatedCluster stops its Pods gracefully, so it takes a while.
