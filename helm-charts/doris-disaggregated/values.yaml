@@ -81,6 +81,9 @@ msSpec:
 
 # describe the fe specification for deploying.
 feSpec:
+  # Optional fixed FE JVM heap (both Xms and Xmx), e.g. 4Gi. Use whole MiB
+  # below the FE memory limit. Upgrade the CRD and Operator before setting it.
+  heapMemory: null
   # Optional privileged init. Set requests and limits directly under systemInitialization.
   systemInitialization: {}
   # User init containers run after the Operator's initialization steps.

@@ -64,6 +64,9 @@ dorisCluster:
 runtimeConfigPersistence: null
 
 feSpec:
+  # Optional fixed FE JVM heap (both Xms and Xmx), e.g. 4Gi. Use whole MiB
+  # below the FE memory limit. Upgrade the CRD and Operator before setting it.
+  heapMemory: null
   # User init containers run after the Operator's initialization steps.
   # Each mount must refer to a Secret, ConfigMap or emptyDir in extraVolumes.
   initContainers: []

@@ -43,6 +43,23 @@ Observe that the Pod of `doriscluster` is in the `Running` state and all contain
     doriscluster-helm-be-2   1/1     Running   0          16s
    ```
 
+## FE heap size
+
+Upgrade the CRD and Operator first. To use a fixed initial and maximum heap
+on JDK 8 or 17, set `feSpec.heapMemory` to a whole number of MiB below the
+container limit. Omit the field to use the default heap policy.
+
+```yaml
+feSpec:
+  heapMemory: 4Gi
+  resource:
+    requests: {memory: 8Gi}
+    limits: {memory: 8Gi}
+```
+
+See [FE heap configuration](../../doc/operation/fe_heap.md) for upgrade
+behavior and conflicts with custom JVM settings.
+
 ## Authentication Options
 
 Choose a single management credential source under `dorisCluster`.

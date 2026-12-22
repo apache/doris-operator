@@ -1024,6 +1024,20 @@ It is the hash value of the concatenated string of namespace and ddcName</p>
 <tbody>
 <tr>
 <td>
+<code>heapMemory</code><br/>
+<em>
+k8s.io/apimachinery/pkg/api/resource.Quantity
+</em>
+</td>
+<td>
+<em>(Optional)</em>
+<p>HeapMemory sets the initial and maximum FE heap for JDK 8 and 17.
+Use a positive whole number of MiB below limits.memory, e.g. 4Gi.
+Omit to follow the FE heap policy. Conflicts with explicit JVM options.</p>
+</td>
+</tr>
+<tr>
+<td>
 <code>electionNumber</code><br/>
 <em>
 int32

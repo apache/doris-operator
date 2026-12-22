@@ -21,6 +21,7 @@ import (
 	scaling "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -117,6 +118,12 @@ type NamespaceName struct {
 }
 
 type FeSpec struct {
+	// HeapMemory sets the initial and maximum FE heap for JDK 8 and 17.
+	// Use a positive whole number of MiB below limits.memory, e.g. 4Gi.
+	// Omit to follow the FE heap policy. Conflicts with explicit JVM options.
+	// +optional
+	HeapMemory *resource.Quantity `json:"heapMemory,omitempty"`
+
 	// VolumePermissionMigration controls the handling of previous PVC permissions.
 	// +optional
 	VolumePermissionMigration *dorisv1.VolumePermissionMigration `json:"volumePermissionMigration,omitempty"`

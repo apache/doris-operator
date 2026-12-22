@@ -86,6 +86,9 @@ spec:
       {{- toYaml . | nindent 6 }}
     {{- end }}
     replicas: {{ .Values.feSpec.replicas }}
+    {{- if ne .Values.feSpec.heapMemory nil }}
+    heapMemory: {{ .Values.feSpec.heapMemory | quote }}
+    {{- end }}
     electionNumber: {{ include "fe.electionnumber" . }}
     image: {{ .Values.feSpec.image.repository }}:{{ .Values.feSpec.image.tag }}
     {{- if .Values.feSpec.imagePullSecrets }}
