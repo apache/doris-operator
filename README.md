@@ -26,6 +26,8 @@ Users custom `DorisCluster` CRD to deploy doris as demand.
 
 Choose a [release](https://github.com/apache/doris-operator/releases) and run all three steps in the same shell. The example uses 26.0.1.
 
+**Upgrading an existing installation?** Before updating the CRDs or Operator, [verify CRD ownership and migrate the two removed affinity fields](doc/operation/affinity.md#migrating-cross-component-preferences). Source installs use Python 3 for this check.
+
 **1. Install both CRDs.** The standard Operator manifest starts both controllers, even if you only create a `DorisCluster`. If the Operator reports `no matches for kind "DorisDisaggregatedCluster"`, repeat this step with the version you run. You can apply the bundle over an existing `DorisCluster` CRD.
 
 ```sh

@@ -1980,6 +1980,12 @@ spec:
                       x-kubernetes-validations:
                       - message: minReplicas must not exceed maxReplicas
                         rule: self.minReplicas <= self.maxReplicas
+                    enableDefaultAffinity:
+                      default: true
+                      description: |-
+                        EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                        preference. Set false to use only the component's own affinity rules.
+                      type: boolean
                     enableWorkloadGroup:
                       description: |-
                         EnableWorkloadGroup enables Workload Group CPU control for this compute group.
@@ -6059,6 +6065,12 @@ spec:
                       left as observers. default value=1
                     format: int32
                     type: integer
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   envVars:
                     description: EnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.
@@ -10108,6 +10120,12 @@ spec:
                             type: string
                         type: object
                     type: object
+                  enableDefaultAffinity:
+                    default: true
+                    description: |-
+                      EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
+                      preference. Set false to use only the component's own affinity rules.
+                    type: boolean
                   envVars:
                     description: EnvVars is a slice of environment variables that
                       are added to the pods, the default is empty.

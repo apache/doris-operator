@@ -41,7 +41,7 @@ func checkPlacement(t *testing.T, term core.WeightedPodAffinityTerm, want, other
 }
 
 func TestClusterScopedPlacement(t *testing.T) {
-	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: v1.DorisClusterSpec{FeSpec: &v1.FeSpec{}, BeSpec: &v1.BeSpec{}, CnSpec: &v1.CnSpec{}, BrokerSpec: &v1.BrokerSpec{KickOffAffinityBe: true}}}
+	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "a"}, Spec: v1.DorisClusterSpec{FeSpec: &v1.FeSpec{}, BeSpec: &v1.BeSpec{}, CnSpec: &v1.CnSpec{}, BrokerSpec: &v1.BrokerSpec{}}}
 	cluster.Spec.FeSpec.PodLabels = map[string]string{v1.DorisClusterLabelKey: "custom", "team": "foo"}
 	other := cluster.DeepCopy()
 	other.Name = "b"
@@ -61,7 +61,7 @@ func TestClusterScopedPlacement(t *testing.T) {
 	group := func(name, id string) labels.Set {
 		return labels.Set{dv1.DorisDisaggregatedClusterName: name, dv1.DorisDisaggregatedComputeGroupUniqueId: id}
 	}
-	a := ComputeGroupAffinity("a", "batch", nil)
+	a := ComputeGroupAffinity("a", "batch", &dv1.CommonSpec{})
 	checkPlacement(t, a.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0], group("a", "batch"), group("b", "batch"), group("a", "etl"))
 }
 
@@ -76,6 +76,7 @@ func TestLegacySpreadPreservesLabelsAndUserRules(t *testing.T) {
 	}}}}
 	before := user.DeepCopy()
 	old := NewStatefulSet(cluster, nil, v1.Component_Broker)
+	delete(old.Annotations, AffinityPolicyAnnotation)
 	old.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
 	for _, count := range []int32{1, 2} {
 		desired := NewStatefulSet(cluster, nil, v1.Component_Broker)
@@ -93,5 +94,43 @@ func TestLegacySpreadPreservesLabelsAndUserRules(t *testing.T) {
 	}
 	if desired.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels[v1.OwnerReference] != "a-broker" {
 		t.Fatal("planned change must adopt scoped rule")
+	}
+}
+
+func TestDefaultAffinityIsPerComponent(t *testing.T) {
+	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test"}, Spec: v1.DorisClusterSpec{
+		FeSpec: &v1.FeSpec{}, BeSpec: &v1.BeSpec{}, CnSpec: &v1.CnSpec{}, BrokerSpec: &v1.BrokerSpec{},
+	}}
+	user := &core.Affinity{
+		NodeAffinity:    &core.NodeAffinity{RequiredDuringSchedulingIgnoredDuringExecution: &core.NodeSelector{}},
+		PodAffinity:     &core.PodAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{spreadTerm(v1.ComponentLabelKey, "fe", nil)}},
+		PodAntiAffinity: &core.PodAntiAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []core.WeightedPodAffinityTerm{spreadTerm("user", "rule", nil)}},
+	}
+	for _, role := range []v1.ComponentType{"fe", "be", "cn", "broker"} {
+		spec := getBaseSpecFromCluster(cluster, role)
+		spec.EnableDefaultAffinity = ptr.To(false)
+		if got := NewPodTemplateSpec(cluster, nil, role).Spec.Affinity; got != nil {
+			t.Fatalf("%s injected %+v", role, got)
+		}
+		spec.Affinity = user.DeepCopy()
+		got := NewPodTemplateSpec(cluster, nil, role).Spec.Affinity
+		if !reflect.DeepEqual(got, user) {
+			t.Fatalf("%s changed user rules", role)
+		}
+		got.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].Weight = 99
+		if !reflect.DeepEqual(spec.Affinity, user) {
+			t.Fatal("mutated user affinity")
+		}
+		spec.EnableDefaultAffinity = ptr.To(true)
+		got = NewPodTemplateSpec(cluster, nil, role).Spec.Affinity
+		if len(got.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution) != 2 || !reflect.DeepEqual(got.PodAffinity, user.PodAffinity) {
+			t.Fatalf("%s failed to add only the default spread", role)
+		}
+	}
+	spec := &dv1.CommonSpec{Affinity: user, EnableDefaultAffinity: ptr.To(false)}
+	for _, got := range []*core.Affinity{ComputeGroupAffinity("db", "one", spec), DisaggregatedAffinity("db", spec)} {
+		if !reflect.DeepEqual(got, user) || got == user {
+			t.Fatal("disabled disaggregated affinity must preserve and copy user rules")
+		}
 	}
 }

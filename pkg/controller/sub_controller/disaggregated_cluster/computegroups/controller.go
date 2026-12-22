@@ -283,6 +283,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		//	return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
 		//}
 
+		resource.AdoptAffinityPolicy(st)
 		// Apply also records the hash used for later comparisons.
 		if err = k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
 			dcgs.RestrictConditionsEqual(new, est)

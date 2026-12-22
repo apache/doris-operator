@@ -340,3 +340,56 @@ func TestHelmConfigRestart(t *testing.T) {
 		}
 	}
 }
+
+func TestDefaultChartsLeaveAffinitySwitchToCRD(t *testing.T) {
+	for chart, manifest := range map[string]string{"doris": "doriscluster", "doris-disaggregated": "dorisdisaggregatedcluster"} {
+		out := renderTemplate(t, chart, "templates/"+manifest+".yaml", "")
+		if bytes.Contains(out, []byte("enableDefaultAffinity:")) {
+			t.Fatalf("%s emits a new field even for unchanged defaults", chart)
+		}
+	}
+}
+
+func TestEnableDefaultAffinity(t *testing.T) {
+	data := renderTemplate(t, "doris", "templates/doriscluster.yaml", `
+dorisCluster: {enabledCn: true, enabledBroker: true}
+feSpec: {enableDefaultAffinity: false}
+beSpec: {enableDefaultAffinity: false, affinity: {nodeAffinity: {}}}
+cnSpec: {enableDefaultAffinity: true}
+brokerSpec: {enableDefaultAffinity: false}
+`)
+	var cluster dorisv1.DorisCluster
+	if err := yaml.Unmarshal(data, &cluster); err != nil {
+		t.Fatal(err)
+	}
+	d := cluster.Spec
+	check := func(name string, got *bool, want bool) {
+		t.Helper()
+		if got == nil || *got != want {
+			t.Fatalf("%s should set enableDefaultAffinity to %t", name, want)
+		}
+	}
+	check("FE", d.FeSpec.EnableDefaultAffinity, false)
+	check("BE", d.BeSpec.EnableDefaultAffinity, false)
+	check("CN", d.CnSpec.EnableDefaultAffinity, true)
+	check("Broker", d.BrokerSpec.EnableDefaultAffinity, false)
+	if d.BeSpec.Affinity == nil || d.BeSpec.Affinity.NodeAffinity == nil {
+		t.Fatal("user affinity lost")
+	}
+	for _, enabled := range []string{"true", "false"} {
+		dc := renderDisaggregated(t, `
+msSpec: {enableDefaultAffinity: false}
+feSpec: {enableDefaultAffinity: false}
+computeSpec: {enableDefaultAffinity: `+enabled+`}
+computeGroupNames: [inherit, disable, enable]
+computeGroupOverrides:
+  disable: {enableDefaultAffinity: false}
+  enable: {enableDefaultAffinity: true}
+`)
+		check("meta service", dc.MetaService.EnableDefaultAffinity, false)
+		check("disaggregated FE", dc.FeSpec.EnableDefaultAffinity, false)
+		check("inherit", dc.ComputeGroups[0].EnableDefaultAffinity, enabled == "true")
+		check("disable", dc.ComputeGroups[1].EnableDefaultAffinity, false)
+		check("enable", dc.ComputeGroups[2].EnableDefaultAffinity, true)
+	}
+}

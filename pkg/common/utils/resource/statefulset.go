@@ -130,6 +130,9 @@ func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, compone
 		},
 	}
 
+	if !ptr.Deref(bSpec.EnableDefaultAffinity, true) {
+		AdoptAffinityPolicy(&st)
+	}
 	return st
 }
 
@@ -139,6 +142,17 @@ func StatefulSetDeepEqual(new, old *appv1.StatefulSet, excludeReplicas bool) boo
 		return true
 	}
 	candidate := new.DeepCopy()
+	changed := preserveLegacyContainerDefaults(candidate, old)
+	// Check both exceptions together. Scaling can reuse the live pod template,
+	// while any other managed difference keeps the desired template intact.
+	if !changed || !StatefulsetDeepEqualWithKey(candidate, old, v1.ComponentResourceHash, true) {
+		return false
+	}
+	new.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
+	return StatefulsetDeepEqualWithKey(new, old, v1.ComponentResourceHash, excludeReplicas)
+}
+
+func preserveLegacyContainerDefaults(candidate, old *appv1.StatefulSet) bool {
 	changed := false
 	for i := range candidate.Spec.Template.Spec.Containers {
 		container := &candidate.Spec.Template.Spec.Containers[i]
@@ -161,13 +175,7 @@ func StatefulSetDeepEqual(new, old *appv1.StatefulSet, excludeReplicas bool) boo
 			break
 		}
 	}
-	// Check both exceptions together. Scaling can reuse the live pod template,
-	// while any other managed difference keeps the desired template intact.
-	if !changed || !StatefulsetDeepEqualWithKey(candidate, old, v1.ComponentResourceHash, true) {
-		return false
-	}
-	new.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
-	return StatefulsetDeepEqualWithKey(new, old, v1.ComponentResourceHash, excludeReplicas)
+	return changed
 }
 
 func preserveLegacyConfigEnv(container, previous *corev1.Container) bool {
@@ -257,11 +265,16 @@ func StatefulsetDeepEqualWithKey(new, old *appv1.StatefulSet, annoKey string, ex
 			return false
 		}
 	}
-	if len(RemovedPodLabels(new, old)) != 0 || !statefulSetStrategyEqual(new.Spec.UpdateStrategy, old.Spec.UpdateStrategy) {
+	if !statefulSetStrategyEqual(new.Spec.UpdateStrategy, old.Spec.UpdateStrategy) {
 		return false
 	}
-	return equality.Semantic.DeepEqual(normalizedPodTemplate(new.Spec.Template, new.Spec.Template), normalizedPodTemplate(old.Spec.Template, new.Spec.Template)) &&
-		equality.Semantic.DeepEqual(normalizedClaimTemplates(new.Spec.VolumeClaimTemplates), normalizedClaimTemplates(old.Spec.VolumeClaimTemplates))
+	return podTemplatesEqual(new, old) && equality.Semantic.DeepEqual(normalizedClaimTemplates(new.Spec.VolumeClaimTemplates), normalizedClaimTemplates(old.Spec.VolumeClaimTemplates))
+}
+
+func podTemplatesEqual(desired, live *appv1.StatefulSet) bool {
+	return len(RemovedPodLabels(desired, live)) == 0 && equality.Semantic.DeepEqual(
+		normalizedPodTemplate(desired.Spec.Template, desired.Spec.Template),
+		normalizedPodTemplate(live.Spec.Template, desired.Spec.Template))
 }
 
 // hashStatefulsetObject contains the info for hash comparison.

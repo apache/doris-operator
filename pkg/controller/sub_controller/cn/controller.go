@@ -203,6 +203,7 @@ func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSe
 	//create or update the status. create statefulset return, must ensure the
 	var est appv1.StatefulSet
 	if err := cn.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
+		resource.AdoptAffinityPolicy(st)
 		return k8s.CreateClientObject(ctx, cn.K8sclient, st)
 	} else if err != nil {
 		klog.Errorf("CnController Sync create statefulset name=%s, namespace=%s error=%s", st.Name, st.Namespace, err.Error())
@@ -238,7 +239,7 @@ func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSe
 		return k8s.UpdateClientObject(ctx, cn.K8sclient, st)
 	}
 
-	return nil
+	return k8s.AdoptStatefulSetMetadata(ctx, cn.K8sclient, st, &est)
 }
 
 func (cn *Controller) deleteAutoScaler(ctx context.Context, dcr *dorisv1.DorisCluster) error {

@@ -36,8 +36,18 @@ The equivalent environment variable is `START_DISAGGREGATED_OPERATOR`. The stand
 manifests set it to `"true"`. A source deployment with `make deploy` leaves it unset,
 so only the integrated cluster controller runs unless you enable it.
 
-Before upgrading the chart, apply the matching release's `config/crd/bases/crds.yaml`
-with `kubectl apply --server-side -f`. Helm does not upgrade existing CRDs. At startup
+**Before changing workloads, CRDs or the controller**, follow the
+[ownership check and migration guide](../../doc/operation/affinity.md#migrating-cross-component-preferences).
+Helm does not upgrade existing CRDs or run the migration check. A status
+write under the new schema can discard the old preferences.
+
+Dry-run the matching release's CRD bundle on the server before migration.
+If Helm owns `.spec.versions`, check both the manager and operation. Helm 3
+and Helm 4 can record ownership differently. Follow the guide to review
+each conflict and migrate the old fields before transferring ownership.
+Verify both updated CRDs before running `helm upgrade`.
+
+At startup
 the Operator checks that it can list and watch each enabled cluster resource in its
 configured scope. If an API is missing, check the installed CRDs. If access is denied,
 check the Operator ServiceAccount's role and binding.

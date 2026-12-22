@@ -815,6 +815,7 @@ func TestLegacyComputeGroupScalePreservesTemplate(t *testing.T) {
 		cluster.Status.ComputeGroupStatuses = []dv1.ComputeGroupStatus{{UniqueId: group.UniqueId}}
 		dc := &DisaggregatedComputeGroupsController{}
 		original := dc.NewStatefulset(cluster, group, nil)
+		delete(original.Annotations, resource.AffinityPolicyAnnotation)
 		original.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
 		dc.K8sclient = fake.NewClientBuilder().WithObjects(original).Build()
 		dc.K8srecorder = record.NewFakeRecorder(10)
@@ -852,5 +853,10 @@ func TestLegacyComputeGroupScalePreservesTemplate(t *testing.T) {
 		if sel.MatchLabels[dv1.DorisDisaggregatedClusterName] != cluster.Name {
 			t.Fatal("image change must adopt scoped rule")
 		}
+		group.EnableDefaultAffinity = pointer.Bool(false)
+		if got := reconcile(); got.Spec.Template.Spec.Affinity != nil {
+			t.Fatal("explicit false did not remove the compute group preference")
+		}
+
 	}
 }

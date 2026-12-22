@@ -19,17 +19,16 @@ package broker
 
 import (
 	"context"
+	"strconv"
+
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"strconv"
 )
 
 func (broker *Controller) buildBrokerPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) corev1.PodTemplateSpec {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_Broker)
 	var containers []corev1.Container
-	broker.addDefaultBorkerPodAffinity(dcr, &podTemplateSpec)
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
 	bkContainer := broker.brokerContainer(dcr)
 	containers = append(containers, bkContainer)
@@ -69,35 +68,4 @@ func (broker *Controller) brokerContainer(dcr *v1.DorisCluster) corev1.Container
 	})
 
 	return c
-}
-
-// the broker Pod Affinity rule
-// Pods of the broker should deploy on Affinity with be.
-// weight is 20, weight range is 1-100
-func (broker *Controller) addDefaultBorkerPodAffinity(dcr *v1.DorisCluster, podTemplateSpec *corev1.PodTemplateSpec) {
-	affinity := podTemplateSpec.Spec.Affinity
-	if !dcr.Spec.BrokerSpec.KickOffAffinityBe {
-		return
-	}
-
-	podAffinityTerm := corev1.WeightedPodAffinityTerm{
-		Weight: 20,
-		PodAffinityTerm: corev1.PodAffinityTerm{
-			LabelSelector: &metav1.LabelSelector{
-				MatchExpressions: []metav1.LabelSelectorRequirement{
-					{Key: v1.ComponentLabelKey, Operator: metav1.LabelSelectorOpIn, Values: []string{string(v1.Component_BE)}},
-				},
-			},
-			TopologyKey: "kubernetes.io/hostname",
-		},
-	}
-
-	if affinity.PodAffinity != nil {
-		affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution = append(affinity.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution, podAffinityTerm)
-		return
-	}
-
-	affinity.PodAffinity = &corev1.PodAffinity{
-		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{podAffinityTerm},
-	}
 }

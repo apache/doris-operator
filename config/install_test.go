@@ -18,12 +18,20 @@
 package config_test
 
 import (
+	"context"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"k8s.io/apiextensions-apiserver/pkg/apihelpers"
+	ext "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
+	extclient "k8s.io/apiextensions-apiserver/pkg/client/clientset/clientset/typed/apiextensions/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/tools/clientcmd"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
@@ -73,14 +81,39 @@ func setupInstaller(t *testing.T) func(string, ...string) string {
 	}
 }
 
+// A newly created CRD can have status.conditions: null. kubectl 1.26 wait
+// treats that as an error, while the typed client sees an empty condition list.
+func waitForCRDs(t *testing.T, names ...string) {
+	t.Helper()
+	cfg, err := clientcmd.BuildConfigFromFlags("", os.Getenv("KUBECONFIG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := extclient.NewForConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range names {
+		err := wait.PollUntilContextTimeout(context.Background(), 100*time.Millisecond, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+			crd, err := client.CustomResourceDefinitions().Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return false, err
+			}
+			return apihelpers.IsCRDConditionTrue(crd, ext.Established), nil
+		})
+		if err != nil {
+			t.Fatalf("waiting for CRD %s to become Established: %v", name, err)
+		}
+	}
+}
+
 // Loading the CRDs directly through envtest would miss both manifest
 // selection and apply errors.
 func TestInstallDorisCRDs(t *testing.T) {
 	run := setupInstaller(t)
 	// Use the checked-in manifests without regenerating files in the source tree.
 	run("make", "-o", "manifests", "install")
-	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
-	run("kubectl", "wait", "--for=condition=Established", "crd/"+scaleResource)
+	waitForCRDs(t, dorisClusterResource, disaggregatedClusterResource, scaleResource)
 	target := filepath.Join(t.TempDir(), "target.yaml")
 	if err := os.WriteFile(target, []byte(`apiVersion: autoscaling.doris.apache.org/v1alpha1
 kind: DorisScaleTarget
@@ -166,7 +199,7 @@ esac
 
 	run("make", deploy...)
 	checkBinding()
-	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
+	waitForCRDs(t, dorisClusterResource, disaggregatedClusterResource)
 	checkPermissions()
 	run("kubectl", "get", "clusterrole", role)
 	run("kubectl", "get", "serviceaccount", account, "-n", namespace)
@@ -220,7 +253,7 @@ func TestUpgradeSingleCRDInstall(t *testing.T) {
 	before := uid()
 	for i := 0; i < 2; i++ {
 		run("kubectl", "apply", "--server-side", "-f", "config/crd/bases/crds.yaml")
-		run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource, "crd/"+disaggregatedClusterResource)
+		waitForCRDs(t, dorisClusterResource, disaggregatedClusterResource)
 		if uid() != before {
 			t.Fatal("applying the CRD bundle replaced the existing DorisCluster definition")
 		}

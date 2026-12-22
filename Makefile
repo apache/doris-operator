@@ -166,9 +166,11 @@ ifndef ignore-not-found
   ignore-not-found = false
 endif
 
-# The generated CRDs exceed the client-side apply annotation size limit.
+# Check the entire bundle for ownership conflicts before writing any CRD.
 .PHONY: install
 install: manifests ## Install or upgrade the DorisCluster and DorisDisaggregatedCluster CRDs.
+	kubectl apply --server-side --dry-run=server -o name -k config/crd || { echo "Check CRD ownership before migrating. See doc/operation/affinity.md" >&2; exit 1; }
+	python3 tools/affinity-migrate.py
 	kubectl apply --server-side -k config/crd
 
 .PHONY: uninstall

@@ -33,6 +33,8 @@ spec:
     - uniqueId: cg1
       replicas: 3
       image: apache/doris:be-3.0.3
+      # Prefer zone spread without adding a separate hostname score.
+      enableDefaultAffinity: false
       affinity:
         nodeAffinity:
           requiredDuringSchedulingIgnoredDuringExecution:
@@ -44,15 +46,10 @@ spec:
                       - linux
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
-            # The operator has built-in affinity rules, with a default weight of 20. If you need to override, please set a weight greater than 20.
             - weight: 30
               podAffinityTerm:
                 labelSelector:
                   matchLabels:
-                    {label_name}: {label_values}
-                topologyKey: kubernetes.io/hostname
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector:
-                matchLabels:
-                  {label_name}: {label_values}
-              topologyKey: kubernetes.io/hostname
+                    app.doris.disaggregated.cluster: test-disaggregated-cluster
+                    app.doris.disaggregated.cg-uniqueid: cg1
+                topologyKey: topology.kubernetes.io/zone

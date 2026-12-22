@@ -98,6 +98,11 @@ func (in *CommonSpec) DeepCopyInto(out *CommonSpec) {
 		*out = new(corev1.Affinity)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.EnableDefaultAffinity != nil {
+		in, out := &in.EnableDefaultAffinity, &out.EnableDefaultAffinity
+		*out = new(bool)
+		**out = **in
+	}
 	if in.PersistentVolume != nil {
 		in, out := &in.PersistentVolume, &out.PersistentVolume
 		*out = new(PersistentVolume)
