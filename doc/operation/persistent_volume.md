@@ -1,5 +1,3 @@
-[中文](persistent_volume_cn.md) | English
-
 # Persistent Volume and ConfigMap
 
 Doris-Operator supports mounting PV (Persistent Volume) on pods of various Doris components.
@@ -9,7 +7,7 @@ When a PVC is created, Kubernetes will attempt to bind it to an available PV tha
 StorageClass shields administrators from the process of manually creating PVs. When there are no ready-made PVs that meet PVC requirements, PVs can be dynamically allocated based on StorageClass.
 PV provides a variety of storage types, mainly divided into two categories: network storage and local storage. Based on their respective principles and implementations, the two provide users with different performance and usage experiences. Users can choose according to their own containerized service types and their own needs.
 
-If PVC is not configured during deployment, Doris-Operator uses the `emptyDir` mode by default to store metadata data files and run logs. When the pod is restarted, related data will be lost.
+By default, the Operator uses `emptyDir` for metadata, data files and logs when no PVC is configured. These files survive a container restart but are lost when Kubernetes removes the Pod.
 
 Recommended node directory type for persistent storage:
 * FE: doris-meta, log
@@ -240,7 +238,7 @@ data:
     # since 1.2, the JAVA_HOME need to be set to run BE process.
     # JAVA_HOME=/path/to/jdk/
 
-    # https://github.com/apache/doris/blob/master/docs/zh-CN/community/developer-guide/debug-tool.md#jemalloc-heap-profile
+    # https://doris.apache.org/community/developer-guide/debug-tool/#jemalloc-heap-profile
     # https://jemalloc.net/jemalloc.3.html
     JEMALLOC_CONF="percpu_arena:percpu,background_thread:true,metadata_thp:auto,muzzy_decay_ms:15000,dirty_decay_ms:15000,oversize_threshold:0,lg_tcache_max:20,prof:false,lg_prof_interval:32,lg_prof_sample:19,prof_gdump:false,prof_accum:false,prof_leak:false,prof_final:false"
     JEMALLOC_PROF_PRFIX=""
@@ -307,9 +305,11 @@ spec:
 The `resolveKey` here is the name of the incoming configuration file (must be `fe.conf`, `be.conf` or `apache_hdfs_broker.conf`, the cn node is also `be.conf`) used to parse the incoming Doris cluster configuration file, doris-operator will parse the file to guide the customized deployment of doriscluster.
 
 ## Add special configuration files to the conf directory
-This paragraph is for reference. Containerized deployment solutions that configure other files need to be placed in the conf directory of the Doris node. For example, the common HDFS/Hive configuration file mapping of [Data Lake Multi-catalog](https://doris.apache.org/docs/dev/lakehouse/multi-catalog/hive).
 
-Here we take BE's ConfigMap and the core-site.xml file that needs to be added as an example:
+A ConfigMap can supply additional files in a component's `conf` directory.
+For example, to configure HDFS access for a [Hive catalog](https://doris.apache.org/docs/4.x/lakehouse/catalogs/hive-catalog/),
+add `core-site.xml` to the BE ConfigMap.
+
 ```yaml
 apiVersion: v1
 kind: ConfigMap
@@ -455,7 +455,7 @@ data:
     # since 1.2, the JAVA_HOME need to be set to run BE process.
     # JAVA_HOME=/path/to/jdk/
 
-    # https://github.com/apache/doris/blob/master/docs/zh-CN/community/developer-guide/debug-tool.md#jemalloc-heap-profile
+    # https://doris.apache.org/community/developer-guide/debug-tool/#jemalloc-heap-profile
     # https://jemalloc.net/jemalloc.3.html
     JEMALLOC_CONF="percpu_arena:percpu,background_thread:true,metadata_thp:auto,muzzy_decay_ms:15000,dirty_decay_ms:15000,oversize_threshold:0,lg_tcache_max:20,prof:false,lg_prof_interval:32,lg_prof_sample:19,prof_gdump:false,prof_accum:false,prof_leak:false,prof_final:false"
     JEMALLOC_PROF_PRFIX=""
