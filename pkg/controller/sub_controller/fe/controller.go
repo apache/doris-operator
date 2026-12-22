@@ -192,7 +192,7 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
-	if err := feheap.Prepare(cluster, &st); err != nil {
+	if err := feheap.Prepare(cluster, &st, cluster.Spec.FeSpec.HeapMemory, config); err != nil {
 		return nil, err
 	}
 	if err := runtimeconfig.Prepare(ctx, fc.K8sclient, fc.K8srecorder, cluster, &st, config); err != nil {

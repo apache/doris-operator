@@ -44,6 +44,27 @@ helm search repo doris/ --versions
     helm install doris-disaggregated -f values.yaml ./doris-disaggregated
     ```
 
+## FE heap size
+
+Upgrade the CRD and Operator first. To use a fixed initial and maximum heap
+on JDK 8 or 17, set `feSpec.heapMemory` to a whole number of MiB below the
+container limit. Omit the field to use the default heap policy.
+
+```yaml
+feSpec:
+  heapMemory: 4Gi
+  resources:
+    requests: {memory: 8Gi}
+    limits: {memory: 8Gi}
+```
+
+With a memory limit and no fixed heap, this chart now sets the JDK 17 heap
+to 80% of container memory. Review this change before upgrading. It takes
+effect at FE startup, including for clusters with the legacy heap policy.
+
+See [FE heap configuration](../../doc/operation/fe_heap.md) for upgrade
+behavior and conflicts with custom JVM settings.
+
 ## Manage nodes with Secrets Store CSI
 
 [Bind the Operator](../../doc/operation/initial_password.md#bind-the-operator-first) with

@@ -20,6 +20,7 @@ package v1
 import (
 	scaling "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
@@ -149,6 +150,12 @@ type VolumePermissionIdentity struct {
 
 // FeSpec describes a template for creating copies of a fe software service.
 type FeSpec struct {
+	// HeapMemory sets the initial and maximum FE heap for JDK 8 and 17.
+	// Use a positive whole number of MiB below limits.memory, e.g. 4Gi.
+	// Omit to follow the FE heap policy. Conflicts with explicit JVM options.
+	// +optional
+	HeapMemory *resource.Quantity `json:"heapMemory,omitempty"`
+
 	// InitialRootPasswordSecretProviderClass names a Secrets Store CSI SecretProviderClass
 	// in this namespace for new databases only. Provide username (root) and exactly
 	// one of passwordHash (a '*' followed by 40 hex digits, double SHA-1) or password

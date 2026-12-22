@@ -6440,6 +6440,16 @@ spec:
                       - name
                       type: object
                     type: array
+                  heapMemory:
+                    anyOf:
+                    - type: integer
+                    - type: string
+                    description: |-
+                      HeapMemory sets the initial and maximum FE heap for JDK 8 and 17.
+                      Use a positive whole number of MiB below limits.memory, e.g. 4Gi.
+                      Omit to follow the FE heap policy. Conflicts with explicit JVM options.
+                    pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                    x-kubernetes-int-or-string: true
                   hostAliases:
                     description: |-
                       HostAliases is an optional list of hosts and IPs that will be injected into the pod's hosts

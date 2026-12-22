@@ -173,7 +173,7 @@ func TestPrepareBoundaries(t *testing.T) {
 				st.Spec.Template.Spec.Containers[0].Env = []corev1.EnvVar{{Name: "JAVA_OPTS", Value: "custom"}, {Name: "JAVA_OPTS_FOR_JDK_17", Value: "custom17"}}
 			}
 			before := st.DeepCopy()
-			if err := Prepare(owner, st); err != nil {
+			if err := Prepare(owner, st, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(before, st) {
@@ -190,7 +190,7 @@ func TestPrepareLimitsAndIdempotentRendering(t *testing.T) {
 			owner.SetAnnotations(map[string]string{PolicyAnnotation: Auto})
 			st := testWorkload(limit)
 			before := st.DeepCopy()
-			if err := Prepare(owner, st); err != nil {
+			if err := Prepare(owner, st, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			pod := st.Spec.Template.Spec
@@ -213,7 +213,7 @@ func TestPrepareLimitsAndIdempotentRendering(t *testing.T) {
 			if pod.Volumes[0].ConfigMap.Name != "user-config" || pod.InitContainers[0].VolumeMounts[1].Name != "config" {
 				t.Fatal("source ConfigMap changed")
 			}
-			if err := Prepare(owner, before); err != nil {
+			if err := Prepare(owner, before, nil, nil); err != nil {
 				t.Fatal(err)
 			}
 			if !reflect.DeepEqual(before, st) {
@@ -229,7 +229,7 @@ func TestComposesWithRuntimePersistence(t *testing.T) {
 	st := testWorkload("8Gi")
 	st.Spec.Template.Spec.Containers[0].VolumeMounts = append(st.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "log", MountPath: feHome + "/log"})
 	st.Spec.Template.Spec.Volumes = append(st.Spec.Template.Spec.Volumes, corev1.Volume{Name: "log", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "logs"}}})
-	if err := Prepare(owner, st); err != nil {
+	if err := Prepare(owner, st, nil, nil); err != nil {
 		t.Fatal(err)
 	}
 	if err := runtimeconfig.Prepare(context.Background(), testClient(), nil, owner, st, nil); err != nil {
@@ -315,6 +315,11 @@ http_port=8030
 
 func runPrepareScript(t *testing.T, defaults, source, heap string, env ...string) string {
 	t.Helper()
+	return runHeapScript(t, prepareScript, defaults, source, heap, env...)
+}
+
+func runHeapScript(t *testing.T, script, defaults, source, heap string, env ...string) string {
+	t.Helper()
 	root := t.TempDir()
 	home := filepath.Join(root, "fe")
 	src := filepath.Join(root, "source")
@@ -335,7 +340,7 @@ func runPrepareScript(t *testing.T, defaults, source, heap string, env ...string
 	if err := os.WriteFile(filepath.Join(src, "log4j2.xml"), []byte("sibling"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	cmd := exec.Command("bash", "-ec", prepareScript)
+	cmd := exec.Command("bash", "-ec", script)
 	cmd.Env = append(os.Environ(), "FE_HEAP_HOME="+home, "FE_HEAP_SOURCE="+src, "FE_HEAP_OUTPUT="+out, "FE_HEAP_JDK8_MIB="+heap, "FE_HEAP_PRESERVE_JDK8=false", "FE_HEAP_PRESERVE_JDK17=false")
 	cmd.Env = append(cmd.Env, env...)
 	if output, err := cmd.CombinedOutput(); err != nil {
@@ -416,7 +421,7 @@ func TestPrepareInitSecurityContext(t *testing.T) {
 			Privileged:   ptr.To(true),
 			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}},
 		}
-		if err := Prepare(owner, st); err != nil {
+		if err := Prepare(owner, st, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		init := st.Spec.Template.Spec.InitContainers[0]
@@ -442,7 +447,7 @@ func TestPrepareInitSecurityContext(t *testing.T) {
 			Privileged:   ptr.To(true),
 			Capabilities: &corev1.Capabilities{Add: []corev1.Capability{"SYS_ADMIN"}},
 		}
-		if err := Prepare(owner, st); err != nil {
+		if err := Prepare(owner, st, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		want := &corev1.SecurityContext{
@@ -471,7 +476,7 @@ func TestPrepareInitSecurityContext(t *testing.T) {
 		}
 		want := restricted.DeepCopy()
 		st.Spec.Template.Spec.Containers[0].SecurityContext = restricted
-		if err := Prepare(owner, st); err != nil {
+		if err := Prepare(owner, st, nil, nil); err != nil {
 			t.Fatal(err)
 		}
 		initSC := st.Spec.Template.Spec.InitContainers[0].SecurityContext
@@ -487,4 +492,91 @@ func TestPrepareInitSecurityContext(t *testing.T) {
 			t.Fatalf("mutating main SecurityContext mutated init SecurityContext: got %#v, want %#v", initSC, want)
 		}
 	})
+}
+
+func TestFixedHeap(t *testing.T) {
+	for _, policy := range []string{Auto, Legacy} {
+		t.Run(policy, func(t *testing.T) {
+			owner := testOwner(false)
+			owner.SetAnnotations(map[string]string{PolicyAnnotation: policy})
+			st := testWorkload("8Gi")
+			heap := resource.MustParse("1.5Gi")
+			if err := Prepare(owner, st, &heap, nil); err != nil {
+				t.Fatal(err)
+			}
+			init := st.Spec.Template.Spec.InitContainers[0]
+			if init.Command[2] != fixedScript || owner.GetAnnotations()[PolicyAnnotation] != policy {
+				t.Fatal("fixed heap changed default policy or script")
+			}
+			var mib string
+			for _, e := range init.Env {
+				if e.Name == "FE_HEAP_JDK8_MIB" {
+					mib = e.Value
+				}
+			}
+			if mib != "1536" {
+				t.Fatalf("heap MiB = %s", mib)
+			}
+			got := runHeapScript(t, init.Command[2], imageConfig, "enable_fqdn_mode=true\n", mib)
+			if strings.Count(got, "-Xms1536m -Xmx1536m") != 2 || strings.Contains(got, "8192m") || strings.Contains(got, "RAMPercentage=") {
+				t.Fatal(got)
+			}
+			for _, flag := range []string{"-XX:+UseG1GC", "--add-opens=java.base/java.lang=ALL-UNNAMED", "enable_fqdn_mode=true"} {
+				if !strings.Contains(got, flag) {
+					t.Fatalf("missing %s in %s", flag, got)
+				}
+			}
+			restored := testWorkload("8Gi")
+			if err := Prepare(owner, restored, nil, nil); err != nil {
+				t.Fatal(err)
+			}
+			inits := restored.Spec.Template.Spec.InitContainers
+			if policy == Legacy && len(inits) != 0 || policy == Auto && (len(inits) != 1 || inits[0].Command[2] != prepareScript) {
+				t.Fatal("removing heapMemory did not restore the recorded policy")
+			}
+		})
+	}
+}
+
+func TestFixedHeapRejectsChangedMount(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "fe.conf"), []byte("JAVA_OPTS_FOR_JDK_17=-Xmx2g\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("bash", "-ec", fixedScript)
+	cmd.Env = append(os.Environ(), "FE_HEAP_SOURCE="+dir)
+	if msg, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(msg), "heapMemory conflicts") {
+		t.Fatalf("expected conflict, got %s, %v", msg, err)
+	}
+}
+
+func TestInvalidFixedHeap(t *testing.T) {
+	for _, tc := range []struct{ name, heap, limit, key string }{
+		{"zero", "0", "8Gi", ""}, {"negative", "-1Mi", "8Gi", ""},
+		{"fractional", "1.5Mi", "8Gi", ""}, {"rounded", "1048575.9", "8Gi", ""},
+		{"limit", "8Gi", "8Gi", ""}, {"over", "9Gi", "8Gi", ""}, {"missing-limit", "4Gi", "", ""},
+		{"JDK8", "4Gi", "8Gi", "java_opts"}, {"JDK17", "4Gi", "8Gi", "JAVA_OPTS_FOR_JDK_17"},
+		{"env", "4Gi", "8Gi", ""}, {"direct", "4Gi", "8Gi", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := testWorkload(tc.limit)
+			main := &st.Spec.Template.Spec.Containers[0]
+			if tc.name == "env" {
+				main.Env = append(main.Env, corev1.EnvVar{Name: "JAVA_OPTS", Value: "-Xmx1g"})
+			}
+			if tc.name == "direct" {
+				main.VolumeMounts[0].MountPath = feHome + "/conf"
+			}
+			before := st.DeepCopy()
+			heap := resource.MustParse(tc.heap)
+			cfg := map[string]interface{}{}
+			if tc.key != "" {
+				cfg[tc.key] = "-Xmx1g"
+			}
+			err := Prepare(testOwner(true), st, &heap, cfg)
+			if c, ok := condition.From(err); !ok || c.Waiting || c.Reason != condition.ReasonInvalidConfiguration || !strings.Contains(err.Error(), "heapMemory") || !reflect.DeepEqual(before, st) {
+				t.Fatalf("expected configuration block without mutation, got %v", err)
+			}
+		})
+	}
 }

@@ -78,6 +78,9 @@ spec:
     {{- toYaml .Values.feSpec.annotations | nindent 6 }}
     {{- end }}
     replicas: {{ .Values.feSpec.replicas }}
+    {{- if ne .Values.feSpec.heapMemory nil }}
+    heapMemory: {{ .Values.feSpec.heapMemory | quote }}
+    {{- end }}
     {{- if .Values.feSpec.electionNumber }}
     electionNumber: {{ .Values.feSpec.electionNumber }}
     {{- end }}

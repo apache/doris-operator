@@ -16,11 +16,55 @@ combination. The 80% heap budget leaves roughly 20% of the limit for other
 container memory usage.
 
 No adaptation is performed without a memory limit. `requests.memory` is not a
-heap budget. This feature does not change BE JVM settings or Helm templates.
+heap budget. BE JVM settings are independent.
+
+## Choose a fixed FE heap
+
+Upgrade both the CRD for your cluster type and the Operator before setting
+`spec.feSpec.heapMemory`. This optional Kubernetes quantity sets both `-Xms`
+and `-Xmx` on JDK 8 and 17. For example, to reserve 4 GiB for the Java heap in
+an 8 GiB container, use this fragment in either cluster resource.
+
+```yaml
+spec:
+  feSpec:
+    limits:
+      memory: 8Gi
+    heapMemory: 4Gi
+```
+
+Specify a positive whole number of MiB strictly below `limits.memory`. Leave
+room for native allocations, thread stacks and other non-heap memory. An
+explicit heap uses the image's JVM options for each supported JDK, replacing
+only the heap flags. Use an image that defines the options for the JDK it runs.
+Remove `JAVA_OPTS` and `JAVA_OPTS_FOR_JDK_17` from your own FE configuration
+and environment before setting this field. Conflicting settings, a missing
+limit or an unsupported installation path block the change. Check the cluster
+conditions and the `prepare-fe-heap` init container log.
+
+Setting `heapMemory` opts in to this fixed size even on a `legacy` cluster.
+Changing or clearing it can roll FE Pods. Clearing it restores the recorded
+policy. The Operator leaves the policy annotation unchanged.
+
+### Helm values
+
+Both charts take `feSpec.heapMemory`. In the `doris` chart use
+`feSpec.resource.limits.memory` for the container limit. In
+`doris-disaggregated` use `feSpec.resources.limits.memory`. The chart
+renders the limit as `spec.feSpec.limits.memory` in either case.
+
+When no fixed heap is set, the disaggregated chart supplies JDK 17 options
+even for clusters without a heap initializer. With a memory limit it uses the
+80% settings above. Without a limit it retains the previous 8192 MiB setting.
+Upgrading this chart can therefore change the heap on the next FE start even
+for a legacy cluster. Plan the change during a maintenance window and check
+the effective JVM flags. When a fixed heap is set the chart leaves the JVM
+entry to the Operator. Using this option with an older Operator or CRD can
+leave JDK 17 without its required options.
 
 ## User configuration
 
-Each explicit JVM entry in a user `fe.conf` takes precedence as a whole. For
+With `heapMemory` omitted, each explicit JVM entry in a user `fe.conf` takes precedence as a whole. For
 example, setting `JAVA_OPTS_FOR_JDK_17` preserves that exact value, whether it
 uses fixed or percentage heap sizes. The operator does not merge defaults into
 that entry or override it even if it equals an old image default. An omitted
