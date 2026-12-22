@@ -4,6 +4,8 @@ Doris 节点的管理需要通过用户名、密码以 mysql 协议连接活着�
 
 使用 `spec.authSecret` 时必须提供 password 键。若省略 username，Operator 执行管理 SQL 时默认使用 root。旧集群同时设置了 adminUser 或组件环境变量时，节点仍可能使用原来的 USER。**升级或删除覆盖配置前**，请先在 Secret 中写明目标账号和密码，确认可以登录当前 FE 并验证新节点能加入，然后再移除重复来源。修改凭据引用不会修改数据库中的密码。
 
+**弹性伸缩需要的权限多于 NODE_PRIV。** 如果为 CN 或计算组启用自动伸缩（`elasticity`），管理账号还需要 ADMIN_PRIV：接管伸缩池之前，Operator 要用 `ADMIN SHOW FRONTEND CONFIG` 读取 FE 配置。只有 NODE_PRIV 的账号（包括按下文自动创建的账号）会让伸缩池在任何一步之前就进入 `Blocked`。详见 [elasticity](elasticity.md)。
+
 查看事件中的 ManagementCredentialConflict 和 ManagementSecretUnavailable。资源协调完成不代表凭据已验证。执行管理 SQL 前会重新读取 Secret。若 FE 拒绝登录（MySQL 1045），滚动更新可能报告 ManagementLoginFailed，此时请先修正凭据。
 
 ## 通过 Secrets Store CSI 提供管理凭据

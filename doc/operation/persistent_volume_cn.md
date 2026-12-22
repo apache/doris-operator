@@ -430,7 +430,9 @@ kubectl patch doriscluster warehouse --type=json -p='[
 kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
 ```
 
-若已有卷的申请值较大，Operator 不会缩小该卷。未授权的扩容请求和容量偏差单独报告，不影响独立的镜像升级。若增加副本需要使用被拒绝的容量，该操作仍会暂停。按名称识别卷，调整列表顺序不会改变对应关系。不支持非零的 StatefulSet 起始序号。
+若已有卷的申请值较大，Operator 不会缩小该卷。未授权的扩容请求和容量偏差单独报告，不影响独立的镜像升级。若增加副本需要使用被拒绝的容量，该操作仍会暂停；此期间该工作负载的弹性伸缩池不会开始扩容（见 [elasticity](elasticity.md)）。按名称识别卷，调整列表顺序不会改变对应关系。不支持非零的 StatefulSet 起始序号。修改卷名、注解、StorageClass 或访问模式，或使用非零起始序号，属于配置问题：`Reconciled` 报告 `InvalidConfiguration`，`VolumeExpansion` 报告 `ExpansionBlocked`。
+
+成员缺席时，其保留的卷保持原容量，成员回来后 Operator 再原地扩容。`Expanded` 的消息会列出这些卷，以免把它们的容量误认为目标值。
 
 缩容后保留的原生卷若没有集群标记，允许先按原容量恢复缺失的 Pod，核实挂载关系后再扩容。存算一体 FE 缩容时会保留未标记、共享、仍被引用或序号不连续的卷。手工回收前请核对归属和数据。
 
@@ -452,4 +454,6 @@ kubectl get pvc -o custom-columns='NAME:.metadata.name,REQUEST:.spec.resources.r
 | ExpansionBlocked | 根据提示处理归属、旧卷授权、缩容、不可变字段或准入校验问题。 |
 | ExpansionFailed | 检查 PVC 事件和存储驱动报告的错误。 |
 | ObservationIncomplete | 本轮有组件未检查，请查看 Reconciled 条件。 |
-| Expanded | 检查到的卷容量已达到目标，且没有待完成的扩容条件。 |
+| Expanded | 当前成员的卷容量已达到目标，且没有待完成的扩容条件。缺席成员保留的卷会单独列出，成员回来后扩容。 |
+
+从 DorisDisaggregatedCluster 中删除计算组后，Operator 会在该组的 StatefulSet 已删除、且没有 Pod 引用时，删除它为该组创建的卷（`provisioner: operator`）。原生 StatefulSet 模板创建的卷沿用 Kubernetes 的保留行为。
