@@ -1,10 +1,20 @@
-# 配置管理集群的用户名密码
-Doris 节点的管理需要通过用户名、密码以 mysql 协议连接活着的 fe 节点进行操作。Doris 实现[类似 RBAC 的权限管理机制](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization?_highlight=rbac#doris-%E5%86%85%E7%BD%AE%E7%9A%84%E9%89%B4%E6%9D%83%E6%96%B9%E6%A1%88)，节点的管理需要用户拥有 [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) 权限。Doris Operator 默认使用拥有所有权限的 root 用户无密码模式对 DorisCluster 资源配置的集群进行部署和管理。 root 用户添加密码后，需要在 DorisCluster 资源中显示配置拥有 Node_Priv 权限的用户名和密码，以便 Doris Operator 对集群进行自动化管理操作。   
+# 管理账号与首次部署密码
+
+**配置管理凭据只告诉 Operator 和节点如何登录 FE。** Operator 不执行建用户、授权或改密的 SQL。设置前先确认 Doris 镜像支持的初始化方式。
+
+| 场景 | 操作 |
+| --- | --- |
+| 首次部署 | 先配置非空的 root 初始密码，并提供匹配的 root 管理凭据。 |
+| 使用专用管理账号 | 在 Doris 中创建并授权，验证新账号后再切换凭据。 |
+| 接管或升级已有集群 | 使用已存在且可登录的账号。更新 Secret 或重建 Pod 不会修改数据库密码。 |
+
+一些旧镜像的启动脚本会尝试用空密码 root 远程创建非 root 账号并授予 `NODE_PRIV`。这个流程依赖镜像与数据库的登录策略。启用[安全初始化](https://github.com/apache/doris/pull/70495)的新数据库默认只允许空密码 root 在本机初始化。不要为自动建号而开放远程空密码登录。
+
 管理凭据可以使用 Secrets Store CSI、Kubernetes Secret（`spec.authSecret`）或已弃用的 `spec.adminUser`。请只选择一种方式。root 初始密码单独配置。
 
 使用 `spec.authSecret` 时必须提供 password 键。若省略 username，Operator 执行管理 SQL 时默认使用 root。旧集群同时设置了 adminUser 或组件环境变量时，节点仍可能使用原来的 USER。**升级或删除覆盖配置前**，请先在 Secret 中写明目标账号和密码，确认可以登录当前 FE 并验证新节点能加入，然后再移除重复来源。修改凭据引用不会修改数据库中的密码。
 
-**弹性伸缩需要的权限多于 NODE_PRIV。** 如果为 CN 或计算组启用自动伸缩（`elasticity`），管理账号还需要 ADMIN_PRIV：接管伸缩池之前，Operator 要用 `ADMIN SHOW FRONTEND CONFIG` 读取 FE 配置。只有 NODE_PRIV 的账号（包括按下文自动创建的账号）会让伸缩池在任何一步之前就进入 `Blocked`。详见 [elasticity](elasticity.md)。
+**弹性伸缩需要额外权限。** 启用 CN 或计算组的自动伸缩（`elasticity`）时，Operator 会执行 `ADMIN SHOW FRONTEND CONFIG` 读取 FE 配置。除 `NODE_PRIV` 外还需 `ADMIN_PRIV`，否则伸缩池会进入 `Blocked`。参见[弹性伸缩](elasticity.md)。
 
 查看事件中的 ManagementCredentialConflict 和 ManagementSecretUnavailable。资源协调完成不代表凭据已验证。执行管理 SQL 前会重新读取 Secret。若 FE 拒绝登录（MySQL 1045），滚动更新可能报告 ManagementLoginFailed，此时请先修正凭据。
 
@@ -14,7 +24,7 @@ Doris 节点的管理需要通过用户名、密码以 mysql 协议连接活着�
 
 ### 准备账号和文件
 
-使用已有的 root 或具备 `NODE_PRIV` 权限的专用账号。专用账号的创建和授权步骤见下文。若新集群初始化时设置了 root 密码，可先用匹配的 root 登录凭据启动，创建并授权专用账号后，再切换两端的凭据。Operator 不执行创建账号、授权或修改密码的 SQL。部分 Doris 镜像会先尝试无密码 root 登录，并可能在 root 无密码时创建账号。请设置数据库 root 密码以关闭无密码访问。
+请使用已有的 root 或具备 `NODE_PRIV` 权限的专用账号。配置 CSI 前先验证账号可以登录 Doris。专用账号的创建和授权步骤见下文。
 
 分别在[节点 Pod 和 Operator Pod 所在的命名空间](https://secrets-store-csi-driver.sigs.k8s.io/concepts#secretproviderclass)创建 SecretProviderClass，授权各自的服务账号读取同一份外部登录凭据。如需避免同步 Kubernetes Secret，两端都不要配置 `secretObjects`。卷根目录需提供两个可读文件。
 
@@ -76,7 +86,9 @@ Operator 每次执行管理 SQL 前都会重新读取挂载文件，节点在启
 
 ## 集群部署配置 root 用户密码
 
-部署时只能选择一种 root 初始密码来源。无论选择哪种方式，节点加入集群和 Operator 执行 SQL 时使用的管理凭据都需要单独配置。
+显式初始化时，请从以下两种来源中选择一种。`spec.feSpec.initialRootPasswordSecretProviderClass` 仅适用于 `DorisCluster`。两种方式都需要为节点和 Operator 配置匹配的登录凭据。
+
+**镜像版本很重要。** 包含 [Doris #72147](https://github.com/apache/doris/pull/72147) 的 Kubernetes 启动脚本在 FE-0 没有本地元数据、未发现现有集群且未显式设置 `initial_root_password` 时，可用 root 登录凭据中的非空密码初始化 root。显式初始密码优先。非 root 凭据不会用于初始化 root。使用这一能力前请核对实际部署的 FE 镜像，单独升级 Operator 不会改变镜像脚本。
 
 ### 引用已有的 SecretProviderClass
 
@@ -114,9 +126,8 @@ spec:
 
 ### 在 fe.conf 中设置哈希
 
-Doris 支持将 root 的用户以密文的形式配置在 fe.conf 中，在 Doris 首次部署时配置 root 用户的密码，请按照如下步骤操作，以便让 Doris Operator 能够自动管理集群节点：  
-**1. 构建 root 加密密码**  
-Doris 支持密文的方式在 [fe 的配置文件](https://doris.apache.org/zh-CN/docs/admin-manual/config/fe-config?_highlight=initial_#initial_root_password)中设置 root 用户的密码，密码的加密方式是采用 2 阶段 SHA-1 加密实现。代码实现如下:  
+`initial_root_password` 使用 MySQL 原生密码格式的两阶段 SHA-1 哈希。以下输入仅供演示，请勿将真实密码写入源码。
+
 Java 代码实现两阶段 SHA-1 哈希
 ```java
 import org.apache.commons.codec.digest.DigestUtils;
@@ -124,12 +135,12 @@ import org.apache.commons.codec.digest.DigestUtils;
 public static void main( String[] args ) {
       //the original password
       String a = "123456";
-      String b = DigestUtils.sha1Hex(DigestUtils.sha1(a.getBytes())).toUpperCase();
-      //output the 2 stage encrypted password.
+      String b = DigestUtils.sha1Hex(DigestUtils.sha1(a.getBytes(java.nio.charset.StandardCharsets.UTF_8))).toUpperCase();
+      // Print the formatted hash.
       System.out.println("*"+b);
   }
 ```
-golang 代码实现 2 阶段 SHA-1 加密：
+Go 示例
 ```go
 import (
 "crypto/sha1"
@@ -141,126 +152,58 @@ import (
 func main() {
 	//original password
 	plan := "123456"
-	//the first stage encryption.
+	//the first stage hash.
 	h := sha1.New()
 	h.Write([]byte(plan))
 	eb := h.Sum(nil)
 
-	//the two stage encryption.
+	//the two stage hash.
 	h.Reset()
 	h.Write(eb)
 	teb := h.Sum(nil)
 	dst := hex.EncodeToString(teb)
 	tes := strings.ToUpper(fmt.Sprintf("%s", dst))
-	//output the 2 stage encrypted password. 
+	// Print the formatted hash.
 	fmt.Println("*"+tes)
 }
 ```
-将加密后的密码按照配置文件格式要求配置到 fe.conf 中， 根据[集群参数配置章节](https://doris.apache.org/zh-CN/docs/install/cluster-deployment/k8s-deploy/install-config-cluster#%E9%9B%86%E7%BE%A4%E5%8F%82%E6%95%B0%E9%85%8D%E7%BD%AE)的介绍将配置文件以 configmap 的形式下发到 k8s 集中。  
-**2. 构建 DorisCluster 资源**  
-配置文件设置了 root 初始化密码，Doris fe 第一个节点启动后 root 的密码会立即生效，其他节点加入集群需要 Doris Operator 使用 root 用户名 + 密码的方式来操作。需要在部署的 DorisCluster 资源中指定用户名 + 密码，以便 Doris Operator 自动管理集群节点。
-- 环境变量方式  
-    将用户名 root 和密码配置到 DorisCluster 资源中的 ".spec.adminUser.name" 和 ".spec.adminUser.password" 字段，Doris Operator 会自动将下列配置转为容器的环境变量使用，容器内的辅助服务会使用环境变量配置的用户名和密码来添加自身到指定的集群。配置格式如下：
-    ```yaml
-    spec:
-      adminUser:
-        name: root
-        password: ${password}
-    ```
-    其中，${password} 为 root 的非加密密码。
-- Secret 方式  
-    Doris Operator 提供使用 [Basic authentication Secret](https://kubernetes.io/docs/concepts/configuration/secret/#basic-authentication-secret) 来指定管理节点的用户名和密码，DorisCluster 资源配置需要使用的 Secret 后，Doris Operator 会自动将 Secret 以文件形式挂载到容器指定位置，容器的辅助服务会解析出文件的用户名和密码来自动添加自身到指定集群。basic-authentication-secret 的 stringData 只包含 2 个字段： username 和 password 。使用 Secret 配置管理用户名和密码流程如下：  
-    a. 配置需要使用的 Secret  
-    按照如下格式配置需要使用的 Basic authentication Secret ：
-    ```yaml
-    stringData:
-      username: root
-      password: ${password}
-    ```
-    其中 ${password} 为 root 设置的非加密密码。  
-    将 Secret 通过 `kubectl -n ${namespace} apply -f ${secretFileName}.yaml` 将更新后的 Secret 部署到 k8s 集群中。其中 ${namespace} 为 DorisCluster 资源需要部署的命名空间，${secretFileName} 为需要部署的 Secret 的文件名称。  
-    b. 配置需要部署的 DorisCluster 资源  
-    配置 DorisCluster 指定需要使用的 Secret 格式如下：
-    ```yaml
-    spec:
-      authSecret: ${secretName}
-    ```
-    其中，${secretName} 为包含 root 用户名和密码的 Secret 名称。
-## 部署时自动创建非 root 管理用户和密码（推荐）
-在首次部署时不设置 root 的初始化密码，通过环境变量或者 Secret 的方式设置非 root 用户和登录密码。 Doris 容器的辅助服务会自动在数据库中创建配置的用户，设置密码和赋予 Node_priv 权限, Doris Operator 会以自动创建的用户名和密码管理集群节点。
-- 环境变量模式  
-    按照如下格式配置需要部署的 DorisCluster 资源：
-    ```yaml
-    spec:
-      adminUser:
-        name: ${DB_ADMIN_USER}
-        password: ${DB_ADMIN_PASSWD}
-    ```
-    其中，${DB_ADMIN_USER} 为需要新建拥有管理权限的用户名，${DB_ADMIN_PASSWD} 为新建用户的密码。
-- Secret 方式  
-    a. 配置需要使用的 Secret  
-    按照如下格式配置需要使用的 Basic authentication Secret ：  
-    ```yaml
-    stringData:
-      username: ${DB_ADMIN_USER}
-      password: ${DB_ADMIN_PASSWD}
-    ```
-    其中 ${DB_ADMIN_USER} 为新创建的用户名，${DB_ADMIN_PASSWD} 为新建用户名设置的密码。
-    将 Secret 通过 `kubectl -n ${namespace} apply -f ${secretFileName}.yaml` 将更新后的 Secret 部署到 k8s 集群中。其中 ${namespace} 为 DorisCluster 资源需要部署的命名空间，${secretFileName} 为需要部署的 Secret 的文件名称。
-    b. 配置需要使用 Secret 的 DorisCluster 资源  
-    按照如下格式更新 DorisCluster 资源：
-    ```yaml
-    spec:
-      authSecret: ${secretName}
-    ```
-    其中，${secretName} 为部署的 Basic authentication Secret 的名称。  
+将结果设为首个 FE 的 `initial_root_password`。哈希同样是敏感信息，请限制配置文件的读取权限。节点注册和 Operator 登录需要与哈希匹配的原始密码，不能使用哈希登录。
 
-:::tip 提示
-- 部署后请设置 root 的密码，Doris Operator 会转为使用自动新建的用户名和密码管理节点，请避免删除自动化创建的用户。  
-:::
-## 集群部署后设置 root 用户密码
-Doris 集群在部署后设置了 root 用户的密码，需要配置一个拥有 [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization/#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) 权限的用户到 DorisCluster 资源中，以便 Doris Operator 自动化的管理集群节点。此用户名不建议使用 root ， 请参考[用户新建和权限赋值章节](https://doris.apache.org/zh-CN/docs/sql-manual/sql-statements/Account-Management-Statements/CREATE-USER)来创建新用户并赋予 Node_priv 权限。创建用户后，通过环境变量或者 Secret 的方式指定新的管理用户和密码，并配置对应的 DorisCluster 资源。
-1. 新建拥有 Node_priv 权限用户
-使用 mysql 协议连接数据库后，使用如下命令可以创建一个简易的仅拥有 Node_priv 权限的用户并设置密码。
-```shell
-CREATE USER '${DB_ADMIN_USER}' IDENTIFIED BY '${DB_ADMIN_PASSWD}';
-```
-其中 ${DB_ADMIN_USER} 为希望创建的用户名，${DB_ADMIN_PASSWD} 为希望为新建用户设置的密码。
-2. 给新建用户赋予 Node_priv 权限  
-使用 mysql 协议连接数据库后，使用如下命令赋予新建用户 Node_priv 权限。
-```shell
-GRANT NODE_PRIV ON *.*.* TO ${DB_ADMIN_USER};
-```
-其中，${DB_ADMIN_USER} 为新创建的用户名。  
-新建用户，设置密码，以及赋予权限详细使用，请参考官方文档 [CREATE-USER](https://doris.apache.org/zh-CN/docs/sql-manual/sql-statements/Account-Management-Statements/CREATE-USER/) 部分。  
-3. 配置 DorisCluster 资源  
-- 环境变量方式  
-    将新创建的用户名和密码配置到 DorisCluster 资源中的 ".spec.adminUser.name" 和 ".spec.adminUser.password" 字段，Doris Operator 会自动将下列配置转为容器的环境变量。容器内的辅助服务会使用环境变量配置的用户名和密码来添加自身到指定的集群。配置格式如下：
-    ```yaml
-    spec:
-      adminUser:
-        name: ${DB_ADMIN_USER}
-        password: ${DB_ADMIN_PASSWD}
-    ```
-    其中，${DB_ADMIN_USER} 为新建的用户名，${DB_ADMIN_PASSWD} 为新建用户设置的密码。
-- Secret 方式  
-a. 配置需要使用的 Secret  
-    按照如下格式配置需要使用的 Basic authentication Secret ：
-    ```yaml
-    stringData:
-      username: ${DB_ADMIN_USER}
-      password: ${DB_ADMIN_PASSWD}
-    ```
-    其中 ${DB_ADMIN_USER} 为新创建的用户名，${DB_ADMIN_PASSWD} 为新建用户名设置的密码。  
-    将 Secret 通过 `kubectl -n ${namespace} apply -f ${secretFileName}.yaml` 将配置好的 Secret 部署到 k8s 集群中。其中 ${namespace} 为 DorisCluster 资源需要部署的命名空间，${secretFileName} 为需要部署的 Secret 的文件名称。
-b. 更新需要使用 Secret 的 DorisCluster 资源  
-    按照如下格式更新 DorisCluster 资源：
-    ```yaml
-    spec:
-      authSecret: ${secretName}
-    ```
-    其中，${secretName} 为部署的 Basic authentication Secret 的名称。  
+### 提供首次登录凭据
 
-:::tip 提示  
-- 部署后设置 root 密码，并配置新的拥有管理节点的用户名和密码后，会引起存量服务滚动重启一次。    
-:::
+先确认节点镜像支持读取 `/etc/basic_auth`。在集群命名空间中准备名为 `doris-root-login` 的 `kubernetes.io/basic-auth` Secret，显式提供 `username`（`root`）和 `password`（与初始密码一致）。在集群资源中引用它。
+
+```yaml
+spec:
+  authSecret: doris-root-login
+```
+
+使用 `doris` Helm Chart 时，对应的 values 字段为 `dorisCluster.authSecretName`。若使用 CSI，按上文绑定两个挂载端。确认 FE 可接受登录，检查 `SHOW FRONTENDS;` 和 `SHOW BACKENDS;` 中预期节点是否已加入。
+
+## 切换到专用管理账号
+
+1. 使用有权建用户和授权的账号连接 FE。确认用户名未被占用，再将下面的示例密码替换为独立生成的密码。请使用受保护的 SQL 客户端并避免在历史记录中保存密码。根据部署环境限制允许登录的来源。
+
+   ```sql
+   CREATE USER 'node_manager' IDENTIFIED BY '<generated-password>';
+   GRANT NODE_PRIV ON *.*.* TO 'node_manager';
+   ```
+
+2. 从节点和 Operator 可用的网络路径，用新账号另开连接，检查授权和成员信息。启用自动伸缩时还要核实 `ADMIN_PRIV`。如果身份、权限或成员信息不符合预期，先不要切换。
+
+   ```sql
+   SHOW GRANTS;
+   SHOW FRONTENDS;
+   SHOW BACKENDS;
+   ```
+
+3. 新建名为 `doris-node-login` 的 basic-auth Secret，写入 `username`（`node_manager`）和匹配的 `password`。只修改集群的管理凭据引用。保留独立的 root 初始化配置。使用 CSI 时同时更新节点端和 Operator 端的凭据。
+
+   ```yaml
+   spec:
+     authSecret: doris-node-login
+   ```
+
+4. 修改引用可能触发滚动更新。确认新节点成功注册、Operator 管理 SQL 成功后再停用旧管理凭据。若出现 `ManagementLoginFailed` 或 MySQL 1045，先恢复已验证的引用，再核对用户名、密码和权限。切勿删除仍供初始化容器或其他组件挂载的凭据。
+
+详情请参阅 [CREATE USER](https://doris.apache.org/docs/dev/sql-manual/sql-statements/account-management/CREATE-USER/) 和 [GRANT](https://doris.apache.org/docs/dev/sql-manual/sql-statements/account-management/GRANT-TO/)。
