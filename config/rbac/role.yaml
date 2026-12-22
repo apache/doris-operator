@@ -85,7 +85,15 @@ rules:
   - events
   verbs:
   - create
+  - get
+  - list
   - patch
+- apiGroups:
+  - storage.k8s.io
+  resources:
+  - storageclasses
+  verbs:
+  - get
 - apiGroups:
   - ""
   resources:

@@ -109,7 +109,8 @@ var (
 //+kubebuilder:rbac:groups=autoscaling,resources=horizontalpodautoscalers,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups=core,resources=services,verbs=get;list;watch;create;update;patch;delete
 //+kubebuilder:rbac:groups="core",resources=endpoints,verbs=get;watch;list
-//+kubebuilder:rbac:groups=core,resources=events,verbs=create;patch
+//+kubebuilder:rbac:groups=core,resources=events,verbs=create;get;list;patch
+//+kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get
 //+kubebuilder:rbac:groups=core,resources=configmaps,verbs=get;list;watch;create;update
 //+kubebuilder:rbac:groups=core,resources=persistentvolumeclaims,verbs=get;list;update;watch
 
@@ -469,7 +470,7 @@ func (r *DorisClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if executor, ok := r.Scs[cnControllerName].(scaling.Executor); ok {
 		var err error
-		r.elasticity, err = scaling.New(mgr, executor, r.Recorder)
+		r.elasticity, err = scaling.New(mgr, executor, name)
 		if err != nil {
 			return err
 		}

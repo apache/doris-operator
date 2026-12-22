@@ -197,6 +197,9 @@ func (dcgs *DisaggregatedComputeGroupsController) Inspect(ctx context.Context, p
 		return err
 	}
 	a := p.Status.Action
+	if a == nil {
+		p.CheckWarmupTables(ctx, db)
+	}
 	if a != nil && a.Stage != "Planned" {
 		counts := make([]int64, len(snap.Backends))
 		for i, b := range snap.Backends {

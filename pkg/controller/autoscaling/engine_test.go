@@ -20,6 +20,7 @@ package autoscaling
 import (
 	"context"
 	"fmt"
+	"k8s.io/client-go/tools/record"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -130,7 +131,10 @@ func testPool(t *testing.T) (*Engine, *dc.DorisCluster, *app.StatefulSet) {
 			t.Fatal(err)
 		}
 	}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(owner, &api.DorisScaleTarget{}, &v2.HorizontalPodAutoscaler{}).Build()
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(objs...).WithStatusSubresource(owner, &api.DorisScaleTarget{}, &v2.HorizontalPodAutoscaler{}).
+		WithIndex(&core.Event{}, "involvedObject.kind", func(o client.Object) []string { return []string{o.(*core.Event).InvolvedObject.Kind} }).
+		WithIndex(&core.Event{}, "involvedObject.name", func(o client.Object) []string { return []string{o.(*core.Event).InvolvedObject.Name} }).
+		Build()
 	return &Engine{Client: c, executor: &recordingExecutor{}}, owner, st
 }
 
@@ -446,6 +450,12 @@ func TestHPAHoldIsAWaitNotABlock(t *testing.T) {
 		t.Fatalf("a held recommendation blocked the pool: %+v", s)
 	}
 	recommend(5, "ReadyForNewScale")
+	// The HPA may not have synced the condition that explains its
+	// recommendation yet, so the first passes wait.
+	if s := run(); s.Phase != "Observing" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "waiting up to 45s for the HPA to report") {
+		t.Fatalf("a fresh disagreement blocked at once: %+v", s)
+	}
+	e.memo[string(owner.UID)+"/cn"].disagreeSince = time.Now().Add(-hpaGrace)
 	if s := run(); s.Phase != "Blocked" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "fresh samples do not support this step") {
 		t.Fatalf("a real disagreement did not block: %+v", s)
 	}
@@ -581,9 +591,29 @@ func TestWaitingForPodsNamesThePodAndItsPVC(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := `Pod test-cn-3 is not ready: Pending, not scheduled: Unschedulable: 0/2 nodes are available: pod has unbound immediate PersistentVolumeClaims.; ` +
-		`PVC cache-test-cn-3 is Pending with StorageClass "missing"; its events name the cause`
+		`PVC cache-test-cn-3 is Pending with StorageClass "missing", which does not exist; its events name the cause`
 	if s := Find(owner.Status.Elasticity, "cn"); s.Phase != "WaitingForPods" || s.Message != want {
 		t.Fatalf("got %+v, want message %q", s, want)
+	}
+	// The provisioner's latest Warning about the claim is quoted.
+	for i, msg := range []string{"older failure", `storageclass.storage.k8s.io "missing" not found`} {
+		ev := &core.Event{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("cache.%d", i), Namespace: "ns"},
+			InvolvedObject: core.ObjectReference{Kind: "PersistentVolumeClaim", Name: pvc.Name, Namespace: "ns"},
+			Type:           core.EventTypeWarning, Reason: "ProvisioningFailed", Message: msg,
+			LastTimestamp: metav1.NewTime(time.Now().Add(time.Duration(i) * time.Minute))}
+		if err := e.Create(ctx, ev); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := e.Get(ctx, client.ObjectKeyFromObject(owner), owner); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.Sync(ctx, owner); err != nil {
+		t.Fatal(err)
+	}
+	want = `PVC cache-test-cn-3 is Pending with StorageClass "missing", which does not exist; latest Warning ProvisioningFailed: storageclass.storage.k8s.io "missing" not found`
+	if s := Find(owner.Status.Elasticity, "cn"); !strings.HasSuffix(s.Message, want) {
+		t.Fatalf("got %q, want suffix %q", s.Message, want)
 	}
 	// A crashing main container is named with its reason.
 	pod.Spec.Volumes = nil
@@ -780,5 +810,136 @@ func TestBalanceUsesDorisIntegerAverageAndStrictThresholds(t *testing.T) {
 		if got := balanced(tc.counts, tc.gap, tc.fraction); got != tc.want {
 			t.Errorf("%v gap %d fraction %f: %t", tc.counts, tc.gap, tc.fraction, got)
 		}
+	}
+}
+
+// The cluster controller refuses new members while a storage change of their
+// StatefulSet is blocked. The pool does not start such a step, and ends one
+// that was refused before any member was added.
+func TestRefusedScaleOutWaitsAndEnds(t *testing.T) {
+	ctx := context.Background()
+	e, owner, st := testPool(t)
+	rec := record.NewFakeRecorder(100)
+	e.recorder = rec
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		fmt.Fprintf(w, `{"items":[{"timestamp":"%s","value":"40"}]}`, time.Now().Add(2*time.Second).UTC().Format(time.RFC3339))
+	}))
+	defer server.Close()
+	e.metrics = metricReader{server.URL, server.Client()}
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func() *api.PoolStatus {
+		t.Helper()
+		var live dc.DorisCluster
+		must(e.Get(ctx, client.ObjectKeyFromObject(owner), &live))
+		*owner = live
+		_, err := e.Sync(ctx, owner)
+		must(err)
+		return Find(owner.Status.Elasticity, "cn")
+	}
+	recommend := func(n int32) {
+		t.Helper()
+		k := client.ObjectKey{Namespace: "ns", Name: Find(owner.Status.Elasticity, "cn").TargetName}
+		var target api.DorisScaleTarget
+		must(e.Get(ctx, k, &target))
+		target.Spec.Replicas = n
+		must(e.Update(ctx, &target))
+		var h v2.HorizontalPodAutoscaler
+		must(e.Get(ctx, k, &h))
+		h.Status.DesiredReplicas = n
+		h.Status.Conditions = []v2.HorizontalPodAutoscalerCondition{{Type: v2.AbleToScale, Status: core.ConditionTrue}, {Type: v2.ScalingActive, Status: core.ConditionTrue}}
+		must(e.Status().Update(ctx, &h))
+	}
+	setConditions := func(c ...metav1.Condition) {
+		t.Helper()
+		var live dc.DorisCluster
+		must(e.Get(ctx, client.ObjectKeyFromObject(owner), &live))
+		live.Status.Conditions = c
+		must(e.Status().Update(ctx, &live))
+	}
+	reconciled := metav1.Condition{Type: "Reconciled", Status: metav1.ConditionTrue, ObservedGeneration: 1}
+	run()
+	owner.Spec.CnSpec.Elasticity.Mode = api.Auto
+	must(e.Update(ctx, owner))
+	for i := 0; i < 4; i++ {
+		run()
+	}
+	if s := run(); s.CommittedReplicas != 4 {
+		t.Fatalf("takeover %+v", s)
+	}
+	gen := owner.Generation
+	reconciled.ObservedGeneration = gen
+	blocked := metav1.Condition{Type: "VolumeExpansion", Status: metav1.ConditionFalse, Reason: "ExpansionBlocked", ObservedGeneration: gen,
+		Message: "review outstanding requests and set doris.apache.org/allow-volume-expansion=true on the cluster before expanding legacy PVC be-storage-test-cn-4 to 12Gi"}
+	setConditions(reconciled, blocked)
+	recommend(5)
+	if s := run(); s.Action != nil || s.Phase != "Stable" || s.Reason != "WaitingForCluster" || !strings.Contains(s.Message, "does not create members of test-cn") {
+		t.Fatalf("a refused scale-out was planned: %+v", s)
+	}
+	// Another StatefulSet's claim does not hold this pool.
+	other := blocked
+	other.Message = "review outstanding requests and set doris.apache.org/allow-volume-expansion=true on the cluster before expanding legacy PVC be-storage-test-be-0 to 12Gi"
+	setConditions(reconciled, other)
+	if s := run(); s.Action == nil || s.Action.Stage != "Planned" || s.Action.To != 5 {
+		t.Fatalf("an unrelated storage block held the pool: %+v", s)
+	}
+	if s := run(); s.Action == nil || s.Action.Stage != "Adding" {
+		t.Fatalf("step %+v", s)
+	}
+	// The cluster controller refuses the new member before it raises the count.
+	refused := metav1.Condition{Type: "Reconciled", Status: metav1.ConditionFalse, Reason: "ExpansionBlocked", ObservedGeneration: gen,
+		Message: "spec.cnSpec: review outstanding requests and set doris.apache.org/allow-volume-expansion=true on the cluster before expanding legacy PVC be-storage-test-cn-4 to 12Gi"}
+	setConditions(refused, other)
+	s := run()
+	if s.Action != nil || s.CommittedReplicas != 4 || s.Reason != "WaitingForCluster" || !strings.Contains(s.Message, "ended before any member was added") {
+		t.Fatalf("a refused step was kept: %+v", s)
+	}
+	must(e.Get(ctx, client.ObjectKeyFromObject(st), st))
+	if *st.Spec.Replicas != 4 {
+		t.Fatalf("replicas %d", *st.Spec.Replicas)
+	}
+	found := false
+	for len(rec.Events) > 0 {
+		if ev := <-rec.Events; strings.HasPrefix(ev, "Warning ElasticityStepRefused") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("no Warning for the refused step")
+	}
+	// While VolumeExpansion names another StatefulSet, the refusal holds the
+	// pool for a while instead of planning the same step again at once.
+	setConditions(reconciled, other)
+	if s := run(); s.Action != nil || s.Reason != "WaitingForCluster" || !strings.Contains(s.Message, "refused to create members of test-cn") {
+		t.Fatalf("the refused step was planned again at once: %+v", s)
+	}
+	e.memo[string(owner.UID)+"/cn"].refusedAt = time.Now().Add(-refusalHold)
+	if s := run(); s.Action == nil || s.Action.Stage != "Planned" {
+		t.Fatalf("the pool did not try again after the hold: %+v", s)
+	}
+}
+
+// The memo of a pool that no pass needed for an hour, for example of a deleted
+// cluster, is dropped; a pool that still disagrees with the HPA keeps its start.
+func TestMemoDropsIdlePools(t *testing.T) {
+	e := &Engine{}
+	start := time.Now()
+	e.refuse("old/cn", "refused", start)
+	e.disagreement("busy/cn", 3, start)
+	later := start.Add(memoIdle + time.Minute)
+	e.disagreement("busy/cn", 3, later.Add(-time.Minute))
+	e.refuse("new/cn", "refused", later)
+	if _, ok := e.memo["old/cn"]; ok {
+		t.Fatal("idle memo was kept")
+	}
+	if _, ok := e.memo["busy/cn"]; !ok {
+		t.Fatal("memo in use was dropped")
+	}
+	if since := e.disagreement("busy/cn", 3, later); !since.Equal(start) {
+		t.Fatalf("disagreement restarted at %v, want %v", since, start)
 	}
 }
