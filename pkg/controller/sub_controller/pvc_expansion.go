@@ -19,6 +19,7 @@ package sub_controller
 
 import (
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -28,7 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 )
 
-const volumeExpansion = "VolumeExpansion"
+const volumeExpansion = condition.VolumeExpansion
 
 type expansionState int
 
@@ -45,12 +46,18 @@ const (
 type ExpansionReport struct {
 	state   expansionState
 	message string
+	// deferred names retained claims of absent members that are smaller than
+	// the configured size. They grow when their member returns.
+	deferred []string
 }
 
 // Collect combines explicit workload results without storing mutable state in
 // a context or a long-lived controller. A nil collector discards observations.
 func (r *ExpansionReport) Collect(result ExpansionReport, err error) error {
 	r.record(result.state, result.message)
+	if r != nil {
+		r.deferred = append(r.deferred, result.deferred...)
+	}
 	return err
 }
 
@@ -63,7 +70,30 @@ func (r *ExpansionReport) record(state expansionState, message string) {
 func (r *ExpansionReport) blocked(format string, args ...any) error {
 	err := fmt.Errorf(format, args...)
 	r.record(expansionBlocked, err.Error())
-	return condition.Block("ExpansionBlocked", err)
+	return condition.Block(condition.ReasonExpansionBlocked, err)
+}
+
+// invalid reports a volume configuration that the cluster controller cannot
+// apply, such as a changed claim template. VolumeExpansion still reports
+// ExpansionBlocked; Reconciled names the configuration problem.
+func (r *ExpansionReport) invalid(format string, args ...any) error {
+	err := fmt.Errorf(format, args...)
+	r.record(expansionBlocked, err.Error())
+	return condition.Block(condition.ReasonInvalidConfiguration, err)
+}
+
+// retainedNote names retained claims that are smaller than the configured
+// size because their member is absent.
+func (r *ExpansionReport) retainedNote() string {
+	if len(r.deferred) == 0 {
+		return ""
+	}
+	names := r.deferred
+	more := ""
+	if len(names) > 3 {
+		names, more = names[:3], fmt.Sprintf(" and %d more", len(r.deferred)-3)
+	}
+	return fmt.Sprintf(". Retained claims of absent members keep their size until the member returns: %s%s", strings.Join(names, ", "), more)
 }
 
 func (r *ExpansionReport) observe(pvc *core.PersistentVolumeClaim, target resource.Quantity) {
@@ -120,7 +150,10 @@ func (r *ExpansionReport) Update(conditions *[]metav1.Condition, generation int6
 	poll := 10 * time.Second
 	switch r.state {
 	case expanded:
+		// Only a completed expansion names retained claims. Other messages
+		// name the one claim that needs attention.
 		c.Status, c.Reason, poll = metav1.ConditionTrue, "Expanded", 0
+		c.Message += r.retainedNote()
 	case expanding:
 		c.Reason = "Expanding"
 	case filesystemPending:
@@ -128,7 +161,7 @@ func (r *ExpansionReport) Update(conditions *[]metav1.Condition, generation int6
 	case expansionFailed:
 		c.Reason, poll = "ExpansionFailed", time.Minute
 	case expansionBlocked:
-		c.Reason, poll = "ExpansionBlocked", time.Minute
+		c.Reason, poll = condition.ReasonExpansionBlocked, time.Minute
 	}
 	meta.SetStatusCondition(conditions, c)
 	return poll

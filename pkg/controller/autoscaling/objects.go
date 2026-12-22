@@ -25,6 +25,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -34,6 +35,7 @@ import (
 	app "k8s.io/api/apps/v1"
 	v2 "k8s.io/api/autoscaling/v2"
 	core "k8s.io/api/core/v1"
+	storagev1 "k8s.io/api/storage/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -234,7 +236,7 @@ func (p *Pool) podProblem(ctx context.Context, pod *core.Pod) string {
 		case apierrors.IsNotFound(err):
 			parts = append(parts, fmt.Sprintf("PVC %s does not exist", v.PersistentVolumeClaim.ClaimName))
 		case err == nil && pvc.Status.Phase == core.ClaimPending:
-			parts = append(parts, fmt.Sprintf("PVC %s is Pending with StorageClass %q; its events name the cause", pvc.Name, ptr.Deref(pvc.Spec.StorageClassName, "")))
+			parts = append(parts, p.pendingClaim(ctx, &pvc))
 		}
 	}
 	statuses := append(append([]core.ContainerStatus{}, pod.Status.InitContainerStatuses...), pod.Status.ContainerStatuses...)
@@ -252,6 +254,53 @@ func (p *Pool) podProblem(ctx context.Context, pod *core.Pod) string {
 		return string(pod.Status.Phase)
 	}
 	return fmt.Sprintf("%s, %s", pod.Status.Phase, strings.Join(parts, "; "))
+}
+
+// pendingClaim describes a Pending PVC with its StorageClass and the latest
+// Warning event of the claim, such as the provisioner's ProvisioningFailed.
+// Without permission to read them, the message names where to look.
+func (p *Pool) pendingClaim(ctx context.Context, pvc *core.PersistentVolumeClaim) string {
+	class := ptr.Deref(pvc.Spec.StorageClassName, "")
+	msg := fmt.Sprintf("PVC %s is Pending with StorageClass %q", pvc.Name, class)
+	if class != "" {
+		var sc storagev1.StorageClass
+		if err := p.Client.Get(ctx, client.ObjectKey{Name: class}, &sc); apierrors.IsNotFound(err) {
+			msg += ", which does not exist"
+		}
+	}
+	if warning := p.claimWarning(ctx, pvc); warning != "" {
+		return msg + "; " + warning
+	}
+	return msg + "; its events name the cause"
+}
+
+// claimWarning returns the latest Warning event of a claim.
+func (p *Pool) claimWarning(ctx context.Context, pvc *core.PersistentVolumeClaim) string {
+	var events core.EventList
+	if err := p.Client.List(ctx, &events, client.InNamespace(pvc.Namespace), client.MatchingFields{
+		"involvedObject.kind": "PersistentVolumeClaim", "involvedObject.name": pvc.Name,
+	}); err != nil {
+		return ""
+	}
+	var latest *core.Event
+	var latestAt time.Time
+	for i := range events.Items {
+		ev := &events.Items[i]
+		if ev.Type != core.EventTypeWarning || ev.InvolvedObject.UID != "" && pvc.UID != "" && ev.InvolvedObject.UID != pvc.UID {
+			continue
+		}
+		at := ev.LastTimestamp.Time
+		if ev.EventTime.After(at) {
+			at = ev.EventTime.Time
+		}
+		if latest == nil || at.After(latestAt) {
+			latest, latestAt = ev, at
+		}
+	}
+	if latest == nil {
+		return ""
+	}
+	return fmt.Sprintf("latest Warning %s: %s", latest.Reason, condition.Truncate(latest.Message))
 }
 
 func (p *Pool) ContainerID(pod *core.Pod) string {

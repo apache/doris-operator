@@ -67,7 +67,8 @@ var (
 // +kubebuilder:rbac:groups="",resources=pods,verbs=get;list;watch;update;delete
 // +kubebuilder:rbac:groups="",resources=pods/exec,verbs=create
 // +kubebuilder:rbac:groups="",resources=persistentvolumeclaims,verbs=create;get;list;watch;patch;update;delete
-// +kubebuilder:rbac:groups="",resources=events,verbs=create;patch
+// +kubebuilder:rbac:groups="",resources=events,verbs=create;get;list;patch
+// +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get
 type DisaggregatedClusterReconciler struct {
 	client.Client
 	Recorder   record.EventRecorder
@@ -108,7 +109,7 @@ func (dc *DisaggregatedClusterReconciler) SetupWithManager(mgr ctrl.Manager) err
 	for _, sub := range dc.Scs {
 		if executor, ok := sub.(scaling.Executor); ok {
 			var err error
-			dc.elasticity, err = scaling.New(mgr, executor, dc.Recorder)
+			dc.elasticity, err = scaling.New(mgr, executor, disaggregatedClusterController)
 			if err != nil {
 				return err
 			}

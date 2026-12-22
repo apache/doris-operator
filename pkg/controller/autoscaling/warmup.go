@@ -77,6 +77,90 @@ func GroupProperties(db *mysql.DB, p *Pool) (string, error) {
 	return "", errors.New("cannot verify compute group balance policy")
 }
 
+// tablesRecheck bounds how often the Explicit list is checked while a
+// scale-out is pending.
+const tablesRecheck = time.Minute
+
+// CheckWarmupTables checks the Explicit warmup list against FE while the HPA
+// recommends more members than the pool has, so that a missing table or
+// partition stops the scale-out before a member is added. Only a definite FE
+// answer counts. A failed connection leaves the check to the warmup step.
+func (p *Pool) CheckWarmupTables(ctx context.Context, db *mysql.DB) {
+	p.warmupProblem = ""
+	if p.Policy == nil || p.Policy.Warmup == nil || p.Policy.Warmup.Mode != "Explicit" || p.STS == nil || p.STS.Spec.Replicas == nil {
+		return
+	}
+	// The status still has the recommendation of the previous pass. A step
+	// can start in the pass in which the HPA raises it, so read the target.
+	p.refreshRecommendation(ctx)
+	if p.Status.RecommendedReplicas <= *p.STS.Spec.Replicas {
+		return
+	}
+	tables := p.Policy.Warmup.Tables
+	hash := Digest(tables)
+	if p.engine != nil {
+		if problem, ok := p.engine.checkedTables(p.memoKey, hash, p.now); ok {
+			p.warmupProblem = problem
+			return
+		}
+	}
+	problem, definite := missingWarmupTable(db, tables)
+	if !definite {
+		return
+	}
+	if p.engine != nil {
+		p.engine.rememberTables(p.memoKey, hash, problem, p.now)
+	}
+	p.warmupProblem = problem
+}
+
+// missingWarmupTable names the first entry of the list that FE does not have.
+// definite is false when FE could not answer.
+func missingWarmupTable(db *mysql.DB, tables []api.Table) (problem string, definite bool) {
+	for i, t := range tables {
+		name := t.Database + "." + t.Table
+		if t.Partition != "" {
+			name += " partition " + t.Partition
+		}
+		if !identifier.MatchString(t.Database) || !identifier.MatchString(t.Table) || t.Partition != "" && !identifier.MatchString(t.Partition) {
+			return fmt.Sprintf("warmup.tables[%d] %s has an invalid identifier", i, name), true
+		}
+		var found []string
+		err := db.Select(&found, fmt.Sprintf("SELECT TABLE_NAME FROM information_schema.tables WHERE TABLE_SCHEMA = '%s' AND TABLE_NAME = '%s'", t.Database, t.Table))
+		if err != nil {
+			return answerOrUnknown(i, name, err)
+		}
+		if len(found) == 0 {
+			return fmt.Sprintf("warmup.tables[%d]: FE has no table %s.%s", i, t.Database, t.Table), true
+		}
+		if t.Partition == "" {
+			continue
+		}
+		rows, err := db.Queryx(fmt.Sprintf("SHOW PARTITIONS FROM `%s`.`%s` WHERE PartitionName = '%s'", t.Database, t.Table, t.Partition))
+		if err != nil {
+			return answerOrUnknown(i, name, err)
+		}
+		exists := rows.Next()
+		err = rows.Err()
+		rows.Close()
+		if err != nil {
+			return answerOrUnknown(i, name, err)
+		}
+		if !exists {
+			return fmt.Sprintf("warmup.tables[%d]: table %s.%s has no partition %s", i, t.Database, t.Table, t.Partition), true
+		}
+	}
+	return "", true
+}
+
+func answerOrUnknown(i int, name string, err error) (string, bool) {
+	answer := new(gomysql.MySQLError)
+	if errors.As(err, &answer) && !mayHaveReachedMaster(answer.Message) {
+		return fmt.Sprintf("warmup.tables[%d] %s: FE answered %s", i, name, answer.Error()), true
+	}
+	return "", false
+}
+
 func warmupSQL(group string, t api.Table) (string, error) {
 	if !identifier.MatchString(group) || !identifier.MatchString(t.Database) || !identifier.MatchString(t.Table) || t.Partition != "" && !identifier.MatchString(t.Partition) {
 		return "", errors.New("invalid warmup identifier")

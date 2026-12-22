@@ -21,7 +21,9 @@ import (
 	"context"
 	"fmt"
 	"maps"
+	"sort"
 	"strconv"
+	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
@@ -89,7 +91,7 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 	err := c.Get(ctx, client.ObjectKeyFromObject(desired), &live)
 	if err == nil {
 		if live.Spec.Ordinals != nil && live.Spec.Ordinals.Start != 0 {
-			return p.report.blocked("StatefulSet %s has nonzero start ordinal %d. No claims have been changed", live.Name, live.Spec.Ordinals.Start)
+			return p.report.invalid("StatefulSet %s has nonzero start ordinal %d. No claims have been changed", live.Name, live.Spec.Ordinals.Start)
 		}
 		if len(templates) == 0 && len(live.Spec.VolumeClaimTemplates) == 0 {
 			return nil
@@ -101,7 +103,7 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 			return condition.Wait("WaitStatefulSetDeletion", fmt.Errorf("waiting for StatefulSet %s to be deleted", live.Name))
 		}
 		if !resource.ClaimTemplatesMatchExceptStorage(templates, live.Spec.VolumeClaimTemplates) {
-			return p.report.blocked("StatefulSet %s only supports increasing storage. Restore the previous volume names, annotations and immutable storage settings", live.Name)
+			return p.report.invalid("StatefulSet %s only supports increasing storage. Restore the previous volume names, annotations and immutable storage settings", live.Name)
 		}
 		p.live = &live
 		if live.Spec.Selector != nil {
@@ -118,7 +120,7 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 		return nil
 	}
 	if len(selector) == 0 {
-		return p.report.blocked("cannot resolve the PVC selector for StatefulSet %s", desired.Name)
+		return p.report.invalid("cannot resolve the PVC selector for StatefulSet %s", desired.Name)
 	}
 	var list core.PersistentVolumeClaimList
 	if err := c.List(ctx, &list, client.InNamespace(desired.Namespace), client.MatchingLabels(selector)); err != nil {
@@ -143,12 +145,13 @@ func (p *claimPlan) reconcile(ctx context.Context, c client.Client, rec record.E
 		if err := p.planVolume(ctx, t, originals[t.Name], replicas, selector, existing); err != nil {
 			return err
 		}
+		p.noteRetained(t, replicas, existing)
 	}
 	if p.report.state == expansionBlocked {
 		// A refused resize never prevents independent template repairs. Do
 		// not increase replicas using a size we have just refused.
 		if p.live == nil || replicas > ptr.Deref(p.live.Spec.Replicas, 1) {
-			return condition.Block("ExpansionBlocked", fmt.Errorf("%s", p.report.message))
+			return condition.Block(condition.ReasonExpansionBlocked, fmt.Errorf("%s", p.report.message))
 		}
 		return nil
 	}
@@ -173,7 +176,7 @@ func (p *claimPlan) planVolume(ctx context.Context, t, original *core.Persistent
 	} else {
 		base := original.Spec.Resources.Requests[core.ResourceStorage]
 		if target.Cmp(base) < 0 {
-			p.report.record(expansionBlocked, fmt.Sprintf("volume %s of %s cannot shrink from %s to %s", t.Name, p.live.Name, base.String(), target.String()))
+			p.report.record(expansionBlocked, fmt.Sprintf("volume %s of StatefulSet %s cannot shrink from %s to %s", t.Name, p.live.Name, base.String(), target.String()))
 			return nil
 		}
 		growth = target.Cmp(base) > 0
@@ -182,7 +185,7 @@ func (p *claimPlan) planVolume(ctx context.Context, t, original *core.Persistent
 	for n := int32(0); n < replicas; n++ {
 		name := resource.BuildPVCName(p.desired.Name, strconv.Itoa(int(n)), t.Name)
 		if dcr, ok := p.owner.(*v1.DorisCluster); ok && isSharedClaim(dcr, name) {
-			return p.report.blocked("PVC %s is referenced by sharedPersistentVolumeClaims and cannot be managed as a component claim", name)
+			return p.report.invalid("PVC %s is referenced by sharedPersistentVolumeClaims and cannot be managed as a component claim", name)
 		}
 		pvc := existing[name]
 		// Authorize the write, not the difference from the immutable template.
@@ -259,6 +262,29 @@ func (p *claimPlan) planVolume(ctx context.Context, t, original *core.Persistent
 		}
 	}
 	return nil
+}
+
+// noteRetained records retained claims of absent members that are smaller
+// than the template. They are not changed while their member is absent, so
+// VolumeExpansion names them instead of reporting them as expanded.
+func (p *claimPlan) noteRetained(t *core.PersistentVolumeClaim, replicas int32, existing map[string]*core.PersistentVolumeClaim) {
+	target := t.Spec.Resources.Requests[core.ResourceStorage]
+	prefix := t.Name + "-" + p.desired.Name + "-"
+	var names []string
+	for name, pvc := range existing {
+		ordinal, err := strconv.Atoi(strings.TrimPrefix(name, prefix))
+		if !strings.HasPrefix(name, prefix) || err != nil || strconv.Itoa(ordinal) != strings.TrimPrefix(name, prefix) || int32(ordinal) < replicas {
+			continue
+		}
+		if pvc.DeletionTimestamp != nil || !claimMatches(pvc, p.owner, p.live) {
+			continue
+		}
+		if pvc.Spec.Resources.Requests.Storage().Cmp(target) < 0 {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	p.report.deferred = append(p.report.deferred, names...)
 }
 
 // Older StatefulSet claims lack a cluster UID. Require the current workload's

@@ -429,7 +429,9 @@ New StatefulSet templates and Operator-provisioned volumes support this directly
 kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
 ```
 
-A larger existing request is never reduced. An unapproved size edit or a larger existing claim is reported separately and does not prevent an independent image update. Scale-out that would provision a refused size remains blocked. Reordering named volumes does not change their identity. Nonzero StatefulSet start ordinals are unsupported.
+A larger existing request is never reduced. An unapproved size edit or a larger existing claim is reported separately and does not prevent an independent image update. Scale-out that would provision a refused size remains blocked; an elasticity pool of that workload does not start a scale-out meanwhile (see [elasticity](elasticity.md)). Reordering named volumes does not change their identity. Nonzero StatefulSet start ordinals are unsupported. A changed volume name, annotation, StorageClass or access mode, or a nonzero start ordinal, is a configuration problem: `Reconciled` reports `InvalidConfiguration`, and `VolumeExpansion` reports `ExpansionBlocked`.
+
+A retained claim of a member that is absent keeps its size until the member returns; the Operator then expands it in place. `Expanded` lists such claims in its message, so that their size is not mistaken for the target.
 
 When a retained native claim has no cluster marker, the StatefulSet can restore the missing Pod at its existing capacity. The Operator checks the Pod's claim reference before expanding it. Integrated FE scale-in leaves unmarked, shared, referenced or noncontiguous claims in place. Review retained claims before manually reclaiming storage.
 
@@ -451,7 +453,9 @@ Check the condition's observed generation against the current resource generatio
 | ExpansionBlocked | Read the message for an ownership, opt-in, shrink, immutable field or admission problem. |
 | ExpansionFailed | Inspect PVC events and storage driver errors. |
 | ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
-| Expanded | The observed claims reached their targets with no pending resize conditions. |
+| Expanded | The claims of the current members reached their targets with no pending resize conditions. Retained claims of absent members are listed and grow when their member returns. |
+
+When you remove a compute group from a DorisDisaggregatedCluster, the Operator deletes the claims it provisioned for that group (`provisioner: operator`) after the group's StatefulSet is gone and no Pod references them. Claims from native StatefulSet templates keep the Kubernetes retention behavior.
 
 ## Share a directory of JDBC drivers
 

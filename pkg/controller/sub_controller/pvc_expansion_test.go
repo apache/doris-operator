@@ -171,12 +171,21 @@ func TestVolumeExpansionGuards(t *testing.T) {
 			c := fake.NewClientBuilder().WithObjects(live, a, b).Build()
 			d := &SubDefaultController{K8sclient: c}
 			result, err := d.PrepareClaims(context.Background(), owner, desired)
+			message := ""
 			if tc.name == "shrink" || tc.name == "already larger" {
 				if err != nil || result.state != expansionBlocked {
 					t.Fatalf("capacity must be held separately from workload updates: %+v %v", result, err)
 				}
+				message = result.message
 			} else if _, ok := condition.From(err); !ok {
 				t.Fatalf("expected a classified error, got %v", err)
+			} else {
+				message = err.Error()
+			}
+			// The elasticity engine holds back the pool whose StatefulSet a
+			// storage refusal names, so every refusal must name it.
+			if !condition.NamesStatefulSet(message, live.Name) {
+				t.Fatalf("message does not name StatefulSet %s: %q", live.Name, message)
 			}
 			assertClaimSize(t, c, a, "10Gi")
 		})
@@ -430,5 +439,82 @@ func TestExpansionSkippedComponentDoesNotReportCompletion(t *testing.T) {
 	report.Update(&conditions, 2, &metav1.Condition{Status: metav1.ConditionFalse, Reason: condition.ReasonWaitFEAvailable})
 	if len(conditions) != 1 || conditions[0].Status != metav1.ConditionUnknown || conditions[0].Reason != "ObservationIncomplete" {
 		t.Fatalf("reported completion for skipped group: %+v", conditions)
+	}
+}
+
+func TestRetainedClaimsAreNamedInVolumeExpansion(t *testing.T) {
+	ctx := context.Background()
+	owner, live := claimFixture(true)
+	c := fake.NewClientBuilder().Build()
+	d := &SubDefaultController{K8sclient: c}
+	data, log := claimAt(live, 0, 0), claimAt(live, 1, 0)
+	retainedData, retainedLog := claimAt(live, 0, 1), claimAt(live, 1, 1)
+	foreign := claimAt(live, 0, 2)
+	foreign.Annotations = map[string]string{resource.PVCCreatedForCluster: "someone-else"}
+	for _, o := range []client.Object{live, data, log, retainedData, retainedLog, foreign} {
+		if err := c.Create(ctx, o); err != nil {
+			t.Fatal(err)
+		}
+	}
+	desired := live.DeepCopy()
+	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	report, err := d.PrepareClaims(ctx, owner, desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(report.deferred) != 1 || report.deferred[0] != retainedData.Name {
+		t.Fatalf("deferred = %v", report.deferred)
+	}
+	// The retained claim keeps its size while its member is absent.
+	assertClaimSize(t, c, retainedData, "10Gi")
+	assertClaimSize(t, c, data, "12Gi")
+	// While the current member's claim still grows, the message names that claim only.
+	var total ExpansionReport
+	if err := total.Collect(report, nil); err != nil {
+		t.Fatal(err)
+	}
+	var conditions []metav1.Condition
+	total.Update(&conditions, 3, &metav1.Condition{Status: metav1.ConditionTrue})
+	if len(conditions) != 1 || conditions[0].Reason != "Expanding" || strings.Contains(conditions[0].Message, retainedData.Name) {
+		t.Fatalf("conditions = %+v", conditions)
+	}
+	// Once it reached its size, Expanded names the retained claim that still has the old size.
+	var grown core.PersistentVolumeClaim
+	if err := c.Get(ctx, client.ObjectKeyFromObject(data), &grown); err != nil {
+		t.Fatal(err)
+	}
+	grown.Status.Capacity[core.ResourceStorage] = quantity.MustParse("12Gi")
+	if err := c.Status().Update(ctx, &grown); err != nil {
+		t.Fatal(err)
+	}
+	desired = live.DeepCopy()
+	desired.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests[core.ResourceStorage] = quantity.MustParse("12Gi")
+	if report, err = d.PrepareClaims(ctx, owner, desired); err != nil {
+		t.Fatal(err)
+	}
+	total = ExpansionReport{}
+	if err := total.Collect(report, nil); err != nil {
+		t.Fatal(err)
+	}
+	total.Update(&conditions, 4, &metav1.Condition{Status: metav1.ConditionTrue})
+	if len(conditions) != 1 || conditions[0].Reason != "Expanded" ||
+		!strings.Contains(conditions[0].Message, "Retained claims of absent members keep their size until the member returns: "+retainedData.Name) {
+		t.Fatalf("conditions = %+v", conditions)
+	}
+}
+
+func TestClaimTemplateChangeIsInvalidConfiguration(t *testing.T) {
+	owner, live := claimFixture(true)
+	desired := live.DeepCopy()
+	desired.Spec.VolumeClaimTemplates[1].Spec.StorageClassName = ptr.To("another")
+	c := fake.NewClientBuilder().WithObjects(live, claimAt(live, 0, 0), claimAt(live, 1, 0)).Build()
+	d := &SubDefaultController{K8sclient: c}
+	report, err := d.PrepareClaims(context.Background(), owner, desired)
+	held, ok := condition.From(err)
+	if !ok || held.Reason != condition.ReasonInvalidConfiguration {
+		t.Fatalf("a changed claim template is a configuration problem, got %v", err)
+	}
+	if report.state != expansionBlocked {
+		t.Fatalf("VolumeExpansion must still report the block, got %+v", report)
 	}
 }

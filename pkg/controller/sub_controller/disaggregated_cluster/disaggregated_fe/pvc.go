@@ -75,7 +75,7 @@ func (dfc *DisaggregatedFEController) listAndDeletePersistentVolumeClaim(ctx con
 	var mergeError error
 	for _, pvcName := range clearPVC {
 		if err := k8s.DeletePVC(ctx, dfc.K8sclient, ddc.Namespace, pvcName, pvcLabels); err != nil {
-			dfc.K8srecorder.Event(ddc, string(sub_controller.EventWarning), sub_controller.PVCDeleteFailed, err.Error())
+			sub_controller.RecordPVCDeleteError(dfc.K8srecorder, ddc, err)
 			klog.Errorf("listAndDeletePersistentVolumeClaim deletePVCs failed: namespace %s, name %s delete pvc %s, err: %s .", ddc.Namespace, pvcName, pvcName, err.Error())
 			mergeError = utils.MergeError(mergeError, err)
 		}

@@ -4,6 +4,8 @@ Choose one management source for a cluster. Use Secrets Store CSI, a Kubernetes 
 
 For `spec.authSecret`, include the password key. A missing username selects root for management SQL. In an older mixed configuration, a node can still use USER from adminUser or envVars when the Secret lacks username. **Before upgrading or removing overrides**, put the intended username and password in the Secret, verify the account against the running FE and confirm a node can join. Only then remove duplicate sources. Changing a reference does not change the database password.
 
+**Elasticity needs more than NODE_PRIV.** If you enable automatic scaling of CN or compute groups (`elasticity`), the management account also needs ADMIN_PRIV: before it takes over a pool, the Operator reads FE configuration with `ADMIN SHOW FRONTEND CONFIG`. An account that has only NODE_PRIV, including one created automatically as described below, leaves the pool `Blocked` before any step. See [elasticity](elasticity.md).
+
 Check events for ManagementCredentialConflict and ManagementSecretUnavailable. A successful resource reconciliation does not verify the login. The Operator reads the Secret again before management SQL. FE login rejection (MySQL 1045) can block a rollout with ManagementLoginFailed. Fix the credentials before continuing.
 
 ## Management credentials with Secrets Store CSI

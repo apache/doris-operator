@@ -24,13 +24,19 @@ import (
 
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 // ErrPVCInUse means a scheduled Pod must release its claim before finalization.
 var ErrPVCInUse = errors.New("waiting for scheduled Pods to release deleting PVC")
+
+// ErrPVCReferenced means a Pod still references a claim that is due for deletion.
+var ErrPVCReferenced = errors.New("waiting for Pods to release PVC")
 
 // PVCReader bypasses the informer cache for destructive lifecycle decisions.
 func (d *DisaggregatedSubDefaultController) PVCReader() client.Reader {
@@ -60,16 +66,50 @@ func claimReferenced(ctx context.Context, reader client.Reader, pvc *corev1.Pers
 	return false, nil
 }
 
+// RecordPVCDeleteError warns about a claim the Operator could not delete. A
+// claim that a Pod still uses and a claim that changed after it was read are
+// retried on the next reconcile, which is normal and not worth a Warning.
+func RecordPVCDeleteError(rec record.EventRecorder, obj runtime.Object, err error) {
+	if err == nil || rec == nil || errors.Is(err, ErrPVCInUse) || errors.Is(err, ErrPVCReferenced) || apierrors.IsConflict(err) {
+		return
+	}
+	rec.Event(obj, string(EventWarning), PVCDeleteFailed, err.Error())
+}
+
 // DeleteUnusedPVC only starts deletion once all referencing Pods have gone.
 // UID/resourceVersion preconditions protect a recreated or concurrently changed
 // claim; Kubernetes and third-party finalizers retain their own protections.
 func (d *DisaggregatedSubDefaultController) DeleteUnusedPVC(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
+	// Another controller, such as the PVC finalizer controller, may update the
+	// claim at the same time. Retry a conflict with the current claim.
+	for attempt := 1; ; attempt++ {
+		err := d.deleteUnusedPVCOnce(ctx, pvc)
+		if !apierrors.IsConflict(err) || attempt == conflictAttempts {
+			return err
+		}
+		var current corev1.PersistentVolumeClaim
+		if err := d.PVCReader().Get(ctx, client.ObjectKeyFromObject(pvc), &current); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if current.UID != pvc.UID {
+			// A new claim with the same name is not the one that was due.
+			return nil
+		}
+		pvc = &current
+	}
+}
+
+// conflictAttempts bounds the retries of a claim update that conflicts with
+// another writer.
+const conflictAttempts = 3
+
+func (d *DisaggregatedSubDefaultController) deleteUnusedPVCOnce(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
 	used, err := claimReferenced(ctx, d.PVCReader(), pvc, false)
 	if err != nil {
 		return err
 	}
 	if used {
-		return fmt.Errorf("waiting for Pods to release PVC %s/%s", pvc.Namespace, pvc.Name)
+		return fmt.Errorf("%w %s/%s", ErrPVCReferenced, pvc.Namespace, pvc.Name)
 	}
 	if pvc.DeletionTimestamp.IsZero() {
 		uid, rv := pvc.UID, pvc.ResourceVersion
@@ -83,6 +123,15 @@ func (d *DisaggregatedSubDefaultController) DeleteUnusedPVC(ctx context.Context,
 // FinishPVCDeletion releases only our finalizer on an operator-managed claim
 // whose deletion was already requested. Never unprotect a mounted claim.
 func (d *DisaggregatedSubDefaultController) FinishPVCDeletion(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
+	for attempt := 1; ; attempt++ {
+		err := d.finishPVCDeletionOnce(ctx, pvc)
+		if !apierrors.IsConflict(err) || attempt == conflictAttempts {
+			return err
+		}
+	}
+}
+
+func (d *DisaggregatedSubDefaultController) finishPVCDeletionOnce(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
 	var current corev1.PersistentVolumeClaim
 	if err := d.PVCReader().Get(ctx, client.ObjectKeyFromObject(pvc), &current); err != nil {
 		return client.IgnoreNotFound(err)

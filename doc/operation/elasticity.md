@@ -58,7 +58,16 @@ SELECT that `Explicit` warmup needs. In a local test, an identity with
 NODE_PRIV and USAGE on the group, but without ADMIN_PRIV, left the pool
 `Blocked` with `SafetyCheckFailed` and FE's `Access denied` message before
 the Operator changed anything. NODE_PRIV is needed to stop and restore CN
-scheduling and to decommission backends.
+scheduling and to decommission backends. An account created only with
+NODE_PRIV, as in the [management account guide](initial_password.md), is not
+enough for elasticity.
+
+The Operator reads the management login again before each operation. When
+the Secret cannot be read or FE rejects the login (MySQL 1045), the pool
+reports `Blocked` with `SafetyCheckFailed` and the reason, sends no further
+SQL and never falls back to another login. After the login is fixed, the
+pool continues by itself, and a step that was already retiring a member
+continues with the same action.
 
 ## Observe and enable
 
@@ -89,14 +98,28 @@ less than five minutes ago, `WaitingForMetrics`, `WaitingForPerformance`,
 `WaitingForDrain` and `WaitingForFESync`. While the HPA keeps a
 recommendation because of its stabilization window or a rate policy, fresh
 samples may not support the step yet: the pool waits with
-`WaitingForMetrics` and quotes the HPA's reason. It blocks only when fresh
-samples disagree with the HPA for no such reason. A step without progress
+`WaitingForMetrics` and quotes the HPA's reason. Right after demand changes,
+the HPA may not have reported that reason yet, so the pool waits up to 45
+seconds. It blocks only when fresh samples keep disagreeing with the HPA
+for no such reason. A step without progress
 for 15 minutes reports `ProgressDeadlineExceeded` with a Warning. When the
 cluster is not ready, the pool waits with `WaitingForCluster` and says why:
 the cluster controller has not reconciled the current generation or is
 blocked, for example by a quota or an invalid group (the pool quotes its
 `Reconciled` condition), a PVC permission migration is in progress, or a
-DDC rollout is unfinished. During a change of `mode`, the pool shows
+DDC rollout is unfinished. While the `VolumeExpansion` condition reports
+`ExpansionBlocked` for the pool's StatefulSet or one of its claims, the
+cluster controller does not create new members, so the pool does not start
+a scale-out and waits with `WaitingForCluster`; scale-in still works. If the
+cluster controller refuses a step that already started, before it adds a
+member, the step ends with a Warning event `ElasticityStepRefused` and the
+pool waits for two minutes before it plans again. While a new member is
+Pending, the message names the Pod, the scheduler's reason, a Pending PVC
+with its StorageClass (and whether that StorageClass exists) and the latest
+Warning event of the claim, such as `ProvisioningFailed`. Reading these
+needs the `get` and `list` permissions on events and `get` on StorageClasses
+that the Operator's ClusterRole grants; a single-namespace installation
+cannot read StorageClasses. During a change of `mode`, the pool shows
 `phase: SwitchingMode` until the HPA and scale target of the old mode are
 removed.
 
@@ -104,7 +127,11 @@ Events about a pool use the reason `Elasticity` followed by the phase, for
 example `ElasticityWaitingForDrain`; the message names the pool, the step
 and the reason. `ProgressDeadlineExceeded` therefore appears in the message
 of a Warning event, not as its reason: alert on Warning events of the
-cluster rather than on that reason.
+cluster rather than on that reason. A step records about five events.
+Elasticity events have their own recorder, which allows 60 events per
+cluster and event type and then one every 10 seconds, so a series of steps
+does not exhaust the budget of the cluster controller's events or lose its
+own. The pool status remains the complete record of a step.
 
 `Paused` on a pool that was never taken over keeps it unmanaged:
 `phase: Paused`, `reason: NotManaged`, with no target and no HPA.
@@ -248,9 +275,15 @@ on each table. Specify up to 32 entries in `warmup.tables`, each with
 use. Expansion runs one job at a time and waits for its recorded JobId.
 The Operator observes tablet counts over three minutes. Verify the
 rebalancer and data placement separately, especially for colocated tables.
-The Operator never submits a job twice. If FE rejects the statement, for
-example for an unknown table or partition, the pool reports `WarmupFailed`
-with FE's error until the step ends. A step keeps the table list that it
+The Operator never submits a job twice. Before a scale-out, while the HPA
+recommends more members, the Operator checks each entry of the list in FE
+(`information_schema.tables` and `SHOW PARTITIONS`, at most once a minute
+for the same list). A missing table or partition, or an FE error, blocks
+the scale-out with `WarmupFailed` before a member is added; correct
+`warmup.tables` and the pool continues. If FE cannot be reached, the check
+is left to the step. If FE rejects the statement during a step, for
+example because a table was dropped after the check, the pool reports
+`WarmupFailed` with FE's error until the step ends. A step keeps the table list that it
 started with, so a corrected `warmup.tables` applies from the next step. If the job is cancelled, fails or disappears, the pool also
 reports `WarmupFailed`; if a submission got no answer or no JobId was
 recorded, it reports `SubmissionUnknown`. An FE error about forwarding the

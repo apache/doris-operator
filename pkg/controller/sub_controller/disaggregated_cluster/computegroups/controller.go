@@ -59,10 +59,15 @@ var (
 type DisaggregatedComputeGroupsController struct {
 	sc.DisaggregatedSubDefaultController
 	RestConfig *rest.Config
+	// dropped remembers backends dropped by SQL during the last minute, so a
+	// reconcile does not send DROPP again while FE still lists them. A pointer,
+	// because live() copies the controller.
+	dropped *sync.Map
 }
 
 func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	return &DisaggregatedComputeGroupsController{
+		dropped: &sync.Map{},
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
 			APIReader:      mgr.GetAPIReader(),
@@ -600,15 +605,13 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 		}
 	}
 
-	for _, uniqueId := range delUniqueIds {
-		//new fake computeGroup status for clear all pvcs owner reference to deleted compute group.
-		fakeCgs := dv1.ComputeGroupStatus{
-			UniqueId: uniqueId,
-		}
-		err = dcgs.ClearStatefulsetUnusedPVCs(ctx, ddc, fakeCgs)
-		if err != nil {
-			return false, err
-		}
+	if len(delUniqueIds) != 0 {
+		klog.Infof("DisaggregatedComputeGroupsController removed compute groups %v of %s/%s", delUniqueIds, ddc.Namespace, ddc.Name)
+	}
+	// The StatefulSet of a removed group is gone after the first pass, so the
+	// claims are found by their labels on every pass until they are deleted.
+	if err = dcgs.clearRemovedGroupClaims(ctx, ddc); err != nil {
+		return false, err
 	}
 
 	ddc.Status.ComputeGroupStatuses = eCGs
@@ -714,6 +717,62 @@ func (dcgs *DisaggregatedComputeGroupsController) findUnusedStssAndUniqueIds(sts
 	return unusedStsNames, unusedUniqueIds
 }
 
+// clearRemovedGroupClaims deletes the Operator-provisioned claims of compute
+// groups that are no longer in the spec. Only claims that this Operator
+// created for this cluster qualify. They are deleted after the group's
+// StatefulSet is gone and no Pod references them. Native StatefulSet claims
+// keep the Kubernetes retention behavior.
+func (dcgs *DisaggregatedComputeGroupsController) clearRemovedGroupClaims(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) error {
+	if !ddc.DeletionTimestamp.IsZero() || ddc.UID == "" {
+		return nil
+	}
+	reader := dcgs.PVCReader()
+	var latest dv1.DorisDisaggregatedCluster
+	if err := reader.Get(ctx, client.ObjectKeyFromObject(ddc), &latest); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if latest.UID != ddc.UID || !latest.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	inSpec := map[string]bool{}
+	for i := range latest.Spec.ComputeGroups {
+		inSpec[latest.Spec.ComputeGroups[i].UniqueId] = true
+	}
+	var claims corev1.PersistentVolumeClaimList
+	if err := reader.List(ctx, &claims, client.InNamespace(latest.Namespace), client.MatchingLabels{
+		dv1.DorisDisaggregatedClusterName: latest.Name,
+		dv1.DorisDisaggregatedPodType:     "compute",
+	}); err != nil {
+		return err
+	}
+	var mergeError error
+	for i := range claims.Items {
+		pvc := &claims.Items[i]
+		uniqueId := pvc.Labels[dv1.DorisDisaggregatedComputeGroupUniqueId]
+		if uniqueId == "" || inSpec[uniqueId] ||
+			pvc.Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator) ||
+			pvc.Annotations[resource.PVCCreatedForCluster] != string(latest.UID) {
+			continue
+		}
+		var sts appv1.StatefulSet
+		err := reader.Get(ctx, types.NamespacedName{Namespace: latest.Namespace, Name: latest.GetCGStatefulsetName(&dv1.ComputeGroup{UniqueId: uniqueId})}, &sts)
+		if err == nil {
+			// The StatefulSet of the removed group is still being deleted.
+			continue
+		}
+		if !apierrors.IsNotFound(err) {
+			return err
+		}
+		if err := dcgs.DeleteUnusedPVC(ctx, pvc); err != nil {
+			sc.RecordPVCDeleteError(dcgs.K8srecorder, ddc, err)
+			mergeError = utils.MergeError(mergeError, err)
+			continue
+		}
+		klog.Infof("DisaggregatedComputeGroupsController deleted PVC %s/%s of removed compute group %s", pvc.Namespace, pvc.Name, uniqueId)
+	}
+	return mergeError
+}
+
 // ClearStatefulsetUnusedPVCs
 // 1.delete unused pvc skip cluster is Suspend
 // 2.delete unused pvc for statefulset
@@ -805,7 +864,7 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearStatefulsetUnusedPVCs(ctx
 			return fmt.Errorf("PVC cleanup snapshot changed for %s/%s; retrying", latest.Namespace, sts.Name)
 		}
 		if err := dcgs.DeleteUnusedPVC(ctx, pvc); err != nil {
-			dcgs.K8srecorder.Event(ddc, string(sc.EventWarning), sc.PVCDeleteFailed, err.Error())
+			sc.RecordPVCDeleteError(dcgs.K8srecorder, ddc, err)
 			mergeError = utils.MergeError(mergeError, err)
 		}
 	}

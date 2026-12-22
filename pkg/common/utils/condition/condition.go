@@ -23,6 +23,7 @@ package condition
 import (
 	"context"
 	"errors"
+	"regexp"
 	"slices"
 	"strings"
 	"unicode/utf8"
@@ -43,7 +44,28 @@ const (
 	// in progress, and False once every claim at the current ordinals is
 	// verified or after the last migration ends.
 	VolumePermissionMigration = "VolumePermissionMigration"
+	// VolumeExpansion reports whether the claims of the current members
+	// reached their configured size.
+	VolumeExpansion = "VolumeExpansion"
 )
+
+// ReasonExpansionBlocked is the VolumeExpansion reason, and the Reconciled
+// reason during a scale-out, of a storage change that the cluster controller
+// refuses. While it lasts, the controller does not create members of the
+// StatefulSet that the message names.
+const ReasonExpansionBlocked = "ExpansionBlocked"
+
+var statefulSetName = regexp.MustCompile(`[a-z0-9]([-a-z0-9]*[a-z0-9])?`)
+
+// NamesStatefulSet reports whether a storage message names the StatefulSet
+// itself or one of its claims, <template>-<statefulset>-<ordinal>.
+func NamesStatefulSet(message, sts string) bool {
+	if sts == "" || statefulSetName.FindString(sts) != sts {
+		return false
+	}
+	name := regexp.QuoteMeta(sts)
+	return regexp.MustCompile(`(StatefulSet ` + name + `|-` + name + `-[0-9]+)($|[^-a-z0-9])`).MatchString(message)
+}
 
 // Reasons of the Reconciled condition. A blocking reason is also the reason
 // of the Warning event recorded for it.

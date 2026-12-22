@@ -25,12 +25,14 @@ import (
 	"reflect"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	app "k8s.io/api/apps/v1"
 	v2 "k8s.io/api/autoscaling/v2"
@@ -39,11 +41,14 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/client-go/kubernetes"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
 const Poll = 10 * time.Second
@@ -61,11 +66,129 @@ type Engine struct {
 	executor Executor
 	metrics  metricReader
 	recorder record.EventRecorder
+	// memo keeps short-lived observations of a pool between passes: since when
+	// fresh samples disagree with the HPA, when the cluster controller last
+	// refused a scale-out, and the last check of the warmup list. A restart
+	// forgets them, which only delays a decision.
+	mu   sync.Mutex
+	memo map[string]*poolMemo
 }
 
-func New(mgr ctrl.Manager, executor Executor, recorder record.EventRecorder) (*Engine, error) {
+type poolMemo struct {
+	used          time.Time
+	disagreeSince time.Time
+	disagreeFor   int32
+	refusedAt     time.Time
+	refusal       string
+	tablesHash    string
+	tablesAt      time.Time
+	tablesProblem string
+}
+
+// hpaGrace covers the HPA sync period (15 seconds) three times. Until then a
+// recommendation that fresh samples do not support may still get the HPA's
+// stabilization or rate-limit condition.
+const hpaGrace = 45 * time.Second
+
+// refusalHold keeps a pool from planning the scale-out that the cluster
+// controller refused, while VolumeExpansion names another workload.
+const refusalHold = 2 * time.Minute
+
+// memoIdle drops the memo of a pool that no pass has needed for an hour, for
+// example of a deleted cluster.
+const memoIdle = time.Hour
+
+func (e *Engine) memoFor(key string, now time.Time) *poolMemo {
+	if e.memo == nil {
+		e.memo = map[string]*poolMemo{}
+	}
+	m := e.memo[key]
+	if m == nil {
+		for k, old := range e.memo {
+			if now.Sub(old.used) > memoIdle {
+				delete(e.memo, k)
+			}
+		}
+		m = &poolMemo{}
+		e.memo[key] = m
+	}
+	m.used = now
+	return m
+}
+
+// disagreement returns since when fresh samples have not supported the HPA's
+// recommendation of rec replicas.
+func (e *Engine) disagreement(key string, rec int32, now time.Time) time.Time {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.memoFor(key, now)
+	if m.disagreeSince.IsZero() || m.disagreeFor != rec {
+		m.disagreeSince, m.disagreeFor = now, rec
+	}
+	return m.disagreeSince
+}
+
+func (e *Engine) agree(key string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.memo[key]; m != nil {
+		m.disagreeSince = time.Time{}
+	}
+}
+
+func (e *Engine) refuse(key, why string, now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.memoFor(key, now)
+	m.refusedAt, m.refusal = now, why
+}
+
+// checkedTables returns the result of the last check of the warmup list with
+// this hash, while it is recent.
+func (e *Engine) checkedTables(key, hash string, now time.Time) (string, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.memo[key]; m != nil && m.tablesHash == hash && now.Sub(m.tablesAt) < tablesRecheck {
+		return m.tablesProblem, true
+	}
+	return "", false
+}
+
+func (e *Engine) rememberTables(key, hash, problem string, now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	m := e.memoFor(key, now)
+	m.tablesHash, m.tablesAt, m.tablesProblem = hash, now, problem
+}
+
+func (e *Engine) refused(key string, now time.Time) string {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if m := e.memo[key]; m != nil && !m.refusedAt.IsZero() && now.Sub(m.refusedAt) < refusalHold {
+		return m.refusal
+	}
+	return ""
+}
+
+// Event budget of the elasticity recorder, per parent object and event type.
+// client-go's default allows 25 events and then one every five minutes. A
+// step records about five events, so a few steps would silently drop the
+// rest, including Warnings.
+const (
+	eventBurst = 60
+	eventQPS   = 1.0 / 10
+)
+
+// New builds the engine. Its events use their own recorder, so that the
+// budget of the cluster controller's recorder neither limits nor is used up
+// by elasticity events. component is the event source.
+func New(mgr ctrl.Manager, executor Executor, component string) (*Engine, error) {
 	cfg := mgr.GetConfig()
 	direct, err := client.New(cfg, client.Options{Scheme: mgr.GetScheme(), Mapper: mgr.GetRESTMapper()})
+	if err != nil {
+		return nil, err
+	}
+	recorder, err := newRecorder(mgr, component)
 	if err != nil {
 		return nil, err
 	}
@@ -77,6 +200,24 @@ func New(mgr ctrl.Manager, executor Executor, recorder record.EventRecorder) (*E
 	copyClient.Timeout = 10 * time.Second
 	copyClient.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	return &Engine{Client: direct, executor: executor, recorder: recorder, metrics: metricReader{strings.TrimRight(cfg.Host, "/"), &copyClient}}, nil
+}
+
+func newRecorder(mgr ctrl.Manager, component string) (record.EventRecorder, error) {
+	clientset, err := kubernetes.NewForConfig(mgr.GetConfig())
+	if err != nil {
+		return nil, err
+	}
+	broadcaster := record.NewBroadcasterWithCorrelatorOptions(record.CorrelatorOptions{BurstSize: eventBurst, QPS: eventQPS})
+	watcher := broadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: clientset.CoreV1().Events("")})
+	if err := mgr.Add(manager.RunnableFunc(func(ctx context.Context) error {
+		<-ctx.Done()
+		watcher.Stop()
+		broadcaster.Shutdown()
+		return nil
+	})); err != nil {
+		return nil, err
+	}
+	return k8s.NewDedupRecorder(broadcaster.NewRecorder(mgr.GetScheme(), core.EventSource{Component: component})), nil
 }
 
 // Avoid making the optional CRD a prerequisite for starting the manager.
@@ -119,6 +260,18 @@ type Pool struct {
 	// parentWaiting marks a normal wait of the cluster controller.
 	parent        string
 	parentWaiting bool
+	// parentReason and parentMessage are the reason and message of the
+	// parent's Reconciled=False condition.
+	parentReason, parentMessage string
+	// storageBlocked is the VolumeExpansion=ExpansionBlocked message of the
+	// parent when it names this pool's StatefulSet: the cluster controller
+	// refuses to create members of it until the storage change is resolved.
+	storageBlocked string
+	// memoKey identifies the pool in the engine's short-lived memo.
+	memoKey string
+	// warmupProblem names an entry of the Explicit warmup list that FE does
+	// not have. The pool adds no member until the list is corrected.
+	warmupProblem string
 	// unready says why the cluster is not healthy, for example an older
 	// generation, a running PVC permission migration or an unfinished DDC
 	// rollout. The pool quotes it while it waits for the cluster.
@@ -199,13 +352,22 @@ func pools(owner client.Object) (**api.Status, map[string]*Pool) {
 	unready := clusterUnready(owner, conditions)
 	healthy := unready == ""
 	reconciled := meta.FindStatusCondition(conditions, condition.Reconciled)
-	parent, parentWaiting := "", false
+	parent, parentWaiting, parentReason, parentMessage := "", false, "", ""
 	if reconciled != nil && reconciled.Status == metav1.ConditionFalse {
 		parent, parentWaiting = reconciled.Reason+": "+reconciled.Message, parentWaits[reconciled.Reason]
+		parentReason, parentMessage = reconciled.Reason, reconciled.Message
+	}
+	storage := ""
+	if v := meta.FindStatusCondition(conditions, condition.VolumeExpansion); v != nil && v.Status == metav1.ConditionFalse &&
+		v.Reason == condition.ReasonExpansionBlocked && v.ObservedGeneration == owner.GetGeneration() {
+		storage = v.Message
 	}
 	for key, p := range all {
 		p.healthy, p.unready = healthy, unready
-		p.parent, p.parentWaiting = parent, parentWaiting
+		p.parent, p.parentWaiting, p.parentReason, p.parentMessage = parent, parentWaiting, parentReason, parentMessage
+		if storage != "" && condition.NamesStatefulSet(storage, p.workload) {
+			p.storageBlocked = storage
+		}
 		if p.Policy == nil && Find(*status, key) == nil {
 			delete(all, key)
 		}
@@ -309,6 +471,7 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		}
 		p := all[key]
 		p.Status, p.Owner, p.Client, p.engine, p.now, p.Save = s, owner, e.Client, e, now, save
+		p.memoKey = string(owner.GetUID()) + "/" + key
 	}
 	ordered := make([]*Pool, 0, len(keys))
 	plans := map[*Pool]*api.Action{}
@@ -711,6 +874,19 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		s.Reason, s.Message = "WaitingForCluster", "waiting for the cluster: "+p.unready
 		return nil, nil
 	}
+	if to > n && p.warmupProblem != "" {
+		p.Block("WarmupFailed", fmt.Errorf("%s, checked before step %d->%d. The pool adds no member until warmup.tables is corrected", p.warmupProblem, n, to))
+		return nil, nil
+	}
+	if to > n {
+		// The cluster controller refuses to create members of this workload
+		// while a storage change is unresolved. A step would only wait in
+		// Adding and keep every other pool of the parent from acting.
+		if refusal := p.storageRefusal(); refusal != "" {
+			s.Reason, s.Message = "WaitingForCluster", fmt.Sprintf("the HPA recommends %s, but %s", replicaCount(s.RecommendedReplicas), refusal)
+			return nil, nil
+		}
+	}
 	if err := p.verifyMetrics(ctx, to); err != nil {
 		if w, ok := waiting(err); ok {
 			s.Reason, s.Message = w.reason, w.err.Error()
@@ -726,6 +902,16 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 				p.upPending = to > n
 				return nil, nil
 			}
+			// Right after the demand changes, the HPA may not have synced the
+			// stabilization or rate-limit condition that explains its
+			// recommendation. Give it a few sync periods before blocking.
+			if since := p.engine.disagreement(p.memoKey, s.RecommendedReplicas, p.now); p.now.Sub(since) < hpaGrace {
+				s.Reason = "WaitingForMetrics"
+				s.Message = fmt.Sprintf("the HPA recommends %s, but %s; waiting up to %s for the HPA to report a stabilization window or rate limit before the pool blocks",
+					replicaCount(s.RecommendedReplicas), unsupported, hpaGrace)
+				p.upPending = to > n
+				return nil, nil
+			}
 		}
 		if to < n && n > policy.MaxReplicas {
 			err = fmt.Errorf("%w; %d replicas exceed maxReplicas %d, and a member is removed only when fresh demand fits %s", err, n, policy.MaxReplicas, replicaCount(to))
@@ -733,6 +919,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		p.Block("WaitingForMetrics", err)
 		return nil, nil
 	}
+	p.engine.agree(p.memoKey)
 	if policy.Warmup != nil && policy.Warmup.VerifyPerformance {
 		if err := p.performance(ctx); err != nil {
 			return nil, err
@@ -772,6 +959,37 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		return nil, nil
 	}
 	return a, nil
+}
+
+// storageRefusal says why the cluster controller would refuse a new member of
+// this pool, or returns an empty string.
+func (p *Pool) storageRefusal() string {
+	if p.storageBlocked != "" {
+		return fmt.Sprintf("the cluster controller does not create members of %s until its storage change is resolved (VolumeExpansion %s: %s)", p.workload, condition.ReasonExpansionBlocked, p.storageBlocked)
+	}
+	if p.engine != nil {
+		if refusal := p.engine.refused(p.memoKey, p.now); refusal != "" {
+			return refusal
+		}
+	}
+	return ""
+}
+
+// cancelRefusedStep ends a scale-out that the cluster controller refused
+// before it raised the StatefulSet count.
+func (p *Pool) cancelRefusedStep() {
+	s, a := p.Status, p.Status.Action
+	why := fmt.Sprintf("the cluster controller refused to create members of %s (%s), so step %d->%d ended before any member was added", p.workload, p.parent, a.From, a.To)
+	if p.engine != nil {
+		p.engine.refuse(p.memoKey, why, p.now)
+		if p.engine.recorder != nil {
+			p.engine.recorder.Eventf(p.Owner, core.EventTypeWarning, "ElasticityStepRefused", "%s step %d->%d started %s: %s",
+				s.Key, a.From, a.To, a.StartedAt.UTC().Format(time.RFC3339), why)
+		}
+	}
+	s.Action = nil
+	s.Phase = "Stable"
+	s.Reason, s.Message = "WaitingForCluster", why
 }
 
 func (p *Pool) release(ctx context.Context) error {
@@ -814,6 +1032,12 @@ func (p *Pool) resume(ctx context.Context) error {
 	}
 	if *p.STS.Spec.Replicas == a.From {
 		if a.To > a.From {
+			if p.parentReason == condition.ReasonExpansionBlocked && condition.NamesStatefulSet(p.parentMessage, p.workload) {
+				// The cluster controller refuses to create the member, so no
+				// member was added. End the step instead of holding the parent.
+				p.cancelRefusedStep()
+				return nil
+			}
 			// The cluster controller applies the new count.
 			s.Reason = "WaitingForWorkload"
 			if p.parent != "" {
