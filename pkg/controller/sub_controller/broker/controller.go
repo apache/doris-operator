@@ -74,6 +74,11 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	bk.CheckConfigMountPath(dcr, v1.Component_Broker)
 	bk.CheckSecretMountPath(dcr, v1.Component_Broker)
 	bk.CheckSecretExist(ctx, dcr, v1.Component_Broker)
+	st, err := bk.RenderStatefulSet(ctx, dcr, config)
+	if err != nil {
+		return err
+	}
+
 	internalService := resource.BuildInternalService(dcr, v1.Component_Broker, config)
 	if err := k8s.ApplyService(ctx, bk.K8sclient, &internalService, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("broker controller sync apply internalService name=%s, namespace=%s, clusterName=%s failed.message=%s.",
@@ -85,10 +90,6 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	st, err := bk.RenderStatefulSet(ctx, dcr, config)
-	if err != nil {
-		return err
-	}
 	sub_controller.CheckSystemInitialization(bk.K8srecorder, dcr, st, false)
 	if err := volumes.Collect(bk.PrepareClaims(ctx, dcr, st)); err != nil {
 		return err
@@ -108,13 +109,17 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 // RenderStatefulSet is shared by reconciliation and preflight.
 func (bk *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	st := bk.buildBKStatefulSet(dcr, config)
+	plan := resource.PlanSharedStorage(dcr, v1.Component_Broker, config)
+	if err := bk.CheckStorage(ctx, dcr, &st, plan); err != nil {
+		return nil, err
+	}
 	if err := runtimeuser.Prepare(ctx, bk.K8sclient, dcr, &st, nil); err != nil {
 		return nil, err
 	}
 	if err := resource.MountManagementCSI(&st, dcr); err != nil {
 		return nil, err
 	}
-	return resource.WithPodExtensions(&st, &dcr.Spec.BrokerSpec.PodExtensions, "spec.brokerSpec")
+	return plan.Finish(&st, &dcr.Spec.BrokerSpec.PodExtensions, "spec.brokerSpec")
 }
 
 func (bk *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {

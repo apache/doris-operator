@@ -17,11 +17,9 @@
 
 package doris
 
-import (
-	"strings"
-)
+import "strings"
 
-// ResolveStorageRootPath transforms a string of storage paths into a slice of StorageRootPathInfo.
+// ResolveStorageRootPath returns the directories in a BE storage_root_path list.
 func ResolveStorageRootPath(configPath string) []string {
 	var res []string
 
@@ -47,12 +45,10 @@ func parseSinglePath(pathConfig string) string {
 	if pathConfig == "" {
 		return ""
 	}
-	path := strings.Split(strings.Split(pathConfig, ".")[0], ",")[0]
-	path = strings.TrimSpace(path)
-	if strings.HasSuffix(path, "/") {
-		path = path[:len(path)-1]
-	}
-	return path
+	// BE parse_root_path infers the medium from an extension, but keeps
+	// the entire first comma-separated field as the directory name.
+	dir, _, _ := strings.Cut(pathConfig, ",")
+	return strings.TrimRight(strings.TrimSpace(dir), "/")
 }
 
 // GetNameOfEachPath is used to parse a set of paths to obtain unique and concise names for each path.

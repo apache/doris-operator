@@ -54,11 +54,16 @@ const coreConfigMapIndex = "doris.coreConfigMap"
 
 func coreConfigMapIndexKeys(obj client.Object) []string {
 	dcr, ok := obj.(*v1.DorisCluster)
-	if !ok || !dcr.Spec.EnableRestartWhenConfigChange {
+	if !ok || (!dcr.Spec.EnableRestartWhenConfigChange && len(dcr.Spec.SharedPersistentVolumeClaims) == 0) {
 		return nil
 	}
 	names := map[string]struct{}{}
-	for _, name := range resource.GetDorisCoreConfigMapNames(dcr) {
+	for role, name := range resource.GetDorisCoreConfigMapNames(dcr) {
+		// Project only validated edits into shared-storage workloads, even
+		// when the user has disabled automatic configuration restarts.
+		if !dcr.Spec.EnableRestartWhenConfigChange && !resource.HasSharedVolume(dcr, role) {
+			continue
+		}
 		if name != "" {
 			names[name] = struct{}{}
 		}

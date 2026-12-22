@@ -158,14 +158,7 @@ func (d *SubDefaultController) GetFinalPersistentVolumes(ctx context.Context, dc
 		return nil, err
 	}
 
-	_, _, sharedPaths := resource.BuildSharedVolumesAndVolumeMounts(dcr.Spec.SharedPersistentVolumeClaims, componentType)
-	dorisPersistentVolumes, err := resource.GenerateEveryoneMountPathDorisPersistentVolume(&baseSpec, sharedPaths, config, componentType)
-	if err != nil {
-		klog.Errorf("GetFinalPersistentVolumes GenerateEveryoneMountPathDorisPersistentVolume failed, namespace: %s,err: %s \n", dcr.Namespace, err.Error())
-		return nil, err
-	}
-
-	return dorisPersistentVolumes, nil
+	return resource.ComponentVolumes(&baseSpec, config, componentType), nil
 }
 
 // generate map for mountpath:configmap
@@ -282,30 +275,6 @@ func (d *SubDefaultController) FindSecretTLSConfig(feConfMap map[string]interfac
 	}
 
 	return tlsConfig, secretName
-}
-
-// CheckSharedPVC verifies two points:
-//  1. Whether the SharePVC exists
-//  2. Whether the AccessMode of the SharePVC is ReadWriteMany
-func (d *SubDefaultController) CheckSharedPVC(ctx context.Context, dcr *dorisv1.DorisCluster) {
-	if len(dcr.Spec.SharedPersistentVolumeClaims) == 0 {
-		return
-	}
-	for _, claim := range dcr.Spec.SharedPersistentVolumeClaims {
-		pvc, err := k8s.GetPVC(ctx, d.K8sclient, claim.PersistentVolumeClaimName, dcr.Namespace)
-		if err != nil || pvc == nil {
-			errMessage := fmt.Sprintf("(PersistentVolumeClaim get failed name: %s, namespace: %s, err: %#v), ", claim.PersistentVolumeClaimName, dcr.Namespace, err)
-			klog.Errorf(errMessage)
-			d.K8srecorder.Event(dcr, string(EventWarning), string(CheckSharePVC), errMessage)
-			return
-		}
-		if !set.ArrayContains(pvc.Spec.AccessModes, corev1.ReadWriteMany) {
-			errMessage := fmt.Sprintf("(PersistentVolumeClaim name: %s, namespace: %s AccessMode cannot be shared: %+v), ", claim.PersistentVolumeClaimName, dcr.Namespace, pvc.Spec.AccessModes)
-			klog.Errorf(errMessage)
-			d.K8srecorder.Event(dcr, string(EventWarning), string(CheckSharePVC), errMessage)
-			return
-		}
-	}
 }
 
 // ClearCommonResources removes only children of this DorisCluster. A previous

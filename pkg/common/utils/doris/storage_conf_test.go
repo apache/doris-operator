@@ -30,7 +30,7 @@ func TestResolveStorageRootPath(t *testing.T) {
 		want    []string
 		wantErr bool
 	}{
-		// Normal test
+		{input: "/data.v1/store///;/data.SSD,medium:hdd", want: []string{"/data.v1/store", "/data.SSD"}},
 		{
 			input: "",
 			want:  empty,
@@ -45,7 +45,7 @@ func TestResolveStorageRootPath(t *testing.T) {
 		},
 		{
 			input: "/home/disk1/doris.HDD,50",
-			want:  []string{"/home/disk1/doris"},
+			want:  []string{"/home/disk1/doris.HDD"},
 		},
 		{
 			input: "/home/disk1/doris,medium:ssd,capacity:50",
@@ -53,7 +53,7 @@ func TestResolveStorageRootPath(t *testing.T) {
 		},
 		{
 			input: "/home/disk1/doris.SSD,100;/home/disk2/doris,medium:hdd,capacity:200",
-			want:  []string{"/home/disk1/doris", "/home/disk2/doris"},
+			want:  []string{"/home/disk1/doris.SSD", "/home/disk2/doris"},
 		},
 		{
 			input: "/home/disk1/doris/,capacity:50",
@@ -61,7 +61,7 @@ func TestResolveStorageRootPath(t *testing.T) {
 		},
 		{
 			input: "/home/disk1/doris.HDD,medium:ssd",
-			want:  []string{"/home/disk1/doris"},
+			want:  []string{"/home/disk1/doris.HDD"},
 		},
 		{
 			input: "/home/disk1/doris,capacity:50;",

@@ -24,6 +24,71 @@ ConfigMap is a resource object used to store configuration files in Kubernetes. 
 Like PVCs, ConfigMap can be referenced by Pods in order to use configuration data in the application.
 
 
+## Keep shared files separate from Doris data
+
+Use `spec.sharedPersistentVolumeClaims` for an existing filesystem PVC with
+shared files such as JDBC drivers. Keep FE metadata and BE data on separate
+per-replica volumes. An empty `supportComponents` list selects every component.
+
+```yaml
+spec:
+  sharedPersistentVolumeClaims:
+    - persistentVolumeClaimName: catalog
+      mountPath: /drivers
+      supportComponents: [fe, be]
+```
+
+Give the claim a unique volume name and a directory outside data, configuration,
+secrets, Kerberos and other component mounts. Read-only mounts can hide files
+too. Both a parent and a child of a protected directory conflict. For example,
+`/data` and `/data/jars` overlap, while `/data` and `/data2` can coexist.
+FE uses the single `meta_dir` directory. BE uses the full path before the comma
+in each `storage_root_path` entry, including dots in `/data.v1/store` and
+`/data.SSD,100`. A medium suffix remains part of the directory name.
+
+### Upgrading or correcting an existing cluster
+
+Inspect the `Reconciled` condition, the affected StatefulSet's volume mounts
+and claim templates, and the actual Pod PVCs before changing storage.
+
+```sh
+kubectl get doriscluster warehouse -o jsonpath='{.status.conditions[?(@.type=="Reconciled")]}'
+kubectl get sts warehouse-be -o yaml
+kubectl get pod warehouse-be-0 -o yaml
+kubectl get pvc
+```
+
+| Reason | Action |
+|---|---|
+| WaitSharedPVC | Create the external claim in the cluster namespace. An existing Pending filesystem claim can proceed with WaitForFirstConsumer. |
+| InvalidConfiguration | Restore the last working configuration and move the shared files to a dedicated directory. A shared mount alone cannot prove a conflict existed before the edit. Use a separate Filesystem PVC for shared files. |
+| SharedStorageMigrationRequired | The old workload already contains overlapping mounts. Verify which files each replica actually uses and back up the data before moving shared files. |
+| StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. |
+
+The Operator holds an unsafe component without replacing its StatefulSet or
+creating, resizing or deleting its claims. Submit a corrected spec and configuration
+to resume. If data may already be shared, verify replica health and restore or
+rebuild one replica at a time before changing its mount. Never delete the old
+claim to clear a condition. Operators cannot detect filesystem symlinks or two
+different PVCs backed by the same external directory.
+
+Nested external mounts outside protected paths and existing non-RWX claims
+remain warning cases. Move nested mounts to sibling directories and verify the
+storage driver's multi-node access before scaling. A ReadWriteOnce claim can
+still be mounted by several Pods on the same node.
+
+For FE and BE with shared mounts, the Operator publishes the core ConfigMap
+mounted at `/etc/doris` to a cluster-owned `doris-storage-config-*` copy per
+mount layout. The copy includes the other files in that ConfigMap. Edit the
+original. Rejected edits stay out of the copy even when a Pod is replaced.
+Valid edits refresh the copy without changing the restart policy. Old copies
+remain available to earlier revisions until the cluster is deleted.
+
+An unchanged legacy template, including a replica-only edit, keeps its direct
+reference until a planned template update. Kubernetes can still project in-place
+edits of that original ConfigMap. Use a separate immutable ConfigMap per version
+and restore unsafe edits immediately on these workloads.
+
 ## StorageClass
 
 Doris-Operator provides Kubernetes default `StorageClass` mode to support FE and BE data storage, where the storage path (mountPath) uses the default configuration in the image.
@@ -479,8 +544,7 @@ An empty component list selects all components. Both `$DORIS_HOME` and
 `${DORIS_HOME}` expand to the component directory. Updating the PVC contents
 does not trigger a restart.
 
-Use a dedicated path outside configuration, data and other mounts. A shared
-path takes precedence over a component claim at the same path. Never point
-FE metadata or BE storage at a shared directory. Check the generated Pod
-mounts before changing an existing cluster. The Operator does not provision,
+Keep the driver directory outside configuration, data and other component
+mounts. Even a read-only mount can hide the underlying files. The Operator
+leaves the existing workload in place on a conflict. It does not provision,
 resize or remove the shared claim.

@@ -24,7 +24,6 @@ import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/doris"
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
-	"github.com/apache/doris-operator/pkg/common/utils/set"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/klog/v2"
@@ -142,91 +141,51 @@ func getDefaultDorisHome(componentType dorisv1.ComponentType) string {
 	return ""
 }
 
-// GenerateEveryoneMountPathDorisPersistentVolume is used to process the pvc template configuration in CRD.
-// The template is defined as follows:
-// - PersistentVolume.MountPath is "", it`s template configuration.
-// - PersistentVolume.MountPath is not "", it`s actual pvc configuration.
-// The Explain rules are as follows:
-// 1. Non-templated PersistentVolumes are returned directly in the result list.
-// 2. If there is a pvc template, return the actual list of pvcs after processing.
-// 3. The template needs to parse the configuration of the doris config file to create the pvc.
-// 4. If there are multiple templates, the last valid template will be used.
-func GenerateEveryoneMountPathDorisPersistentVolume(spec *dorisv1.BaseSpec, excludePaths []string, config map[string]interface{}, componentType dorisv1.ComponentType) ([]dorisv1.PersistentVolume, error) {
-	// Only the last data pvc template configuration takes effect
-	var template *dorisv1.PersistentVolume
-	// dorisPersistentVolumes is the pvc that needs to be actually created, specified by the user
-	var dorisPersistentVolumes []dorisv1.PersistentVolume
-	for i := range spec.PersistentVolumes {
-		if spec.PersistentVolumes[i].MountPath != "" {
-			path := spec.PersistentVolumes[i].MountPath
-			if strings.HasSuffix(path, "/") {
-				path = path[:len(path)-1]
-			}
-			if !set.ArrayContains(excludePaths, path) {
-				dorisPersistentVolumes = append(dorisPersistentVolumes, spec.PersistentVolumes[i])
-			} else {
-				klog.Errorf("GenerateEveryoneMountPathDorisPersistentVolume SharedPersistentVolumeClaim.MountPath (%s) conflicts with the MountPath configured in BaseSpec.PersistentVolumes, "+
-					"and the SharedPersistentVolumeClaims configuration takes precedence, skipping the processing of the BaseSpec.PersistentVolumes for the PVC. "+
-					"If it does not meet expectations, please handle the conflict and rebuild the cluster.", path)
-			}
-		} else {
-			template = (&spec.PersistentVolumes[i]).DeepCopy()
-		}
-	}
-
-	if template == nil {
-		return dorisPersistentVolumes, nil
-	}
-
-	// Processing pvc template
-	var dataPathKey, dataDefaultPath string
-	var dataPaths []string
-	dorisHome := getDefaultDorisHome(componentType)
-	switch componentType {
+// DataDirectories keeps the FE single-path setting separate from BE's
+// semicolon-separated list. An explicitly empty BE list denotes a compute node.
+func DataDirectories(config map[string]interface{}, component dorisv1.ComponentType) []string {
+	switch component {
 	case dorisv1.Component_FE:
-		dataPathKey = "meta_dir"
-		dataDefaultPath = dorisHome + "/doris-meta"
+		if dir, _ := config["meta_dir"].(string); strings.TrimSpace(dir) != "" {
+			return []string{strings.TrimRight(strings.TrimSpace(dir), "/")}
+		}
+		return []string{fe_meta_path}
 	case dorisv1.Component_BE, dorisv1.Component_CN:
-		dataPathKey = "storage_root_path"
-		dataDefaultPath = dorisHome + "/storage"
-	default:
-		klog.Infof("GenerateEveryoneMountPathDorisPersistentVolume the componentType: %s is not supported, PersistentVolume template will not work ", componentType)
-		return dorisPersistentVolumes, nil
+		if raw, ok := config["storage_root_path"].(string); ok {
+			return doris.ResolveStorageRootPath(raw)
+		}
+		return []string{be_storage_path}
 	}
+	return nil
+}
 
-	dataPathValue, dataExist := config[dataPathKey]
-	if !dataExist {
-		klog.Infof("GenerateEveryoneMountPathDorisPersistentVolume: dataPathKey '%s' not found in config, default value will effect", dataPathKey)
-		dataPaths = append(dataPaths, dataDefaultPath)
-	} else {
-		dataPaths = doris.ResolveStorageRootPath(dataPathValue.(string))
-	}
-
-	if len(dataPaths) == 1 {
-		tmp := *template.DeepCopy()
-		tmp.MountPath = dataPaths[0]
-		if !set.ArrayContains(excludePaths, dataPaths[0]) {
-			dorisPersistentVolumes = append(dorisPersistentVolumes, tmp)
+// ComponentVolumes expands the last template in addition to explicit volumes.
+// Never subtract shared paths here. A conflict must remain visible to validation
+// and cannot silently remove a claim from the StatefulSet or its Pod.
+func ComponentVolumes(spec *dorisv1.BaseSpec, config map[string]interface{}, component dorisv1.ComponentType) []dorisv1.PersistentVolume {
+	var volumes []dorisv1.PersistentVolume
+	var template *dorisv1.PersistentVolume
+	for i := range spec.PersistentVolumes {
+		v := &spec.PersistentVolumes[i]
+		if v.MountPath == "" {
+			template = v
 		} else {
-			klog.Errorf("GenerateEveryoneMountPathDorisPersistentVolume SharedPersistentVolumeClaims.MountPath (%s) conflicts with the MountPath configured in BaseSpec.PersistentVolumes, "+
-				"and the SharedPersistentVolumeClaims configuration takes precedence, skipping the processing of the BaseSpec.PersistentVolumes for the PVC. "+
-				"If it does not meet expectations, please handle the conflict and rebuild the cluster.", dataPaths[0])
-		}
-	} else {
-		pathNames := doris.GetNameOfEachPath(dataPaths)
-		for i := range dataPaths {
-			tmp := *template.DeepCopy()
-			tmp.Name = tmp.Name + "-" + pathNames[i]
-			tmp.MountPath = dataPaths[i]
-			if !set.ArrayContains(excludePaths, dataPaths[i]) {
-				dorisPersistentVolumes = append(dorisPersistentVolumes, tmp)
-			} else {
-				klog.Errorf("GenerateEveryoneMountPathDorisPersistentVolume SharedPersistentVolumeClaims.MountPath (%s) conflicts with the MountPath configured in BaseSpec.PersistentVolumes, "+
-					"and the SharedPersistentVolumeClaims configuration takes precedence, skipping the processing of the BaseSpec.PersistentVolumes for the PVC. "+
-					"If it does not meet expectations, please handle the conflict and rebuild the cluster.", dataPaths[i])
-			}
+			volumes = append(volumes, *v)
 		}
 	}
-
-	return dorisPersistentVolumes, nil
+	if template == nil {
+		return volumes
+	}
+	dirs := DataDirectories(config, component)
+	names := doris.GetNameOfEachPath(dirs)
+	for i, dir := range dirs {
+		v := *template.DeepCopy()
+		v.MountPath = dir
+		if len(dirs) > 1 {
+			// A volume name is a DNS label even when the directory isn't.
+			v.Name += "-" + strings.ToLower(strings.ReplaceAll(names[i], ".", "-"))
+		}
+		volumes = append(volumes, v)
+	}
+	return volumes
 }

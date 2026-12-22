@@ -136,7 +136,12 @@ func (r *report) renderFailure(check string, err error) {
 	var cleanup cleanupError
 	var shutdown *resource.BEShutdownSettingError
 	var conflict *dv1.ServiceNameConflict
+	classified, held := condition.From(err)
 	switch {
+	case held && classified.Reason == "WaitSharedPVC":
+		r.add(pending, check, "create the referenced shared PVC in the cluster namespace")
+	case held && (classified.Reason == "SharedStorageMigrationRequired" || classified.Reason == "StorageMigrationRequired"):
+		r.add(blocked, check, "verify existing PVC data and migrate storage before changing the mount layout")
 	case errors.As(err, &conflict):
 		r.add(blocked, check, "%s", conflict)
 	case errors.As(err, &shutdown):
@@ -155,6 +160,8 @@ func (r *report) renderFailure(check string, err error) {
 			// These errors quote the annotation value, which can contain a later keyword.
 			{"invalid " + feheap.PolicyAnnotation, "the " + feheap.PolicyAnnotation + " annotation must be auto or legacy"},
 			{"invalid " + runtimeconfig.PolicyAnnotation, "the " + runtimeconfig.PolicyAnnotation + " annotation must be auto, legacy, enabled or disabled"},
+			{"shared PVC", "use a separate shared PVC name and filesystem directory outside data, metadata and managed mounts"},
+			{"shared volume", "use a unique shared volume name and a separate directory"},
 			{"volumePermissionMigration.", "volumePermissionMigration conflicts with the resolved identity or contains an invalid direction"},
 			{"VerifyOnly", "the PVC direction or ownership evidence is incompatible with the requested migration; check the migration ledger and VerifyOnly fields"},
 			{"PVC permission migration", "PVC ownership evidence or migration progress rejects the requested template; check the Operator migration ledger"},
