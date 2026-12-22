@@ -322,7 +322,7 @@ func TestNonRootSystemInitialization(t *testing.T) {
 func Test_NewContainerWithCommonSpec(t *testing.T) {
 	cs := &dv1.CommonSpec{
 		Replicas:                 pointer.Int32(1),
-		Image:                    "selectdb/doris.be-ubuntu:latest",
+		Image:                    "apache/doris:be-4.1.6",
 		ContainerSecurityContext: &corev1.SecurityContext{},
 		ResourceRequirements: corev1.ResourceRequirements{
 			Requests: map[corev1.ResourceName]kr.Quantity{
@@ -339,7 +339,7 @@ func Test_NewPodTemplateSpecWithCommonSpec(t *testing.T) {
 	tm := make(map[dv1.DisaggregatedComponentType]*dv1.CommonSpec)
 	ccs := &dv1.CommonSpec{
 		Replicas: pointer.Int32(1),
-		Image:    "selectdb/doris.be-ubuntu:latest",
+		Image:    "apache/doris:be-4.1.6",
 		ResourceRequirements: corev1.ResourceRequirements{
 			Requests: map[corev1.ResourceName]kr.Quantity{
 				"cpu":    kr.MustParse("4"),
@@ -347,7 +347,7 @@ func Test_NewPodTemplateSpecWithCommonSpec(t *testing.T) {
 			},
 		},
 		SystemInitialization: &dv1.SystemInitialization{
-			InitImage: "selectdb/doris.alpine:latest",
+			InitImage: "registry.example/init:1",
 		},
 		PersistentVolume: &dv1.PersistentVolume{
 			MountPaths:  []string{"/opt/apache-doris/be/storage"},
@@ -369,7 +369,7 @@ func Test_NewPodTemplateSpecWithCommonSpec(t *testing.T) {
 	tm[dv1.DisaggregatedBE] = ccs
 	fcs := &dv1.CommonSpec{
 		Replicas: pointer.Int32(1),
-		Image:    "selectdb/doris.fe-ubuntu:latest",
+		Image:    "apache/doris:fe-4.1.6",
 		ResourceRequirements: corev1.ResourceRequirements{
 			Requests: map[corev1.ResourceName]kr.Quantity{
 				"cpu":    kr.MustParse("4"),
@@ -396,7 +396,7 @@ func Test_NewPodTemplateSpecWithCommonSpec(t *testing.T) {
 	tm[dv1.DisaggregatedFE] = fcs
 	mcs := &dv1.CommonSpec{
 		Replicas: pointer.Int32(1),
-		Image:    "selectdb/doris.ms-ubuntu:latest",
+		Image:    "apache/doris:ms-4.1.6",
 		ResourceRequirements: corev1.ResourceRequirements{
 			Requests: map[corev1.ResourceName]kr.Quantity{
 				"cpu":    kr.MustParse("4"),

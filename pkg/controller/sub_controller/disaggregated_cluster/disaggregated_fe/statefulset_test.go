@@ -39,7 +39,7 @@ func Test_NewPodTemplateSpec_TerminationGracePeriodSeconds(t *testing.T) {
 			FeSpec: dv1.FeSpec{
 				CommonSpec: dv1.CommonSpec{
 					Replicas: pointer.Int32(1),
-					Image:    "selectdb/doris.fe-ubuntu:latest",
+					Image:    "apache/doris:fe-4.1.6",
 				},
 			},
 		},

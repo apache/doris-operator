@@ -49,7 +49,7 @@ var dcr = &v1.DorisCluster{
 					},
 				},
 				Replicas: pointer.Int32(1),
-				Image:    "selectdb/doris.fe-ubuntu:latest",
+				Image:    "apache/doris:fe-4.1.6",
 				Service: &v1.ExportService{
 					Type: "NodePort",
 					Annotations: Annotations{
@@ -94,7 +94,7 @@ var dcr = &v1.DorisCluster{
 		BeSpec: &v1.BeSpec{
 			BaseSpec: v1.BaseSpec{
 				Replicas: pointer.Int32(3),
-				Image:    "selectdb/doris.be-ubuntu:latest",
+				Image:    "apache/doris:be-4.1.6",
 				Service: &v1.ExportService{
 					Type: "NodePort",
 					Annotations: Annotations{
@@ -139,7 +139,7 @@ var dcr = &v1.DorisCluster{
 		CnSpec: &v1.CnSpec{
 			BaseSpec: v1.BaseSpec{
 				Replicas: pointer.Int32(1),
-				Image:    "selectdb/doris.be-ubuntu:latest",
+				Image:    "apache/doris:be-4.1.6",
 				Service: &v1.ExportService{
 					Type: "LoadBalancer",
 				},
@@ -179,7 +179,7 @@ var dcr = &v1.DorisCluster{
 		},
 		BrokerSpec: &v1.BrokerSpec{
 			BaseSpec: v1.BaseSpec{
-				Image:    "selectdb/doris.broker-ubuntu:latest",
+				Image:    "apache/doris:broker-4.1.2",
 				Replicas: pointer.Int32(1),
 				Service: &v1.ExportService{
 					Type: "ClusterIP",

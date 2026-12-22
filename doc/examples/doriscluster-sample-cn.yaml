@@ -28,7 +28,7 @@ metadata:
 spec:
   feSpec:
     replicas: 3
-    image: apache/doris:fe-2.1.8
+    image: apache/doris:fe-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -46,7 +46,7 @@ spec:
       # create it from a be.conf that sets `be_node_role = computation`: kubectl create configmap cn-configmap --from-file=be.conf
       configMapName: cn-configmap
       resolveKey: be.conf
-    image: apache/doris:be-2.1.8
+    image: apache/doris:be-4.1.6
     limits:
       cpu: 8
       memory: 16Gi

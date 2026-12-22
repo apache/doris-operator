@@ -28,7 +28,7 @@ metadata:
 spec:
   feSpec:
     replicas: 3
-    image: apache/doris:fe-2.1.8
+    image: apache/doris:fe-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -42,7 +42,7 @@ spec:
       resolveKey: fe.conf
   beSpec:
     replicas: 3
-    image: apache/doris:be-2.1.8
+    image: apache/doris:be-4.1.6
     limits:
       cpu: 8
       memory: 16Gi

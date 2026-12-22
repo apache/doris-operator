@@ -37,7 +37,7 @@ spec:
     requests:
       cpu: 6
       memory: 12Gi
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
   beSpec:
     replicas: 3
     limits:
@@ -46,7 +46,7 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
 ```
 We view `kubectl get service` through the command as follows:
 ```shell
@@ -89,7 +89,7 @@ spec:
     requests:
       cpu: 6
       memory: 12Gi
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
   beSpec:
     replicas: 3
     service:
@@ -100,7 +100,7 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
 ```
 By viewing the `kubectl get service` command, view the corresponding Service display as follows:
 ```shell
@@ -137,7 +137,7 @@ spec:
     requests:
       cpu: 6
       memory: 12Gi
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
   beSpec:
     replicas: 3
     service:
@@ -148,7 +148,7 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
 ```
 After deployment, view the corresponding Service by viewing the `kubectl get service` command:
 ```shell
@@ -203,7 +203,7 @@ spec:
     requests:
       cpu: 6
       memory: 12Gi
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
   beSpec:
     replicas: 3
     service:
@@ -223,7 +223,7 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
 ```
 After deployment, check the corresponding Service by viewing the `kubectl get service` command. For access methods, please refer to the above:
 ```shell

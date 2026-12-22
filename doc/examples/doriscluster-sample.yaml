@@ -35,7 +35,7 @@ spec:
     requests:
       cpu: 6
       memory: 12Gi
-    image: apache/doris:fe-2.1.8
+    image: apache/doris:fe-4.1.6
   beSpec:
     replicas: 3
     limits:
@@ -44,4 +44,4 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
-    image: apache/doris:be-2.1.8
+    image: apache/doris:be-4.1.6
