@@ -42,10 +42,10 @@ Helm does not upgrade existing CRDs or run the migration check. A status
 write under the new schema can discard the old preferences.
 
 Dry-run the matching release's CRD bundle on the server before migration.
-If `.spec.versions` is owned by Helm, verify the field manager and schema
-before using `--field-manager=helm`. After migration, apply the bundle with
-the same manager and confirm both CRDs were updated before `helm upgrade`.
-Do not force ownership conflicts.
+If Helm owns `.spec.versions`, check both the manager and operation. Helm 3
+and Helm 4 can record ownership differently. Follow the guide to review
+each conflict and migrate the old fields before transferring ownership.
+Verify both updated CRDs before running `helm upgrade`.
 
 At startup
 the Operator checks that it can list and watch each enabled cluster resource in its

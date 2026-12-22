@@ -80,26 +80,31 @@ DorisCluster objects can hit a conflict on `.spec.versions`.
 ```sh
 kubectl config current-context
 bundle=config/crd/bases/crds.yaml
-kubectl get crd dorisclusters.doris.selectdb.com \
-  dorisdisaggregatedclusters.disaggregated.cluster.doris.com \
-  --ignore-not-found --show-managed-fields -o yaml
+kubectl get -f "$bundle" --ignore-not-found --show-managed-fields -o yaml
 kubectl apply --server-side --dry-run=server -f "$bundle"
 ```
 
-If the dry run reports a conflict, stop before changing workloads. Inspect
-`metadata.managedFields` for the owner of `f:spec/f:versions` on each CRD and
-review any local schema changes. If Helm installed these CRDs, the manager is
-`helm` and you are authorized to continue managing those same definitions,
-repeat the dry run under that manager.
+If the dry run reports a conflict, stop before changing workloads. Check
+the `metadata.managedFields` entry for `f:spec/f:versions` on each affected
+CRD. Helm 3 can own this field through `Update` and Helm 4 through `Apply`.
+Setting the manager name to `helm` alone cannot resolve both cases.
+
+Coordinate with the current owner. If a cluster administrator intends to
+take over the conflicting fields, back up the definitions and review each
+affected file separately. For example, review the DorisCluster schema with
+the following read-only commands.
 
 ```sh
-kubectl apply --server-side --field-manager=helm --dry-run=server -f "$bundle"
+crd=config/crd/bases/doris.selectdb.com_dorisclusters.yaml
+kubectl apply --server-side --force-conflicts --dry-run=server -f "$crd"
+kubectl diff --server-side --force-conflicts -f "$crd"
 ```
 
-Use the same manager for the real apply **after migration**. With mixed
-owners or customized schemas, coordinate with their owners and validate
-each definition separately. Do not force conflicts. Server-side dry runs
-catch existing conflicts before any writes. They cannot lock the resources
+A diff exit code of 1 means there are differences. Stop on errors, unexpected
+owners or unaccounted local changes. If the disaggregated CRD also conflicts,
+repeat the review with
+`config/crd/bases/disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml`.
+Finish **all** reviews before migration. Dry runs do not lock the resources
 against concurrent edits.
 
 ### Check and back up
@@ -161,13 +166,36 @@ kubectl -n "$ns" patch dorisclusters.doris.selectdb.com "$name" --type=json \
 Converting a preference can roll BE or Broker Pods. Schedule a maintenance
 window. If the old controller is running, wait for each affected StatefulSet
 to finish updating and verify Doris health. Check that GitOps cannot
-reintroduce the old keys. Rerun the migration check. Once it succeeds,
-apply the CRDs under the manager verified above and upgrade the Operator.
-For the verified Helm case use `kubectl apply --server-side --field-manager=helm -f "$bundle"`
-or `make install CRD_FIELD_MANAGER=helm`. Otherwise use the manager
-from your successful dry run. Source installs repeat the server dry run
-and migration check. Set `enableDefaultAffinity` only after the new CRD
-and controller are installed. The charts omit the field unless configured.
+reintroduce the old keys. Rerun `python3 tools/affinity-migrate.py` while
+the old schema is still installed. Stop if the check fails.
+
+### Apply the reviewed CRDs
+
+Skip the next command if the original dry run succeeded. **Only after
+migration**, an authorized administrator can transfer ownership for each
+individually reviewed CRD. Recheck the diff if anything changed. This
+command takes over **all** conflicting fields in the selected file. Never
+run it against the entire bundle.
+
+```sh
+# Set crd to the single file approved in the ownership check above.
+kubectl apply --server-side --force-conflicts -f "$crd"
+```
+
+Run `make install` to repeat the bundle preflight and migration check, then
+apply the CRDs. For direct kubectl installs, run the equivalent steps.
+
+```sh
+kubectl apply --server-side --dry-run=server -f "$bundle" &&
+  python3 tools/affinity-migrate.py &&
+  kubectl apply --server-side -f "$bundle"
+```
+
+Verify both schemas before upgrading the Operator. Set `enableDefaultAffinity`
+only after the new CRDs and controller are installed. The charts omit the
+field unless configured.
+
+### Placement after migration
 
 For example, the two old switches set to true in cluster `east` become the
 following rules. Merge the terms into any existing `podAffinity` lists.

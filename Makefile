@@ -166,14 +166,12 @@ ifndef ignore-not-found
   ignore-not-found = false
 endif
 
-# Keep dry-run and apply under the same field manager. A Helm installation
-# may own spec.versions. Never force ownership away from another manager.
-CRD_APPLY = kubectl apply --server-side $(if $(CRD_FIELD_MANAGER),--field-manager="$(CRD_FIELD_MANAGER)") -k config/crd
+# Check the entire bundle for ownership conflicts before writing any CRD.
 .PHONY: install
 install: manifests ## Install or upgrade the DorisCluster and DorisDisaggregatedCluster CRDs.
-	$(CRD_APPLY) --dry-run=server -o name || { echo "Check CRD ownership before migrating. See doc/operation/affinity.md" >&2; exit 1; }
+	kubectl apply --server-side --dry-run=server -o name -k config/crd || { echo "Check CRD ownership before migrating. See doc/operation/affinity.md" >&2; exit 1; }
 	python3 tools/affinity-migrate.py
-	$(CRD_APPLY)
+	kubectl apply --server-side -k config/crd
 
 .PHONY: uninstall
 uninstall: manifests ## Delete both Doris CRDs only when no Doris clusters remain in any namespace.

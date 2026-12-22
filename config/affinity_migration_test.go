@@ -67,7 +67,7 @@ func TestAffinityMigrationBeforeCRDUpgrade(t *testing.T) {
 	}
 	installLegacy := func() { run("kubectl", "apply", "--server-side", "-f", legacy) }
 	installLegacy()
-	run("kubectl", "wait", "--for=condition=Established", "crd/"+dorisClusterResource)
+	waitForCRDs(t, dorisClusterResource)
 	// The old schema allows a CR without a spec. It must not block the
 	// upgrade or prevent the scanner from finding other affected clusters.
 	empty := filepath.Join(dir, "empty.yaml")
@@ -166,14 +166,31 @@ func TestHelmOwnedCRDUpgrade(t *testing.T) {
 	run("helm", "install", "operator", chart, "--kubeconfig", os.Getenv("KUBECONFIG"), "--namespace", "default")
 	cmd := exec.Command("make", "-o", "manifests", "install")
 	cmd.Dir = ".."
-	cmd.Env = append(os.Environ(), "CRD_FIELD_MANAGER=")
-	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "helm") || !strings.Contains(string(out), ".spec.versions") {
+	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), `conflict with "helm"`) || !strings.Contains(string(out), ".spec.versions") {
 		t.Fatalf("expected Helm ownership conflict, got %v %s", err, out)
 	}
 	if out := run("kubectl", "get", "crd", scaleResource, "--ignore-not-found", "-o", "name"); strings.TrimSpace(out) != "" {
 		t.Fatalf("partial CRD update: %s", out)
 	}
-	run("make", "-o", "manifests", "install", "CRD_FIELD_MANAGER=helm")
+
+	// Helm can own spec.versions via Update or Apply. Model an administrator
+	// taking over only the two known schemas after reviewing the dry runs.
+	schemas := []string{
+		"config/crd/bases/doris.selectdb.com_dorisclusters.yaml",
+		"config/crd/bases/disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml",
+	}
+	for _, file := range schemas {
+		run("kubectl", "apply", "--server-side", "--force-conflicts", "--dry-run=server", "-f", file)
+		if got := run("kubectl", "get", "-f", file, "-o", "jsonpath={.metadata.generation}"); got != "1" {
+			t.Fatalf("preflight changed %s: generation %s", file, got)
+		}
+	}
+	run("python3", "tools/affinity-migrate.py")
+	for _, file := range schemas {
+		run("kubectl", "apply", "--server-side", "--force-conflicts", "-f", file)
+	}
+	run("make", "-o", "manifests", "install")
+	waitForCRDs(t, scaleResource)
 	for _, name := range []string{dorisClusterResource, disaggregatedClusterResource} {
 		if got := run("kubectl", "get", "crd", name, "-o", "jsonpath={.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.feSpec.properties.enableDefaultAffinity.default}"); got != "true" {
 			t.Fatalf("missing affinity default on %s", name)
