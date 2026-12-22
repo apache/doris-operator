@@ -111,3 +111,24 @@ func TestTruncateKeepsCharacters(t *testing.T) {
 		t.Fatalf("len=%d valid=%v", len(got), utf8.ValidString(got))
 	}
 }
+
+func TestNamesStatefulSet(t *testing.T) {
+	for _, tc := range []struct {
+		message, sts string
+		want         bool
+	}{
+		{"review outstanding requests ... before expanding legacy PVC be-log-ddc-cg2-0 to 12Gi", "ddc-cg2", true},
+		{"review outstanding requests ... before expanding legacy PVC be-log-ddc-cg20-0 to 12Gi", "ddc-cg2", false},
+		{"StatefulSet ddc-cg2 only supports increasing storage. Restore ...", "ddc-cg2", true},
+		{"cannot resolve the PVC selector for StatefulSet ddc-cg2", "ddc-cg2", true},
+		{"StatefulSet ddc-cg2x only supports increasing storage", "ddc-cg2", false},
+		{"PVC be-storage-dcr-cn-1 requests 6Gi, reported capacity 5Gi", "dcr-cn", true},
+		{"PVC be-storage-dcr-cn-1 requests 6Gi, reported capacity 5Gi", "dcr", false},
+		{"PVC be-storage-dcr-cn-1 requests 6Gi", "", false},
+		{"PVC x-a.b-1", "a.b", false},
+	} {
+		if got := NamesStatefulSet(tc.message, tc.sts); got != tc.want {
+			t.Errorf("NamesStatefulSet(%q, %q) = %v, want %v", tc.message, tc.sts, got, tc.want)
+		}
+	}
+}
