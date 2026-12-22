@@ -59,7 +59,7 @@ func Test_StatefulsetSetDeepEqual(t *testing.T) {
 				Spec: corev1.PodSpec{
 					Containers: []corev1.Container{
 						{
-							Image: "selectdb/doris.fe-ubuntu:latest",
+							Image: "apache/doris:fe-4.1.6",
 							Env:   buildEnvFromPod(),
 							Name:  "fe",
 						},

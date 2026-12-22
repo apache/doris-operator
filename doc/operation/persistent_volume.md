@@ -101,7 +101,7 @@ metadata:
 spec:
   feSpec:
     replicas: 3
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -138,7 +138,7 @@ spec:
             storage: 100Gi
   beSpec:
     replicas: 3
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -263,7 +263,7 @@ metadata:
 spec:
   feSpec:
     replicas: 3
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -276,7 +276,7 @@ spec:
       resolveKey: fe.conf
   beSpec:
     replicas: 3
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -289,7 +289,7 @@ spec:
       resolveKey: be.conf
   brokerSpec:
     replicas: 3
-    image: selectdb/doris.broker-ubuntu:2.0.2
+    image: apache/doris:broker-4.1.2
     limits:
       cpu: 2
       memory: 4Gi
@@ -359,7 +359,7 @@ metadata:
 spec:
   feSpec:
     replicas: 3
-    image: selectdb/doris.fe-ubuntu:2.0.2
+    image: apache/doris:fe-4.1.6
     limits:
       cpu: 8
       memory: 16Gi
@@ -390,7 +390,7 @@ spec:
             storage: 100Gi
   beSpec:
     replicas: 3
-    image: selectdb/doris.be-ubuntu:2.0.2
+    image: apache/doris:be-4.1.6
     limits:
       cpu: 8
       memory: 16Gi

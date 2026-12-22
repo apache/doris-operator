@@ -175,7 +175,7 @@ func Test_NewPodTemplateSpec_TerminationGracePeriodSeconds(t *testing.T) {
 		UniqueId: "cg1",
 		CommonSpec: dv1.CommonSpec{
 			Replicas: pointer.Int32(1),
-			Image:    "selectdb/doris.be-ubuntu:latest",
+			Image:    "apache/doris:be-4.1.6",
 		},
 	}
 
@@ -355,7 +355,7 @@ func TestNewStatefulset_UsesDefaultRollingUpdateStrategy(t *testing.T) {
 		UniqueId: "cg1",
 		CommonSpec: dv1.CommonSpec{
 			Replicas: &replicas,
-			Image:    "selectdb/doris.be-ubuntu:latest",
+			Image:    "apache/doris:be-4.1.6",
 		},
 	}
 
@@ -705,7 +705,7 @@ func newGracefulScaleDownTestObjects(t *testing.T) (*DisaggregatedComputeGroupsC
 		UniqueId: "cg1",
 		CommonSpec: dv1.CommonSpec{
 			Replicas: &replicas,
-			Image:    "selectdb/doris.be-ubuntu:latest",
+			Image:    "apache/doris:be-4.1.6",
 		},
 	}
 	cgStatus := &dv1.ComputeGroupStatus{

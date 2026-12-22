@@ -25,18 +25,18 @@ spec:
     # This method will store the password in plain text. If you need to encrypt it, please refer to 'ddc-pwd-secret.yaml'
     password: {password}
   metaService:
-    image: apache/doris:ms-3.0.3
+    image: apache/doris:ms-4.1.6
     fdb:
       configMapNamespaceName:
         name: test-cluster-config
         namespace: default
   feSpec:
     replicas: 2
-    image: apache/doris:fe-3.0.3
+    image: apache/doris:fe-4.1.6
   computeGroups:
     - uniqueId: cg1
       replicas: 3
-      image: apache/doris:be-3.0.3
+      image: apache/doris:be-4.1.6
     - uniqueId: cg2
       replicas: 3
-      image: apache/doris:be-3.0.3
+      image: apache/doris:be-4.1.6

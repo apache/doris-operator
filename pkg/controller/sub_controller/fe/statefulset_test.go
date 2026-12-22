@@ -33,13 +33,13 @@ func Test_buildFEStatefulSet(t *testing.T) {
     "spec": {
         "beSpec": {
 			"baseSpec": {
-            	"image": "selectdb/doris.be-ubuntu:2.1.6",
+				"image": "apache/doris:be-4.1.6",
 				"replicas": 3
 			},
 			"enableWorkloadGroup": true
         },
         "feSpec": {
-            "image": "selectdb/doris.fe-ubuntu:2.1.6",
+            "image": "apache/doris:fe-4.1.6",
                 "replicas": 3,
                 "service": {
                 "type": "NodePort"

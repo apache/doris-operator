@@ -35,11 +35,11 @@ func Test_buildCnPodTemplateSpec(t *testing.T) {
     },
     "spec": {
         "cnSpec": {
-            "image": "selectdb/doris.be-ubuntu:2.1.6",
+            "image": "apache/doris:be-4.1.6",
             "replicas": 3
         },
         "feSpec": {
-            "image": "selectdb/doris.fe-ubuntu:2.1.6",
+            "image": "apache/doris:fe-4.1.6",
             "replicas": 3
         }
     }

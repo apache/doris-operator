@@ -48,7 +48,7 @@ func TestNewPodTemplateSpec_KeepsPodInfoMount(t *testing.T) {
 			MetaService: dv1.MetaService{
 				CommonSpec: dv1.CommonSpec{
 					Replicas: pointer.Int32(1),
-					Image:    "selectdb/doris.ms-ubuntu:latest",
+					Image:    "apache/doris:ms-4.1.6",
 				},
 				FDB: dv1.FDB{
 					Address: "127.0.0.1:4500",
