@@ -19,6 +19,9 @@ package sub_controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
+	"strings"
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -31,6 +34,7 @@ import (
 	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func TestFinishPVCDeletion(t *testing.T) {
@@ -146,5 +150,87 @@ func TestReconcilePVCRecoversTerminatingClaim(t *testing.T) {
 	}
 	if got.UID == old.UID || !got.DeletionTimestamp.IsZero() {
 		t.Fatalf("old claim was not replaced: uid=%s deletion=%v", got.UID, got.DeletionTimestamp)
+	}
+}
+
+func TestRecordPVCDeleteErrorSkipsRetries(t *testing.T) {
+	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "ns"}}
+	gr := corev1.Resource("persistentvolumeclaims")
+	for _, tc := range []struct {
+		name string
+		err  error
+		warn bool
+	}{
+		{name: "changed after it was read", err: apierrors.NewConflict(gr, "be-storage0-ddc-cg1-1", errors.New("the object has been modified"))},
+		{name: "a Pod still references it", err: fmt.Errorf("%w %s/%s", ErrPVCReferenced, "ns", "be-storage0-ddc-cg1-1")},
+		{name: "a scheduled Pod still mounts it", err: fmt.Errorf("%w %s/%s", ErrPVCInUse, "ns", "be-storage0-ddc-cg1-1")},
+		{name: "forbidden", err: apierrors.NewForbidden(gr, "be-storage0-ddc-cg1-1", errors.New("denied")), warn: true},
+		{name: "no error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := record.NewFakeRecorder(4)
+			RecordPVCDeleteError(rec, ddc, tc.err)
+			select {
+			case e := <-rec.Events:
+				if !tc.warn {
+					t.Fatalf("unexpected event %q", e)
+				}
+				if !strings.HasPrefix(e, "Warning "+PVCDeleteFailed) {
+					t.Fatalf("event = %q", e)
+				}
+			default:
+				if tc.warn {
+					t.Fatalf("expected a Warning event")
+				}
+			}
+		})
+	}
+}
+
+// A concurrent writer, such as the PVC finalizer controller, makes a delete or
+// a finalizer release conflict once. The cleanup retries with the current claim.
+func TestDeleteUnusedPVCRetriesConflicts(t *testing.T) {
+	scheme := runtime.NewScheme()
+	if err := corev1.AddToScheme(scheme); err != nil {
+		t.Fatal(err)
+	}
+	for _, op := range []string{"delete", "patch"} {
+		t.Run(op, func(t *testing.T) {
+			pvc := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "be-log-ddc-cg3-0", Namespace: "ns", UID: "claim",
+				Annotations: map[string]string{resource.PVCManagerAnnotationApache: "operator"}, Finalizers: []string{resource.PVCFinalizerApache}}}
+			conflicts := 0
+			conflict := apierrors.NewConflict(corev1.Resource("persistentvolumeclaims"), pvc.Name, errors.New("the object has been modified"))
+			c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pvc).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					if op == "delete" && conflicts == 0 {
+						conflicts++
+						return conflict
+					}
+					return c.Delete(ctx, obj, opts...)
+				},
+				Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+					if op == "patch" && conflicts == 0 {
+						conflicts++
+						return conflict
+					}
+					return c.Patch(ctx, obj, patch, opts...)
+				},
+			}).Build()
+			d := &DisaggregatedSubDefaultController{K8sclient: c, APIReader: c}
+			var listed corev1.PersistentVolumeClaim
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(pvc), &listed); err != nil {
+				t.Fatal(err)
+			}
+			if err := d.DeleteUnusedPVC(context.Background(), &listed); err != nil {
+				t.Fatalf("a single conflict must be retried: %v", err)
+			}
+			if conflicts != 1 {
+				t.Fatalf("conflicts = %d", conflicts)
+			}
+			err := c.Get(context.Background(), client.ObjectKeyFromObject(pvc), &listed)
+			if !apierrors.IsNotFound(err) {
+				t.Fatalf("claim not deleted: %v %v", err, listed.Finalizers)
+			}
+		})
 	}
 }

@@ -896,7 +896,7 @@ func (dcgs *DisaggregatedComputeGroupsController) dropBackendByPodName(
 	}
 	for _, backend := range backends {
 		if backendMatchesPod(backend, podName) {
-			return dropBackendEnsuringAbsent(sqlClient, backend)
+			return dcgs.dropBackendOnce(sqlClient, backend)
 		}
 	}
 	klog.Infof("dropBackendByPodName: backend for pod %s is already absent", podName)

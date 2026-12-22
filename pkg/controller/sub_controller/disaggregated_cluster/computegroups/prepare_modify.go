@@ -105,12 +105,69 @@ func (dcgs *DisaggregatedComputeGroupsController) scaledOutBENodesByDrop(
 		return nil
 	}
 	for _, node := range dropNodes {
-		if err := dropBackendEnsuringAbsent(masterDBClient, node); err != nil {
+		if err := dcgs.dropBackendOnce(masterDBClient, node); err != nil {
 			klog.Errorf("scaledOutBENodesByDrop cgid %s DropBENode failed, err:%s ", cgid, err.Error())
 			return err
 		}
 	}
 	return nil
+}
+
+// dropBackendOnce drops a backend unless it was dropped during the last
+// minute. FE lists a dropped backend until its next cloud cluster check, and
+// sending DROPP again only produces CLUSTER_NOT_FOUND errors. The scale-in and
+// the graceful scale-down both drop through it, so neither sends DROPP again
+// for a backend that the other has just dropped.
+func (dcgs *DisaggregatedComputeGroupsController) dropBackendOnce(sqlClient *mysql.DB, node *mysql.Backend) error {
+	if dcgs.droppedRecently(node) {
+		return nil
+	}
+	if err := dropBackendEnsuringAbsent(sqlClient, node); err != nil {
+		return err
+	}
+	dcgs.rememberDropped(node)
+	return nil
+}
+
+// droppedTTL covers FE's cloud cluster check (cloud_cluster_check_interval_second,
+// 10 seconds by default) with a margin. A backend that FE still lists after it
+// is dropped again.
+const droppedTTL = time.Minute
+
+func droppedKey(node *mysql.Backend) string {
+	return fmt.Sprintf("%s:%d/%s", node.Host, node.HeartbeatPort, node.BackendID)
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) droppedRecently(node *mysql.Backend) bool {
+	if dcgs.dropped == nil {
+		return false
+	}
+	if v, ok := dcgs.dropped.Load(droppedKey(node)); ok && time.Since(v.(time.Time)) < droppedTTL {
+		return true
+	}
+	return false
+}
+
+func (dcgs *DisaggregatedComputeGroupsController) rememberDropped(node *mysql.Backend) {
+	if dcgs.dropped == nil {
+		return
+	}
+	now := time.Now()
+	dcgs.dropped.Range(func(k, v any) bool {
+		if now.Sub(v.(time.Time)) >= droppedTTL {
+			dcgs.dropped.Delete(k)
+		}
+		return true
+	})
+	dcgs.dropped.Store(droppedKey(node), now)
+}
+
+// droppedInMetaService reports MS's answer for a node it no longer has, for
+// example after an earlier DROPP that FE has not synchronized yet. FE removes
+// the backend at its next cloud cluster check.
+func droppedInMetaService(err error) bool {
+	msg := err.Error()
+	return strings.Contains(msg, "CLUSTER_NOT_FOUND") && strings.Contains(msg, "can not find to drop nodes")
 }
 
 func dropBackendEnsuringAbsent(sqlClient *mysql.DB, target *mysql.Backend) error {
@@ -120,6 +177,10 @@ func dropBackendEnsuringAbsent(sqlClient *mysql.DB, target *mysql.Backend) error
 
 	dropErr := sqlClient.DropBE([]*mysql.Backend{target})
 	if dropErr == nil {
+		return nil
+	}
+	if droppedInMetaService(dropErr) {
+		klog.Infof("drop backend %s:%d: the meta service no longer has the node; FE removes it at its next cloud cluster check", target.Host, target.HeartbeatPort)
 		return nil
 	}
 

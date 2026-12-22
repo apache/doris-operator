@@ -183,15 +183,22 @@ func TestPVCFinalizerConflictRetriesWithoutChangingProtection(t *testing.T) {
 	scheme := runtime.NewScheme()
 	_ = corev1.AddToScheme(scheme)
 	pvc := deletingOperatorPVC(false)
+	patches := 0
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(pvc).WithInterceptorFuncs(interceptor.Funcs{
 		Patch: func(_ context.Context, _ client.WithWatch, obj client.Object, _ client.Patch, _ ...client.PatchOption) error {
+			patches++
 			return apierrors.NewConflict(schema.GroupResource{Resource: "persistentvolumeclaims"}, obj.GetName(), fmt.Errorf("changed"))
 		},
 	}).Build()
 	r := &PVCFinalizerReconciler{Client: c, APIReader: c}
 	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pvc)}
-	if _, err := r.Reconcile(ctx, req); !apierrors.IsConflict(err) {
-		t.Fatalf("conflict was lost: %v", err)
+	// A conflict that outlasts the bounded retries is retried later, without an error log.
+	res, err := r.Reconcile(ctx, req)
+	if err != nil || res.RequeueAfter <= 0 {
+		t.Fatalf("conflict was not retried: result %+v, error %v", res, err)
+	}
+	if patches != 3 {
+		t.Fatalf("patch attempts = %d, want 3", patches)
 	}
 	var got corev1.PersistentVolumeClaim
 	if err := c.Get(ctx, req.NamespacedName, &got); err != nil || len(got.Finalizers) != 1 {

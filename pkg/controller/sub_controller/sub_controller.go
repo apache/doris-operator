@@ -439,7 +439,7 @@ func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Co
 			}
 			uid, rv := pvc.UID, pvc.ResourceVersion
 			if err := d.K8sclient.Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
-				d.K8srecorder.Event(dcr, string(EventWarning), PVCDeleteFailed, err.Error())
+				RecordPVCDeleteError(d.K8srecorder, dcr, err)
 				return err
 			}
 		}

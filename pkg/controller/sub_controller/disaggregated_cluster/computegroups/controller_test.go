@@ -484,3 +484,65 @@ func TestComputeGroupSQLRequiresManagementSecret(t *testing.T) {
 		t.Fatalf("expected missing Secret while recording compute group IDs, got %v", err)
 	}
 }
+
+func TestRemovedGroupClaimsAreDeleted(t *testing.T) {
+	scheme := runtime.NewScheme()
+	for _, add := range []func(*runtime.Scheme) error{appv1.AddToScheme, corev1.AddToScheme, dv1.AddToScheme} {
+		if err := add(scheme); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ddc := newTestDDC()
+	ddc.UID = "ddc-uid"
+	ddc.Spec.ComputeGroups = []dv1.ComputeGroup{*newTestCG("cg1")}
+	dcgs := &DisaggregatedComputeGroupsController{}
+	claim := func(name, group string, annotations map[string]string, finalizers ...string) *corev1.PersistentVolumeClaim {
+		return &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ddc.Namespace,
+			Labels: dcgs.newCGPodsSelector(ddc.Name, group), Annotations: annotations, Finalizers: finalizers}}
+	}
+	ours := map[string]string{operatorresource.PVCManagerAnnotationApache: "operator", operatorresource.PVCCreatedForCluster: "ddc-uid"}
+	other := map[string]string{operatorresource.PVCManagerAnnotationApache: "operator", operatorresource.PVCCreatedForCluster: "older-cluster"}
+	native := map[string]string{operatorresource.PVCExpansionOwner: "ddc-uid"}
+	deleting := newTestStatefulSet(ddc.Namespace, ddc.GetCGStatefulsetName(&dv1.ComputeGroup{UniqueId: "cg4"}), "1Gi")
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ddc-cg5-0", Namespace: ddc.Namespace},
+		Spec: corev1.PodSpec{NodeName: "node", Volumes: []corev1.Volume{{Name: "log", VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "be-log-ddc-cg5-0"}}}}}}
+	objects := []client.Object{ddc, deleting, pod,
+		claim("be-log-ddc-cg3-0", "cg3", ours, operatorresource.PVCFinalizerApache),
+		claim("be-storage0-ddc-cg3-0", "cg3", ours, operatorresource.PVCFinalizerApache),
+		claim("be-log-ddc-cg1-0", "cg1", ours, operatorresource.PVCFinalizerApache),
+		claim("be-log-ddc-cg2-0", "cg2", other, operatorresource.PVCFinalizerApache),
+		claim("be-log-ddc-cg6-0", "cg6", native),
+		claim("be-log-ddc-cg4-0", "cg4", ours, operatorresource.PVCFinalizerApache),
+		claim("be-log-ddc-cg5-0", "cg5", ours, operatorresource.PVCFinalizerApache),
+	}
+	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
+	dcgs.K8sclient, dcgs.APIReader, dcgs.K8srecorder = c, c, record.NewFakeRecorder(10)
+	err := dcgs.clearRemovedGroupClaims(context.Background(), ddc)
+	if err == nil || !strings.Contains(err.Error(), "be-log-ddc-cg5-0") {
+		t.Fatalf("a claim that a Pod still references must wait, got %v", err)
+	}
+	for name, want := range map[string]bool{
+		"be-log-ddc-cg3-0":      false, // removed group, created by this Operator for this cluster
+		"be-storage0-ddc-cg3-0": false,
+		"be-log-ddc-cg1-0":      true, // group is still in the spec
+		"be-log-ddc-cg2-0":      true, // created for another cluster with the same name
+		"be-log-ddc-cg6-0":      true, // native StatefulSet claim
+		"be-log-ddc-cg4-0":      true, // the StatefulSet is still being deleted
+		"be-log-ddc-cg5-0":      true, // a Pod still references it
+	} {
+		var pvc corev1.PersistentVolumeClaim
+		err := c.Get(context.Background(), types.NamespacedName{Namespace: ddc.Namespace, Name: name}, &pvc)
+		if want && err != nil {
+			t.Fatalf("expected %s to stay: %v", name, err)
+		}
+		if !want && !apierrors.IsNotFound(err) {
+			t.Fatalf("expected %s to be deleted, got %v (finalizers %v)", name, err, pvc.Finalizers)
+		}
+	}
+	select {
+	case e := <-dcgs.K8srecorder.(*record.FakeRecorder).Events:
+		t.Fatalf("waiting for a Pod is not worth a Warning: %s", e)
+	default:
+	}
+}

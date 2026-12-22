@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -45,13 +46,21 @@ import (
 func TestDropBackendEnsuringAbsent(t *testing.T) {
 	tests := []struct {
 		name        string
+		dropErr     error
 		showRows    *sqlmock.Rows
 		showErr     error
+		noVerify    bool
 		wantErrText string
 	}{
 		{
 			name:     "drop error but backend is absent",
 			showRows: sqlmock.NewRows([]string{"Host", "HeartbeatPort"}),
+		},
+		{
+			// MS no longer has the node, while FE still lists it until its next cloud cluster check.
+			name:     "meta service no longer has the node",
+			dropErr:  errors.New("Error 1105 (HY000): errCode = 2, detailMessage = failed to alter backends errorCode: CLUSTER_NOT_FOUND msg: not found ,can not find to drop nodes by cloud_unique_id=1:1:x"),
+			noVerify: true,
 		},
 		{
 			name: "drop error and backend is still present",
@@ -76,12 +85,18 @@ func TestDropBackendEnsuringAbsent(t *testing.T) {
 			defer db.Close()
 
 			target := &mysql.Backend{Host: "test-be-2.test-be-internal.default.svc.cluster.local", HeartbeatPort: 9050}
-			mock.ExpectExec("ALTER SYSTEM DROPP BACKEND").WillReturnError(errors.New("drop failed"))
-			showExpectation := mock.ExpectQuery("show backends")
-			if tt.showErr != nil {
-				showExpectation.WillReturnError(tt.showErr)
-			} else {
-				showExpectation.WillReturnRows(tt.showRows)
+			dropErr := tt.dropErr
+			if dropErr == nil {
+				dropErr = errors.New("drop failed")
+			}
+			mock.ExpectExec("ALTER SYSTEM DROPP BACKEND").WillReturnError(dropErr)
+			if !tt.noVerify {
+				showExpectation := mock.ExpectQuery("show backends")
+				if tt.showErr != nil {
+					showExpectation.WillReturnError(tt.showErr)
+				} else {
+					showExpectation.WillReturnRows(tt.showRows)
+				}
 			}
 
 			err = dropBackendEnsuringAbsent(db, target)
@@ -95,6 +110,57 @@ func TestDropBackendEnsuringAbsent(t *testing.T) {
 				t.Fatalf("unmet sql expectations: %v", err)
 			}
 		})
+	}
+}
+
+func TestDroppedBackendIsNotDroppedAgainWhileFEListsIt(t *testing.T) {
+	dcgs := &DisaggregatedComputeGroupsController{dropped: &sync.Map{}}
+	node := &mysql.Backend{Host: "ddc-cg1-2.ddc-cg1.ns.svc.cluster.local", HeartbeatPort: 9050, BackendID: "10003"}
+	if dcgs.droppedRecently(node) {
+		t.Fatalf("a backend that was never dropped must be dropped")
+	}
+	dcgs.rememberDropped(node)
+	if !dcgs.droppedRecently(node) {
+		t.Fatalf("a backend dropped a moment ago must not be dropped again")
+	}
+	// A registration with a new BackendId is a different backend.
+	again := *node
+	again.BackendID = "10004"
+	if dcgs.droppedRecently(&again) {
+		t.Fatalf("a backend that registered again must be dropped")
+	}
+	dcgs.dropped.Store(droppedKey(node), time.Now().Add(-droppedTTL))
+	if dcgs.droppedRecently(node) {
+		t.Fatalf("a backend still listed after the FE check interval must be dropped again")
+	}
+	// A controller built without the cache, as in some tests, never skips.
+	if (&DisaggregatedComputeGroupsController{}).droppedRecently(node) {
+		t.Fatalf("no cache means no skipped DROPP")
+	}
+}
+
+// The graceful scale-down drops the backend of the Pod it deletes, and the
+// scale-in that follows lists the same backend while FE still shows it. Only
+// the first sends DROPP.
+func TestBackendIsDroppedOnceAcrossScaleInPaths(t *testing.T) {
+	mysqlDB, mock, err := sqlmock.New()
+	if err != nil {
+		t.Fatalf("sqlmock new failed: %v", err)
+	}
+	db := &mysql.DB{DB: sqlx.NewDb(mysqlDB, "mysql")}
+	defer db.Close()
+	dcgs := &DisaggregatedComputeGroupsController{dropped: &sync.Map{}}
+	node := &mysql.Backend{Host: "ddc-cg1-2.ddc-cg1.ns.svc.cluster.local", HeartbeatPort: 9050, BackendID: "10003"}
+	mock.ExpectExec("ALTER SYSTEM DROPP BACKEND").WillReturnResult(sqlmock.NewResult(0, 0))
+	if err := dcgs.dropBackendOnce(db, node); err != nil {
+		t.Fatalf("first drop: %v", err)
+	}
+	listed := *node
+	if err := dcgs.dropBackendOnce(db, &listed); err != nil {
+		t.Fatalf("second drop: %v", err)
+	}
+	if err := mock.ExpectationsWereMet(); err != nil {
+		t.Fatalf("unmet sql expectations: %v", err)
 	}
 }
 

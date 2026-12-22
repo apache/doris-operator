@@ -27,6 +27,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -87,6 +88,11 @@ func (r *PVCFinalizerReconciler) Reconcile(ctx context.Context, req ctrl.Request
 			// Pod termination need not produce another PVC event. Poll until
 			// scheduled references are gone, including terminating Pods.
 			return ctrl.Result{RequeueAfter: 5 * time.Second}, nil
+		}
+		if apierrors.IsConflict(err) {
+			// The cluster controller or Kubernetes changed the claim at the
+			// same time. Read it again shortly instead of logging an error.
+			return ctrl.Result{RequeueAfter: time.Second}, nil
 		}
 		return ctrl.Result{}, err
 	}
