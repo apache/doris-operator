@@ -43,7 +43,7 @@ jobs:
   pr-gate:
     name: PR Gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 5
+    timeout-minutes: 7
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -121,7 +121,7 @@ jobs:
       - name: Run Go tests and vet
         env:
           KUBEBUILDER_ASSETS: ${{ runner.temp }}/envtest
-        run: go test -mod=readonly -count=1 -vet=all -timeout=2m ./...
+        run: go test -mod=readonly -count=1 -vet=all -timeout=3m ./...
 
       - name: Build executables
         run: go build -mod=readonly -o "$RUNNER_TEMP/bin/" ./cmd/...

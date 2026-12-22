@@ -1,10 +1,26 @@
-# Configuring the Username and Password for the Management Cluster
-The management of Doris nodes requires connecting to the live FE nodes via the MySQL protocol using a username and password for operations. Doris implements [a permission management mechanism similar to RBAC](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization?_highlight=rbac#doris-%E5%86%85%E7%BD%AE%E7%9A%84%E9%89%B4%E6%9D%83%E6%96%B9%E6%A1%88), and the management of nodes requires the user to have the [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) permission. By default, Doris Operator deploys and manages the cluster configured with DorisCluster resources using the root user with all permissions in passwordless mode. After adding a password to the root user, it is necessary to explicitly configure the username and password with Node_Priv permission in the DorisCluster resource, so that Doris Operator can perform automated management operations on the cluster.  
+# Management accounts and initial passwords
+
+**Management credentials tell the Operator and nodes how to log in to an FE.**
+The Operator does not issue SQL to create users, grant privileges or change
+passwords. Check which initialization options your Doris image supports.
+
+| Scenario | What to do |
+| --- | --- |
+| New database | Set a nonempty initial root password and supply the matching root login. |
+| Dedicated management account | Create and grant the account in Doris, then verify the login before switching. |
+| Existing database or upgrade | Supply a working login. Updating a Secret or recreating a Pod does not rotate a stored password. |
+
+Some older image entrypoints try to create a non-root account and grant
+`NODE_PRIV` using a remote passwordless root login. This depends on the image
+and database authentication policy. New databases with [secure initialization](https://github.com/apache/doris/pull/70495)
+restrict empty-password root to local setup by default. Keep that restriction
+in place.
+
 Choose one management source for a cluster. Use Secrets Store CSI, a Kubernetes Secret (`spec.authSecret`) or the deprecated `spec.adminUser` fields. Root initialization is a separate choice.
 
 For `spec.authSecret`, include the password key. A missing username selects root for management SQL. In an older mixed configuration, a node can still use USER from adminUser or envVars when the Secret lacks username. **Before upgrading or removing overrides**, put the intended username and password in the Secret, verify the account against the running FE and confirm a node can join. Only then remove duplicate sources. Changing a reference does not change the database password.
 
-**Elasticity needs more than NODE_PRIV.** If you enable automatic scaling of CN or compute groups (`elasticity`), the management account also needs ADMIN_PRIV: before it takes over a pool, the Operator reads FE configuration with `ADMIN SHOW FRONTEND CONFIG`. An account that has only NODE_PRIV, including one created automatically as described below, leaves the pool `Blocked` before any step. See [elasticity](elasticity.md).
+**Elasticity requires additional privileges.** For CN or compute group autoscaling, the Operator runs `ADMIN SHOW FRONTEND CONFIG` to read FE settings before taking over a pool. This requires `ADMIN_PRIV` in addition to `NODE_PRIV`, or the pool enters `Blocked`. See [elasticity](elasticity.md).
 
 Check events for ManagementCredentialConflict and ManagementSecretUnavailable. A successful resource reconciliation does not verify the login. The Operator reads the Secret again before management SQL. FE login rejection (MySQL 1045) can block a rollout with ManagementLoginFailed. Fix the credentials before continuing.
 
@@ -14,7 +30,7 @@ Use this option for a `DorisCluster` or `DorisDisaggregatedCluster` when both th
 
 ### Prepare the account and files
 
-Use an existing user with `NODE_PRIV` or root. For a dedicated account, follow the CREATE USER and GRANT steps below before switching. For a new database initialized with a root password, bootstrap with the matching root login, provision the dedicated account and then switch both consumers. The Operator does not issue CREATE USER, GRANT or password changes. Some Doris images try passwordless root first and can provision an account if root has no password. Set the database root password to prevent passwordless access.
+Use an existing account with `NODE_PRIV` or root. Verify the account in Doris before configuring CSI. Follow the steps below to create a dedicated management account.
 
 Create a [SecretProviderClass in each consuming namespace](https://secrets-store-csi-driver.sigs.k8s.io/concepts#secretproviderclass). Grant the respective Pod service accounts access to the same external login. Omit `secretObjects` on both classes to avoid Secret sync. Each volume must expose two readable files at its root.
 
@@ -76,7 +92,16 @@ The Operator rereads its files for each management SQL operation. Node entrypoin
 
 ## Configuring the Root User Password during Cluster Deployment
 
-Choose one source for the initial root password. Both options require separate management credentials for node registration and Operator SQL operations.
+For explicit initialization, choose one of the two sources below. Only
+`DorisCluster` supports `spec.feSpec.initialRootPasswordSecretProviderClass`.
+Supply matching login credentials for node registration and Operator SQL.
+
+**Check the FE image version.** Kubernetes entrypoints that include
+[Doris #72147](https://github.com/apache/doris/pull/72147) can initialize root
+from a nonempty root login password when FE-0 has no local metadata, finds
+no existing cluster and has no explicit `initial_root_password`. An explicit
+initial password takes precedence. A non-root login never initializes root.
+Upgrading the Operator alone does not change the image entrypoint.
 
 ### Use an existing SecretProviderClass
 
@@ -114,21 +139,20 @@ When upgrading an existing cluster, omit the field to keep the current Pod templ
 
 ### Set the hash in fe.conf
 
-Doris supports configuring the root user's password in encrypted form in fe.conf. To configure the root user's password during the first deployment of Doris, follow these steps so that Doris Operator can automatically manage the cluster nodes:  
-**1. Generate the Root Encrypted Password**  
-Doris supports [setting the root user's password in the fe.conf](https://doris.apache.org/zh-CN/docs/admin-manual/config/fe-config?_highlight=initial_#initial_root_password) in encrypted form. The password encryption is implemented using two-stage SHA-1 encryption. The code implementation is as follows:  
+For `initial_root_password`, use the two-stage SHA-1 hash in MySQL native password format. The sample input below is for illustration only. Never put real passwords in source code.
+
 Java code for two-stage SHA-1 hashing
 ```java
 import org.apache.commons.codec.digest.DigestUtils;
 public static void main( String[] args ) {
       //the original password
       String a = "123456";
-      String b = DigestUtils.sha1Hex(DigestUtils.sha1(a.getBytes())).toUpperCase();
-      //output the 2 stage encrypted password.
+      String b = DigestUtils.sha1Hex(DigestUtils.sha1(a.getBytes(java.nio.charset.StandardCharsets.UTF_8))).toUpperCase();
+      // Print the formatted hash.
       System.out.println("*"+b);
   }
 ```
-Golang Code for Two-Stage SHA-1 Encryption:  
+Go example
 ```go
 import (
 "crypto/sha1"
@@ -140,125 +164,79 @@ import (
 func main() {
     //original password
     plan := "123456"
-    //the first stage encryption.
+    //the first stage hash.
     h := sha1.New()
     h.Write([]byte(plan))
     eb := h.Sum(nil)
     
-    //the two stage encryption.
+    //the two stage hash.
     h.Reset()
     h.Write(eb)
     teb := h.Sum(nil)
     dst := hex.EncodeToString(teb)
     tes := strings.ToUpper(fmt.Sprintf("%s", dst))
-    //output the 2 stage encrypted password. 
+    // Print the formatted hash.
     fmt.Println("*"+tes)
 }
 ```
-Configure the encrypted password into fe.conf according to the requirements of the configuration file format. Then, distribute the configuration file to the k8s cluster in the form of a configmap according to the introduction in [the Cluster Parameter Configuration Section](https://doris.apache.org/zh-CN/docs/install/cluster-deployment/k8s-deploy/install-config-cluster#%E9%9B%86%E7%BE%A4%E5%8F%82%E6%95%B0%E9%85%8D%E7%BD%AE).  
-**2. Configure the DorisCluster Resource**  
-After setting the root initialization password in the configuration file, the root password will take effect immediately after the first Doris FE node starts. When other nodes join the cluster, Doris Operator needs to operate using the root username + password. It is necessary to specify the username + password in the deployed DorisCluster resource so that Doris Operator can automatically manage the cluster nodes.  
-- Using Environment Variables  
-    Configure the username root and password into the ".spec.adminUser.name" and ".spec.adminUser.password" fields in the DorisCluster resource. Doris Operator will automatically convert the following configuration into environment variables for the container to use. The auxiliary services inside the container will use the username and password configured by the environment variables to add themselves to the specified cluster. The configuration format is as follows:  
-    ```yaml
-    spec:
-      adminUser:
-        name: root
-        password: ${password}
-    ```
-    Here, ${password} is the unencrypted password of root.  
-- Using Secret:  
-    Doris Operator provides the use of [Basic authentication Secret](https://kubernetes.io/docs/concepts/configuration/secret/#basic-authentication-secret) to specify the username and password of the management node. After the DorisCluster resource is configured to use the required Secret, Doris Operator will automatically mount the Secret to the specified location of the container in the form of a file. The auxiliary services of the container will parse the username and password from the file to automatically add themselves to the specified cluster. The stringData of basic-authentication-secret only contains two fields: username and password. The process of using Secret to configure the management username and password is as follows:  
-    a. Configure the Required Secret  
-    Configure the required Basic authentication Secret according to the following format:  
-    ```yaml
-    stringData:
-      username: root
-      password: ${password}
-    ```
-    Here, ${password} is the unencrypted password set for root.
-b. Configure the DorisCluster Resource to be Deployed  
-    Configure the DorisCluster to specify the required Secret in the following format:  
-    ```yaml
-    spec:
-      authSecret: ${secretName}
-    ```
-    Here, ${secretName} is the name of the Secret containing the root username and password.  
-## Automatically Creating Non-Root Management Users and Passwords during Deployment (Recommended)
-During the first deployment, do not set the initialization password of root. Instead, set the non-root user and login password through the environment variable or using Secret. The auxiliary services of the Doris container will automatically create the configured user in the database, set the password, and grant the Node_priv permission. Doris Operator will manage the cluster nodes using the automatically created username and password.  
-- Using Environment Variables:  
-    Configure the DorisCluster resource to be deployed according to the following format:
-    ```yaml
-    spec:
-      adminUser:
-        name: ${DB_ADMIN_USER}
-        password: ${DB_ADMIN_PASSWD}
-    ```
-    Here, ${DB_ADMIN_USER} is the newly created username, and ${DB_ADMIN_PASSWD} is the password set for the newly created username.  
-- Using Secret:  
-a. Configure the Required Secret  
-    Configure the required Basic authentication Secret according to the following format:  
-    ```yaml
-    stringData:
-      username: ${DB_ADMIN_USER}
-      password: ${DB_ADMIN_PASSWD}
-    ```
-    Here, ${DB_ADMIN_USER} is the newly created username, and ${DB_ADMIN_PASSWD} is the password set for the newly created username.  
-    Deploy the updated Secret to the k8s cluster by running `kubectl -n ${namespace} apply -f ${secretFileName}.yaml`. Here, ${namespace} is the namespace where the DorisCluster resource needs to be deployed, and ${secretFileName} is the file name of the Secret to be deployed.  
-b. Configure the DorisCluster Resource Requiring Secret    
-    Update the DorisCluster resource according to the following format:  
-    ```yaml
-    spec:
-      authSecret: ${secretName}
-    ```
-    Here, ${secretName} is the name of the deployed Basic authentication Secret.  
+Set `initial_root_password` on the first FE to the result. Protect access
+to the configuration file because the hash is sensitive. Nodes and the
+Operator need the original login password that matches the hash.
 
-:::tip Tip  
-After deployment, please set the root password. Doris Operator will switch to using the automatically newly created username and password to manage the nodes. Please avoid deleting the automatically created user.  
-:::
-## Setting the Root User Password after Cluster Deployment
-After the Doris cluster is deployed and the root user's password is set, it is necessary to configure a user with [Node_priv](https://doris.apache.org/zh-CN/docs/admin-manual/auth/authentication-and-authorization/#%E6%9D%83%E9%99%90%E7%B1%BB%E5%9E%8B) permission into the DorisCluster resource so that Doris Operator can automatically manage the cluster nodes. It is not recommended to use root as this username. Please refer to [the User Creation and Permission Assignment Section](https://doris.apache.org/zh-CN/docs/sql-manual/sql-statements/Account-Management-Statements/CREATE-USER) to create a new user and grant Node_priv permission. After creating the user, specify the new management user and password through the environment variable or Secret method, and configure the corresponding DorisCluster resource.  
-**1. Create a User with Node_priv Permission**  
-After connecting to the database using the MySQL protocol, use the following command to create a simple user with only Node_priv permission and set the password.  
-```shell
-CREATE USER '${DB_ADMIN_USER}' IDENTIFIED BY '${DB_ADMIN_PASSWD}';
-```
-Here, ${DB_ADMIN_USER} is the username you hope to create, and ${DB_ADMIN_PASSWD} is the password you hope to set for the newly created user.  
-**2. Grant Node_priv Permission to the Newly Created User**  
-After connecting to the database using the MySQL protocol, use the following command to grant Node_priv permission to the newly created user.  
-```shell
-GRANT NODE_PRIV ON *.*.* TO ${DB_ADMIN_USER};
-```
-Here, ${DB_ADMIN_USER} is the newly created username.  
-For detailed usage of creating users, setting passwords, and granting permissions, please refer to the official document [CREATE-USER](https://doris.apache.org/zh-CN/docs/sql-manual/sql-statements/Account-Management-Statements/CREATE-USER/) section.  
-**3. Configure DorisCluster**  
-- Using Environment Variables  
-    Configure the newly created username and password into the ".spec.adminUser.name" and ".spec.adminUser.password" fields in the DorisCluster resource. Doris Operator will automatically convert the following configuration into environment variables. The auxiliary services inside the container will use the username and password configured by the environment variables to add themselves to the specified cluster. The configuration format is as follows:  
-    ```yaml
-    spec:
-      adminUser:
-        name: ${DB_ADMIN_USER}
-        password: ${DB_ADMIN_PASSWD}
-    ```
-    Here, ${DB_ADMIN_USER} is the newly created username, and ${DB_ADIC_PASSWD} is the password set for the newly created user.  
-- Using Secret  
-    a. Configure the Required Secret  
-    Configure the required Basic authentication Secret according to the following format:  
-    ```yaml
-    stringData:
-      username: ${DB_ADMIN_USER}
-      password: ${DB_ADMIN_PASSWD}
-    ```
-    Here, ${DB_ADMIN_USER} is the newly created username, and ${DB_ADMIN_PASSWD} is the password set for the newly created username.  
-    Deploy the configured Secret to the k8s cluster by running kubectl -n ${namespace} apply -f ${secretFileName}.yaml. Here, ${namespace} is the namespace where the DorisCluster resource needs to be deployed, and ${secretFileName} is the file name of the Secret to be deployed.  
-b. Update the DorisCluster Resource Requiring Secret  
-    Update the DorisCluster resource according to the following format:  
-    ```yaml
-    spec:
-      authSecret: ${secretName}
-    ```
-    Here, ${secretName} is the name of the deployed Basic authentication Secret.  
+### Supply the first login
 
-:::tip Tip  
-After setting the root password and configuring the new username and password for managing nodes after deployment, the existing services will be restarted once in a rolling manner.  
-:::
+Confirm that your node images support reading `/etc/basic_auth`.
+Create a `kubernetes.io/basic-auth` Secret named `doris-root-login` in the
+cluster namespace. Set `username` to `root` and `password` to the matching
+initial password. Reference the Secret in the cluster resource.
+
+```yaml
+spec:
+  authSecret: doris-root-login
+```
+
+For the `doris` Helm chart, use `dorisCluster.authSecretName` in values.
+For CSI, bind both mounts as described above. Verify the FE accepts the
+login and the expected nodes appear in `SHOW FRONTENDS;` and `SHOW BACKENDS;`.
+
+## Switch to a dedicated management account
+
+1. Connect to the FE with permission to create users and grant privileges.
+   Check that the name is unused. Replace the placeholder with a separately
+   generated password. Use a protected SQL client, keep the password out of
+   history and restrict the login source as appropriate for your deployment.
+
+   ```sql
+   CREATE USER 'node_manager' IDENTIFIED BY '<generated-password>';
+   GRANT NODE_PRIV ON *.*.* TO 'node_manager';
+   ```
+
+2. Open a separate connection using the new account from the network paths
+   used by the nodes and Operator. Verify the grants and membership. Check for
+   `ADMIN_PRIV` as well if you use elasticity. Stop before switching if the
+   identity, privileges or membership do not match your expectations.
+
+   ```sql
+   SHOW GRANTS;
+   SHOW FRONTENDS;
+   SHOW BACKENDS;
+   ```
+
+3. Create a new basic-auth Secret named `doris-node-login` with `username`
+   set to `node_manager` and the matching `password`. Change only the
+   management login reference. Leave any separate root initialization
+   settings in place. For CSI, update both the node and Operator credentials.
+
+   ```yaml
+   spec:
+     authSecret: doris-node-login
+   ```
+
+4. Changing the reference can roll Pods. Verify registration of new nodes
+   and successful Operator SQL before retiring the previous management
+   credentials. If you see `ManagementLoginFailed` or MySQL 1045, restore
+   the last verified reference and check the username, password and grants.
+   Keep credentials still mounted by initializers or other components.
+
+See [CREATE USER](https://doris.apache.org/docs/dev/sql-manual/sql-statements/account-management/CREATE-USER/)
+and [GRANT](https://doris.apache.org/docs/dev/sql-manual/sql-statements/account-management/GRANT-TO/).
