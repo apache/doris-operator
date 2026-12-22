@@ -164,7 +164,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	if err := fc.PublishSharedConfig(ctx, cluster, st, v1.Component_FE, source); err != nil {
 		return err
 	}
-	if err = k8s.ApplyStatefulSet(ctx, fc.K8sclient, st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {
+	if err = k8s.ApplyStatefulSetWithReader(ctx, fc.K8sclient, fc.APIReader, st, func(new *appv1.StatefulSet, old *appv1.StatefulSet) bool {
 		fc.RestrictConditionsEqual(new, old)
 		return resource.StatefulSetDeepEqual(new, old, false)
 	}); err != nil {

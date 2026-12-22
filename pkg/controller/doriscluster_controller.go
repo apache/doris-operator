@@ -507,14 +507,16 @@ func feEndpointsToDorisCluster(ctx context.Context, endpoints client.Object) []r
 func (r *DorisClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
 	subcs := make(map[string]sub_controller.SubController)
 	fc := fe.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(feControllerName)))
-	fc.ClaimReader = mgr.GetAPIReader()
+	fc.APIReader = mgr.GetAPIReader()
 	subcs[feControllerName] = fc
 	be := be.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(beControllerName)))
+	be.APIReader = mgr.GetAPIReader()
 	subcs[beControllerName] = be
 	cn := cn.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(cnControllerName)))
 	cn.Reader = mgr.GetAPIReader()
 	subcs[cnControllerName] = cn
 	brk := bk.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(brokerControllerName)))
+	brk.APIReader = mgr.GetAPIReader()
 	subcs[brokerControllerName] = brk
 
 	if err := (&DorisClusterReconciler{

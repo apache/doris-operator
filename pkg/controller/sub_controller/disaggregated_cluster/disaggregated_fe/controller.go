@@ -340,7 +340,7 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 }
 
 func (dfc *DisaggregatedFEController) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
-	if err := k8s.ApplyStatefulSet(ctx, dfc.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+	if err := k8s.ApplyStatefulSetWithReader(ctx, dfc.K8sclient, dfc.APIReader, st, func(new, est *appv1.StatefulSet) bool {
 		dfc.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
 		//store annotations "doris.disaggregated.cluster/update-{uniqueid}=true/false" on DorisDisaggregatedCluster

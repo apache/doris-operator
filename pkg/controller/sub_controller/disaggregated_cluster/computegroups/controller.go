@@ -285,7 +285,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 
 		resource.AdoptAffinityPolicy(st)
 		// Apply also records the hash used for later comparisons.
-		if err = k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+		if err = k8s.ApplyStatefulSetWithReader(ctx, dcgs.K8sclient, dcgs.APIReader, st, func(new, est *appv1.StatefulSet) bool {
 			dcgs.RestrictConditionsEqual(new, est)
 			//creating use the function to assign equal annotation.
 			return resource.StatefulsetDeepEqualWithKey(new, est, dv1.DisaggregatedSpecHashValueAnnotation, false)
@@ -360,7 +360,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	if st.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType {
 		dcgs.clearStatefulSetRollingUpdate(ctx, st.Namespace, st.Name)
 	}
-	if err := k8s.ApplyStatefulSet(ctx, dcgs.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+	if err := k8s.ApplyStatefulSetWithReader(ctx, dcgs.K8sclient, dcgs.APIReader, st, func(new, est *appv1.StatefulSet) bool {
 		dcgs.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
 		//store annotations "doris.disaggregated.cluster/update-{uniqueid}=true/false" on DorisDisaggregatedCluster
