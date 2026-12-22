@@ -94,7 +94,7 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	if err := volumes.Collect(bk.PrepareClaims(ctx, dcr, st)); err != nil {
 		return err
 	}
-	if err = k8s.ApplyStatefulSet(ctx, bk.K8sclient, st, func(new *appv1.StatefulSet, est *appv1.StatefulSet) bool {
+	if err = k8s.ApplyStatefulSetWithReader(ctx, bk.K8sclient, bk.APIReader, st, func(new *appv1.StatefulSet, est *appv1.StatefulSet) bool {
 		bk.RestrictConditionsEqual(new, est)
 		return resource.StatefulSetDeepEqual(new, est, false)
 	}); err != nil {

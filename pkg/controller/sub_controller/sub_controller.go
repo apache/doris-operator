@@ -55,8 +55,9 @@ type SubController interface {
 
 // SubDefaultController define common function for all component about doris.
 type SubDefaultController struct {
-	// ClaimReader bypasses the cache before destructive FE cleanup.
-	ClaimReader client.Reader
+	// APIReader bypasses the informer cache: before destructive FE cleanup,
+	// and to read a StatefulSet again after its update conflicted.
+	APIReader   client.Reader
 	K8sclient   client.Client
 	K8srecorder record.EventRecorder
 	// ShowFrontends replaces SHOW FRONTENDS on the FE Service in tests.
@@ -374,7 +375,7 @@ func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Co
 	if err != nil {
 		return err
 	}
-	reader := d.ClaimReader
+	reader := d.APIReader
 	if reader == nil {
 		reader = d.K8sclient
 	}

@@ -118,9 +118,37 @@ func ListStatefulsetInNamespace(ctx context.Context, k8sclient client.Client, na
 
 // ApplyStatefulSet when the object is not exist, create object. if exist and statefulset have been updated, patch the statefulset.
 func ApplyStatefulSet(ctx context.Context, k8sclient client.Client, st *appv1.StatefulSet, equal StatefulSetEqual, pasfs ...PreApplyStatefulset) error {
+	return ApplyStatefulSetWithReader(ctx, k8sclient, nil, st, equal, pasfs...)
+}
+
+// statefulSetConflictAttempts bounds how often one apply patches a
+// StatefulSet whose version changed after it was read.
+const statefulSetConflictAttempts = 3
+
+// ApplyStatefulSetWithReader applies like ApplyStatefulSet. The patch carries
+// the resourceVersion that was read, and k8sclient usually reads from the
+// informer cache, which can lag behind the API server: right after the
+// previous reconcile wrote the StatefulSet, or after the StatefulSet
+// controller updated its status. The patch then fails with a conflict
+// although nothing is wrong. With a reader that bypasses the cache, the
+// StatefulSet is read again from the API server and applied once more, so
+// such a conflict does not fail the reconcile.
+func ApplyStatefulSetWithReader(ctx context.Context, k8sclient client.Client, reader client.Reader, st *appv1.StatefulSet, equal StatefulSetEqual, pasfs ...PreApplyStatefulset) error {
+	var source client.Reader = k8sclient
+	for attempt := 1; ; attempt++ {
+		err := applyStatefulSet(ctx, k8sclient, source, st, equal, pasfs...)
+		if reader == nil || !apierrors.IsConflict(err) || attempt == statefulSetConflictAttempts {
+			return err
+		}
+		klog.Infof("StatefulSet %s/%s changed after it was read; applying again on the current version", st.Namespace, st.Name)
+		source = reader
+	}
+}
+
+func applyStatefulSet(ctx context.Context, k8sclient client.Client, reader client.Reader, st *appv1.StatefulSet, equal StatefulSetEqual, pasfs ...PreApplyStatefulset) error {
 	var est appv1.StatefulSet
 	create := false
-	err := k8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est)
+	err := reader.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est)
 	if err != nil && apierrors.IsNotFound(err) {
 		create = true
 	} else if err != nil && !apierrors.IsNotFound(err) {

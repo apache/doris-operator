@@ -188,7 +188,7 @@ func (dms *DisaggregatedMSController) reconcileStatefulset(ctx context.Context, 
 		return nil, err
 	}
 
-	if err := k8s.ApplyStatefulSet(ctx, dms.K8sclient, st, func(new, est *appv1.StatefulSet) bool {
+	if err := k8s.ApplyStatefulSetWithReader(ctx, dms.K8sclient, dms.APIReader, st, func(new, est *appv1.StatefulSet) bool {
 		dms.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
 		//store annotations "doris.disaggregated.cluster/update-{uniqueid}=true/false" on DorisDisaggregatedCluster

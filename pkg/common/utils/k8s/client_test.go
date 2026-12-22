@@ -258,6 +258,78 @@ func TestApplyStatefulSetReturnsConflict(t *testing.T) {
 	}
 }
 
+// Right after the previous reconcile changed the count, the informer cache
+// can still hold the older StatefulSet. The patch carries the cached
+// resourceVersion and conflicts. With a reader that bypasses the cache, the
+// apply reads the current version and succeeds within the same reconcile.
+func TestApplyStatefulSetReadsAgainAfterAConflict(t *testing.T) {
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: "default", Name: "ddc-cg1"}
+	api := fake.NewClientBuilder().WithObjects(&appv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Spec:       appv1.StatefulSetSpec{Replicas: pointer.Int32(2)},
+	}).Build()
+	var cached appv1.StatefulSet
+	if err := api.Get(ctx, key, &cached); err != nil {
+		t.Fatal(err)
+	}
+	// The previous reconcile declared 3; the cache has not seen it yet.
+	current := cached.DeepCopy()
+	current.Spec.Replicas = pointer.Int32(3)
+	if err := api.Update(ctx, current); err != nil {
+		t.Fatal(err)
+	}
+	stale := interceptor.NewClient(api.(client.WithWatch), interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, k client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if sts, ok := obj.(*appv1.StatefulSet); ok && k == key {
+				cached.DeepCopyInto(sts)
+				return nil
+			}
+			return c.Get(ctx, k, obj, opts...)
+		},
+	})
+	equal := func(n, e *appv1.StatefulSet) bool { return *n.Spec.Replicas == *e.Spec.Replicas }
+	desired := func(replicas int32) *appv1.StatefulSet {
+		st := current.DeepCopy()
+		st.ResourceVersion = ""
+		st.Spec.Replicas = pointer.Int32(replicas)
+		return st
+	}
+	// Without a reader, the patch on the cached version conflicts as before.
+	if err := ApplyStatefulSet(ctx, stale, desired(3), equal); !apierrors.IsConflict(err) {
+		t.Fatalf("a patch on the cached version should conflict, got %v", err)
+	}
+	// The current version already has 3 replicas: nothing is left to do.
+	if err := ApplyStatefulSetWithReader(ctx, stale, api, desired(3), equal); err != nil {
+		t.Fatalf("the conflict should be resolved with the current version: %v", err)
+	}
+	// A further change is patched onto the current version.
+	if err := ApplyStatefulSetWithReader(ctx, stale, api, desired(4), equal); err != nil {
+		t.Fatalf("the change should be applied on the current version: %v", err)
+	}
+	var got appv1.StatefulSet
+	if err := api.Get(ctx, key, &got); err != nil || *got.Spec.Replicas != 4 {
+		t.Fatalf("replicas = %v, err %v", got.Spec.Replicas, err)
+	}
+}
+
+// A conflict that keeps coming back still fails the reconcile, after a
+// bounded number of attempts.
+func TestApplyStatefulSetGivesUpOnRepeatedConflicts(t *testing.T) {
+	st := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cg", Namespace: "default"}}
+	patches := 0
+	c := fake.NewClientBuilder().WithObjects(st).WithInterceptorFuncs(interceptor.Funcs{
+		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			patches++
+			return apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, obj.GetName(), nil)
+		},
+	}).Build()
+	err := ApplyStatefulSetWithReader(context.Background(), c, c, st.DeepCopy(), func(_, _ *appv1.StatefulSet) bool { return false })
+	if !apierrors.IsConflict(err) || patches != statefulSetConflictAttempts {
+		t.Fatalf("expected %d attempts and the conflict, got %d and %v", statefulSetConflictAttempts, patches, err)
+	}
+}
+
 func TestGetManagementSecret(t *testing.T) {
 	ctx := context.Background()
 	if secret, err := GetManagementSecret(ctx, nil, "test", ""); err != nil || secret != nil {
