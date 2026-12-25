@@ -43,7 +43,7 @@ dorisOperator:
   # the namespace of doris operator deployed, is not provided be set in values.yaml, please use the helm command specify, example "helm install -n doris"
   image:
     repository: apache/doris
-    tag: operator-latest
+    tag: operator-27.0.0
     imagePullSecret: ""
     # ImagePullSecret specify the secret that record the credentials, if the repository of image is private. example as follows:
     # imagePullSecret: "my-registry-key"

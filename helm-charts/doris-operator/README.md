@@ -9,6 +9,7 @@
 [![Go Version](https://img.shields.io/github/go-mod/go-version/apache/doris-operator?color=00FFFF)](https://img.shields.io/github/go-mod/go-version/apache/doris-operator)
 [![docs](https://img.shields.io/website?url=https%3A%2F%2Fdoris.apache.org%2Fdocs%2F4.x%2Finstall%2Fdeploy-on-kubernetes%2Fintegrated-storage-compute%2Finstall-config-cluster%2F&label=docs&color=7FFF00)](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)
 
+The chart needs Kubernetes 1.23 or later and Helm 3.11.3 or later.
 Use the Helm repository URL and chart version from the Apache Doris release
 instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
 `CHART_VERSION` to the published version.
@@ -24,6 +25,10 @@ To supply your own settings, add `-f values.yaml`. To change the repository of
 an existing installation, keep its release name and namespace. Review the saved
 image overrides with `helm get values` and update the CRDs as described below
 before running `helm upgrade`. Changing the repository does not migrate an API group.
+
+If you upgrade with `--reuse-values` or your values set `dorisOperator.image.tag`,
+Helm keeps the previous image. The upgrade then succeeds, but the previous version of
+the Operator keeps running. Set the tag to the release that you upgrade to.
 
 ### Controller selection and upgrades
 

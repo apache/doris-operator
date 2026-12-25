@@ -12,6 +12,7 @@ for upgrade requirements, volume isolation and configuration examples.
 
 ## Install doris 
 
+The chart needs Kubernetes 1.23 or later and Helm 3.11.3 or later.
 Use the Helm repository URL and chart version from the Apache Doris release
 instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
 `CHART_VERSION` to the published version.

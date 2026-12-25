@@ -100,7 +100,7 @@ for chart in "${charts[@]}"; do
   mv "$stage/Chart.yaml" "$dir/Chart.yaml"
   cp "$src/LICENSE" "$src/NOTICE" "$dir/"
   if [[ "$chart" == doris-operator ]]; then
-    sed "s/^    tag: operator-latest$/    tag: operator-$VERSION/" "$dir/values.yaml" > "$stage/values.yaml"
+    sed "s/^    tag: operator-.*$/    tag: operator-$VERSION/" "$dir/values.yaml" > "$stage/values.yaml"
     mv "$stage/values.yaml" "$dir/values.yaml"
   fi
   helm lint "$dir"

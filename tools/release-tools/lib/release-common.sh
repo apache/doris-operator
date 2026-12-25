@@ -166,6 +166,23 @@ verify_tag_consistency() {
   ok "tag ${TAG} resolves to ${TAG_COMMIT} locally and on ${GIT_REMOTE}"
 }
 
+# The installation files in the tag must name the image of this release. An
+# older image may not know their arguments, and a newer image may need other
+# permissions or CRDs.
+verify_pinned_manifests() {
+  local file content
+  for file in config/operator/{operator,disaggregated-operator,operator-sign-ns}.yaml \
+    helm-charts/doris-operator/values.yaml; do
+    content="$(git -C "$REPO_DIR" show "${TAG_COMMIT:?verify the tag first}:${file}")" ||
+      die "missing ${file} in tag ${TAG}"
+    awk -v image="$DOCKER_IMAGE" -v tag="${DOCKER_IMAGE##*:}" '
+      ($1 == "image:" && NF > 1) || $1 == "tag:" { found = 1; if ($2 != image && $2 != tag) other = 1 }
+      END { exit other || !found }' <<< "$content" ||
+      die "${file} in tag ${TAG} must use ${DOCKER_IMAGE}; update it and create the tag again"
+  done
+  ok "installation files in tag ${TAG} use ${DOCKER_IMAGE}"
+}
+
 # Export only tracked files at the exact commit checked above. The caller
 # owns the temporary directory. Never pass the release manager's checkout
 # (including local signing configuration and release output) to Buildx.

@@ -23,12 +23,13 @@ Use a `DorisCluster` resource for integrated storage and compute, or a
 
 ## Requirements
 
-- Kubernetes 1.19+
+- Kubernetes 1.23 or later. On OpenShift, 4.11 or later.
+- Helm 3.11.3 or later if you install with the charts.
 - At least 8 CPU cores and 8 GB of memory for FE and BE startup.
 
 ## Installation
 
-Choose a [release](https://github.com/apache/doris-operator/releases) and run all three steps in the same shell. The example uses 26.0.1.
+Choose a [release](https://github.com/apache/doris-operator/releases) and run all three steps in the same shell. The example uses 26.0.1. Do not install from `master`. Its manifests name the image of the next release, which does not exist until that release is published.
 
 **Upgrading an existing installation?** Before updating the CRDs or Operator, [verify CRD ownership and migrate the two removed affinity fields](doc/operation/affinity.md#migrating-cross-component-preferences). Source installs use Python 3 for this check.
 
@@ -43,7 +44,7 @@ kubectl wait --for=condition=Established --timeout=60s \
   crd/dorisdisaggregatedclusters.disaggregated.cluster.doris.com
 ```
 
-**2. Deploy the Operator in the `doris` namespace.** Pin the image to the same release as the manifests. If you use another namespace, update the namespace references in the manifest before applying it.
+**2. Deploy the Operator in the `doris` namespace.** The image must come from the same release as the manifest. The manifests up to 26.0.1 use the moving tag `operator-latest`, so the `sed` command pins it. Later manifests already name their release, and the command does not change them. If you use another namespace, update the namespace references in the manifest before applying it.
 
 ```sh
 curl -fsSL "${BASE_URL}/config/operator/operator.yaml" \

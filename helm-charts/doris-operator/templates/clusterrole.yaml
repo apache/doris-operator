@@ -195,6 +195,12 @@ rules:
   - apiGroups:
       - disaggregated.cluster.doris.com
     resources:
+      - dorisdisaggregatedclusters/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - disaggregated.cluster.doris.com
+    resources:
       - dorisdisaggregatedclusters/status
     verbs:
       - get

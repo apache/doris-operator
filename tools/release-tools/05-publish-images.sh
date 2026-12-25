@@ -22,9 +22,8 @@ source "${HERE}/lib/release-common.sh"
 
 usage() {
   cat <<USAGE
-Usage: $0 TAG [--push] [--latest]
+Usage: $0 TAG [--push]
 Preview the two multi-platform builds by default. --push requires confirmation.
---latest also tags the images operator-latest and debug-latest.
 USAGE
 }
 if [[ "${1:-}" == --help ]]; then usage; exit 0; fi
@@ -33,11 +32,9 @@ DORIS_RELEASE_TAG="$1"
 shift
 source "${HERE}/release.env"
 push=0
-latest=0
 for arg in "$@"; do
   case "$arg" in
     --push) push=1 ;;
-    --latest) latest=1 ;;
     *) die "unknown argument: $arg" ;;
   esac
 done
@@ -45,6 +42,7 @@ done
 validate_release_config
 require_tools git tar || die "missing tools"
 verify_tag_consistency
+verify_pinned_manifests
 stage="$(mktemp -d)"
 trap 'rm -rf "$stage"' EXIT
 export_release_tree "$stage"
@@ -53,12 +51,10 @@ for file in Dockerfile Dockerfile_doris_debug; do
 done
 
 build_image() {
-  local file="$1" image="$2" moving="$3"
+  local file="$1" image="$2"
   local args=(buildx build --build-arg "VERSION=$VERSION" --build-arg "COMMIT=$TAG_COMMIT"
     --label "org.opencontainers.image.version=$VERSION" --label "org.opencontainers.image.revision=$TAG_COMMIT"
-    --platform "linux/amd64,linux/arm64" --file "$file" --tag "$image")
-  if [[ "$latest" == 1 ]]; then args+=(--tag "$moving"); fi
-  args+=(--push .)
+    --platform "linux/amd64,linux/arm64" --file "$file" --tag "$image" --push .)
   if [[ "$push" == 0 ]]; then
     printf 'docker'
     printf ' %q' "${args[@]}"
@@ -69,9 +65,6 @@ build_image() {
 }
 
 printf 'Release %s at %s\n  %s\n  %s\n' "$TAG" "$TAG_COMMIT" "$DOCKER_IMAGE" "$DEBUG_IMAGE"
-if [[ "$latest" == 1 ]]; then
-  warn "also updating apache/doris:operator-latest and apache/doris:debug-latest"
-fi
 if [[ "$push" == 1 ]]; then
   require_tools docker || die "install Docker and Buildx"
   confirm "Has the PMC approved this release and has the source been published? Push these images?" ||
@@ -80,5 +73,5 @@ if [[ "$push" == 1 ]]; then
 else
   ok "preview only, no Docker commands will run"
 fi
-build_image Dockerfile "$DOCKER_IMAGE" apache/doris:operator-latest
-build_image Dockerfile_doris_debug "$DEBUG_IMAGE" apache/doris:debug-latest
+build_image Dockerfile "$DOCKER_IMAGE"
+build_image Dockerfile_doris_debug "$DEBUG_IMAGE"

@@ -45,6 +45,7 @@ import (
 	"github.com/apache/doris-operator/pkg/controller/unnamedwatches"
 	"io"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/metadata"
 	"k8s.io/utils/pointer"
 	"os"
@@ -153,6 +154,16 @@ func main() {
 	})
 	if err != nil {
 		setupLog.Error(err, "unable to start manager")
+		os.Exit(1)
+	}
+
+	server, err := discovery.NewDiscoveryClientForConfig(mgr.GetConfig())
+	if err != nil {
+		setupLog.Error(err, "unable to create Kubernetes discovery client")
+		os.Exit(1)
+	}
+	if err := checkKubernetesVersion(server); err != nil {
+		setupLog.Error(err, "cannot start Doris Operator")
 		os.Exit(1)
 	}
 

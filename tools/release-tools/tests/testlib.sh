@@ -48,6 +48,16 @@ assert_not_exists() {
   [[ ! -e "$1" ]] || fail "expected path not to exist: $1"
 }
 
+# Copy the installation files into a test repository and set their image tag.
+copy_installation_files() {
+  local repo="$1" tag="$2" file
+  for file in config/operator/{operator,disaggregated-operator,operator-sign-ns}.yaml \
+    helm-charts/doris-operator/values.yaml; do
+    mkdir -p "${repo}/${file%/*}"
+    sed -E "s/operator-([0-9.]+|latest)$/${tag}/" "${TOOLS_ROOT}/../../${file}" > "${repo}/${file}"
+  done
+}
+
 pass() {
   printf 'PASS: %s\n' "${0##*/}"
 }
