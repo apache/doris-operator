@@ -282,7 +282,7 @@ beSpec:
     # limits: {cpu: 500m, memory: 128Mi}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
   # Workload Group CPU control. A root BE runs privileged. A non-root BE gets the
-  # privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
+  # privileged doris-cgroup-helper sidecar, which needs Kubernetes 1.29 or later, cgroup v2 and containerd.
   # enableWorkloadGroup: true
   # annotations for be pods and service
   annotations: {}

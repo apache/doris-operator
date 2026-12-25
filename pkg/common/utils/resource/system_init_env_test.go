@@ -32,7 +32,7 @@ func TestLegacySkipAddsStartupCheckOptOutOnce(t *testing.T) {
 			{Name: skipBEStartupCheckEnv, Value: "true"},
 			{Name: ENABLE_WORKLOAD_GROUP, Value: "false"},
 		}}}}
-		if _, err := ApplyBESystemInitForUser(pod, 0, uid, nil, true, nil); err != nil {
+		if _, err := ApplyBESystemInitForUser(pod, 0, uid, nil, true, false, nil); err != nil {
 			t.Fatal(err)
 		}
 		count := 0

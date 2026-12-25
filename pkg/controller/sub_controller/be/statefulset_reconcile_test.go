@@ -114,7 +114,7 @@ func TestBERemovesDefaultInitWhenNodesArePrepared(t *testing.T) {
 	dcr := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test", UID: "doris"}, Spec: dorisv1.DorisClusterSpec{
 		FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:fe"}},
 		BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1)), Image: "doris:be",
-			SystemInitialization:     &dorisv1.SystemInitialization{InitImage: "doris:custom"},
+			SystemInitialization:     &dorisv1.SystemInitialization{InitImage: "tools:custom"},
 			ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}}},
 	}}
 	endpoints := &corev1.Endpoints{

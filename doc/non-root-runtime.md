@@ -46,14 +46,15 @@ explicit UID 0 override when switching to the image's non-root identity.
 | --- | --- | --- |
 | New non-root cluster | Create the normal CR | Resolve the image user; set fsGroup; check writable PVC mounts as that user. No privileged or root repair container. |
 | Root image to root image | Change image references | Preserve the existing default initializer, explicit WG policy and runtime settings; no ownership migration. |
-| Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. A component with `enableWorkloadGroup: true` replaces its privileged main container with the CPU helper. |
+| Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. A component with `enableWorkloadGroup: true` replaces its privileged main container with the CPU helper. BE, CN and compute groups keep the privileged `default-init` until you [prepare the nodes](non-root-k8s-preflight.md#choose-how-to-prepare-be-nodes). |
 | Non-root to non-root, same UID/GID | Change image references | Reuse permissions and check access; no repeated full-tree repair on subsequent image upgrades. |
 
 Upgrade the Operator before changing the workload image. The existing
 StatefulSet supplies the image, startup settings, and configured identity for
 components whose runtime settings stay the same. This adoption path can use
-running workloads whose old image can no longer be pulled. Normal changes to
-the Pod template may still replace Pods.
+running workloads whose old image can no longer be pulled. Neither the Operator
+upgrade nor a scale-out changes the Pod template of these components, so their
+running Pods stay. Normal changes to the Pod template still replace Pods.
 
 Use immutable tags or digests. For images without a fully specified runtime
 UID/GID, the Operator runs a short image-identity Pod, using the workload's pull
@@ -259,8 +260,10 @@ changed helper for a component.
 Before a new helper rollout, the Operator dry-runs the generated Pod with
 the API server. As in the migration check, the dry-run Pod has the
 StatefulSet as its owner, or the cluster before the StatefulSet exists. The
-server must support restartable init sidecars, enabled by
-default from Kubernetes 1.29. Namespace admission must allow the privileged
+helper needs Kubernetes 1.29 or later, the first version that enables
+restartable init sidecars by default. On an earlier version the Operator does
+not roll out the component and reports `WorkloadGroupHelperBlocked`. Set
+`enableWorkloadGroup: false` there. Namespace admission must allow the privileged
 sidecar, the host cgroup mount, and mount propagation. At startup the helper
 requires Linux cgroup v2, the CPU controller, and a containerd systemd scope
 under the current Pod. Check the kubelet on every eligible node for
@@ -288,7 +291,7 @@ the stuck Pod deleted before it replaces it with the corrected template.
 | Diagnostic | Where to look |
 | --- | --- |
 | `HelperAdmissionBlocked` | The `Reconciled` condition and the Warning event with the reason `WorkloadGroupHelperBlocked`, which quote the API admission response. |
-| `HelperPlatformUnsupported` | Operator output for API-side sidecar support, or helper logs for cgroup v2, controller, and CRI scope. |
+| `HelperPlatformUnsupported` | The Kubernetes version, which must be 1.29 or later, and Operator output for API-side sidecar support, or helper logs for cgroup v2, controller, and CRI scope. |
 | `HelperHandshakeTimeout` or `HelperHandshakeRejected` | Helper and main startup logs for process identity, sidecar startup, and mount propagation. |
 | `HelperConfigInvalid` | The component security context, config mount, and effective `be.conf`. |
 
@@ -304,13 +307,25 @@ Leave `doris_cgroup_cpu_path` unset or set it to
 `/doris-helper/cgroup` for a non-root component. Keep `enableWorkloadGroup`
 when moving a component from a root image to a non-root image. Root
 components keep the original Workload Group behavior even while non-root
-components in the same cluster use the helper. An adopted legacy component
-with no recorded or explicit non-root identity keeps its current template
-until the image or identity is changed. A legacy component whose CR already
-declares a non-root identity (`runAsUser` or `runAsNonRoot`) together with
-`enableWorkloadGroup` gets the helper after the Operator upgrade. Setting
+components in the same cluster use the helper. Setting
 `enableWorkloadGroup: false` removes the sidecar, its mounts, and its startup
 wrapper on the next Pod rollout.
+
+A component created by an earlier release keeps its current template until its
+image or identity changes. If its CR declares a non-root identity (`runAsUser`
+or `runAsNonRoot`) together with `enableWorkloadGroup`, that template has a
+privileged main container but does not limit the CPU, because earlier releases
+supported this only for a root process. The Operator records a
+`WorkloadGroupPending` Warning event. The next image change makes the main
+container unprivileged and adds the helper, so the limit starts to work then.
+On Kubernetes before 1.29, set `enableWorkloadGroup: false` no later than the
+image change.
+
+Earlier releases also wrote `containerSecurityContext.privileged: true` into the
+compute groups that enabled Workload Group. The Operator ignores it for a
+non-root group and records a `PrivilegedIgnored` Warning event. Remove it from
+the custom resource. In a `DorisCluster`, a new template with a privileged
+non-root main container is rejected.
 
 Workload Group CPU control is independent of node initialization. BE, CN,
 and Compute select node initialization with `systemInitMode`. See

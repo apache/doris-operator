@@ -1,0 +1,155 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package preflight
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+
+	appsv1 "k8s.io/api/apps/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+)
+
+// readTakeover returns a cluster that an earlier release left behind and a
+// client that reads its other objects. pkg/controller/takeover_test.go
+// describes the files.
+func readTakeover(t *testing.T, file string) (*unstructured.Unstructured, *templateClient) {
+	t.Helper()
+	raw, err := os.ReadFile(file)
+	if err != nil {
+		t.Fatal(err)
+	}
+	scheme, err := preflightScheme()
+	if err != nil {
+		t.Fatal(err)
+	}
+	namespace := strings.TrimSuffix(filepath.Base(file), ".json")
+	decoder := serializer.NewCodecFactory(scheme).UniversalDeserializer()
+	lines := bufio.NewScanner(bytes.NewReader(raw))
+	lines.Buffer(nil, len(raw)+1)
+	var cluster *unstructured.Unstructured
+	var objects []client.Object
+	for lines.Scan() {
+		decoded, kind, err := decoder.Decode(lines.Bytes(), nil, nil)
+		if err != nil {
+			t.Fatalf("%s: %v", file, err)
+		}
+		if strings.HasSuffix(kind.Kind, "Cluster") {
+			cluster = &unstructured.Unstructured{}
+			if err := json.Unmarshal(lines.Bytes(), cluster); err != nil {
+				t.Fatal(err)
+			}
+			cluster.SetNamespace(namespace)
+			cluster.SetUID("cluster")
+			continue
+		}
+		obj := decoded.(client.Object)
+		obj.SetNamespace(namespace)
+		if st, ok := obj.(*appsv1.StatefulSet); ok {
+			st.UID = "live-" + st.UID
+			st.OwnerReferences[0].UID = "cluster"
+		}
+		objects = append(objects, obj)
+	}
+	return cluster, &templateClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()}
+}
+
+// The Operator keeps the Pod templates of these clusters. The pre-check must
+// not block them, whether the Operator is already upgraded or not, and names
+// what the next image change brings.
+func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
+	want := map[string][]string{
+		"dcr-default.json": nil,
+		"dcr-init.json":    {"d-fe still runs its systemInitialization command", "d-cn still runs its systemInitialization command"},
+		"dcr-nonroot.json": {"d-be keeps the template"},
+		"ddc.json":         {"d-ms still runs its systemInitialization command", "d-limit keeps the template"},
+	}
+	files, err := filepath.Glob(filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1", "*.json"))
+	if err != nil || len(files) != len(want) {
+		t.Fatalf("found %q, %v", files, err)
+	}
+	ctx := context.Background()
+	for _, file := range files {
+		for _, oldOperator := range []bool{true, false} {
+			cluster, api := readTakeover(t, file)
+			components, _, err := buildComponents(ctx, api, cluster)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var results report
+			for _, c := range components {
+				if c.renderErr != nil {
+					t.Fatalf("%s: %s: %v", file, c.name, c.renderErr)
+				}
+				results.checkComponent(ctx, probeRunner{api: api}, c, false, true, oldOperator, "the administrator")
+			}
+			var reminders []string
+			for _, result := range results {
+				if result.Status == blocked {
+					t.Errorf("%s, installed Operator is old: %t: %+v", file, oldOperator, result)
+				}
+				if strings.HasSuffix(result.Check, " reminder") {
+					reminders = append(reminders, result.Message)
+				}
+			}
+			if !slices.EqualFunc(reminders, want[filepath.Base(file)], strings.HasPrefix) {
+				t.Errorf("%s: got reminders %q, want %q", file, reminders, want[filepath.Base(file)])
+			}
+		}
+	}
+}
+
+func TestPreflightNamesWhatAnImageChangeBrings(t *testing.T) {
+	ctx := context.Background()
+	cluster, api := readTakeover(t, filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1", "ddc.json"))
+	groups, _, _ := unstructured.NestedSlice(cluster.Object, "spec", "computeGroups")
+	for _, group := range groups {
+		group.(map[string]interface{})["image"] = "apache/doris:be-3.0.9"
+	}
+	if err := unstructured.SetNestedSlice(cluster.Object, groups, "spec", "computeGroups"); err != nil {
+		t.Fatal(err)
+	}
+	components, _, err := buildComponents(ctx, api, cluster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := components[len(components)-1]
+	if c.name != "spec.computeGroups[limit]" || c.renderErr != nil {
+		t.Fatalf("%s: %v", c.name, c.renderErr)
+	}
+	var results report
+	results.checkComponent(ctx, probeRunner{api: api}, c, false, true, false, "the administrator")
+	for _, want := range []string{"needs Kubernetes 1.29 or later", "set systemInitMode: NodePrepared", "privileged: true is ignored"} {
+		if !slices.ContainsFunc(results, func(f finding) bool { return f.Status == advice && strings.Contains(f.Message, want) }) {
+			t.Errorf("missing %q in %+v", want, results)
+		}
+	}
+	if slices.ContainsFunc(results, func(f finding) bool { return f.Status == blocked }) {
+		t.Errorf("the image change is blocked: %+v", results)
+	}
+}

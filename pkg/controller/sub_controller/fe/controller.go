@@ -189,7 +189,8 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 			return nil, condition.Block(condition.ReasonInvalidConfiguration, err)
 		}
 	}
-	if err := runtimeuser.Prepare(ctx, fc.K8sclient, cluster, &st, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
+	init := resource.SystemInitialization(&cluster.Spec.FeSpec.BaseSpec, v1.Component_FE)
+	if err := runtimeuser.Prepare(ctx, fc.K8sclient, fc.K8srecorder, cluster, &st, init, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
 	if err := feheap.Prepare(cluster, &st, cluster.Spec.FeSpec.HeapMemory, config); err != nil {

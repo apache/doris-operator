@@ -1457,7 +1457,9 @@ string
 </em>
 </td>
 <td>
-<p>Image for system initialization. Defaults to the component image.</p>
+<p>Image for system initialization. Defaults to the component image. A component created
+by an earlier Operator release switches to that default with its next image change.
+&ldquo;selectdb/alpine:latest&rdquo; means the default too, because earlier releases wrote it here.</p>
 </td>
 </tr>
 <tr>

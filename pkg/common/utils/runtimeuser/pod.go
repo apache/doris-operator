@@ -23,6 +23,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"maps"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -36,6 +37,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -71,6 +73,11 @@ type IdentityObserver interface {
 	ObserveIdentities(source, target *IdentityEvidence)
 }
 
+// ReminderObserver receives the reminders when rendering a preview.
+type ReminderObserver interface {
+	ObserveReminder(message string)
+}
+
 type BackendPolicy struct {
 	DefaultSystemInitResources *corev1.ResourceRequirements
 	SystemInitMode             *string
@@ -79,7 +86,15 @@ type BackendPolicy struct {
 	// selects the mechanism: a privileged main container for root, or the CPU
 	// helper sidecar for a non-root process.
 	WorkloadGroup bool
-	Config        map[string]interface{}
+	// IgnorePrivileged lets a non-root main container request privileged: true,
+	// which it does not get. Earlier Operators wrote it into the compute groups
+	// of the custom resource that enabled Workload Group.
+	IgnorePrivileged     bool
+	SystemInitialization *dorisv1.SystemInitialization
+	Config               map[string]interface{}
+	// Recorder receives reminders about settings that the template follows
+	// only after a later change. It can be nil.
+	Recorder record.EventRecorder
 }
 
 // MatchesRequestedImage also recognizes a tag retained in the template
@@ -118,15 +133,24 @@ func setDefaultInitResources(st, old *appsv1.StatefulSet, resources *corev1.Reso
 }
 
 // Prepare resolves the workload identity before constructing the migration inits.
-func Prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, migration *dorisv1.VolumePermissionMigration) error {
-	return prepare(ctx, c, owner, st, nil, migration)
+func Prepare(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet, init *dorisv1.SystemInitialization, migration *dorisv1.VolumePermissionMigration) error {
+	return prepare(ctx, c, recorder, owner, st, nil, init, migration)
 }
 
 func PrepareBackend(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, policy BackendPolicy, migration *dorisv1.VolumePermissionMigration) error {
-	return prepare(ctx, c, owner, st, &policy, migration)
+	return prepare(ctx, c, policy.Recorder, owner, st, &policy, policy.SystemInitialization, migration)
 }
 
-func prepare(ctx context.Context, c client.Client, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, migration *dorisv1.VolumePermissionMigration) error {
+func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, init *dorisv1.SystemInitialization, migration *dorisv1.VolumePermissionMigration) error {
+	remind := func(reason, format string, args ...any) {
+		message := st.Name + " " + fmt.Sprintf(format, args...)
+		if observer, ok := c.(ReminderObserver); ok {
+			observer.ObserveReminder(message)
+		}
+		if recorder != nil {
+			recorder.Event(owner, corev1.EventTypeWarning, reason, message)
+		}
+	}
 	request, err := readMigrationRequest(migration)
 	if err != nil {
 		return migrationError(st, err)
@@ -165,7 +189,7 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	var previous *corev1.Container
 	var oldConfig corev1.SecurityContext
 	var recorded *identity
-	var sameImage bool
+	var sameImage, hasDefaultInit bool
 	if err == nil {
 		if err := k8s.ValidateResourceOwnership(st, &old); err != nil {
 			return err
@@ -177,6 +201,11 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 		}
 		previous = &oldPod.Containers[j]
 		sameImage = MatchesRequestedImage(&old, previous.Image, requestedImage)
+		hasDefaultInit = findInit(oldPod, resource.DefaultSystemInitContainerName) != nil
+		if sameImage && keepLegacyInit(p, oldPod, init) {
+			remind("InitImageChangePending", "still runs its systemInitialization command in %s, the default image of earlier Operator releases. "+
+				"The next image change moves it to the component image. Set systemInitialization.initImage if the command needs another image.", resource.LegacyInitImage)
+		}
 		oldConfig = configuredIdentity(oldPod, *previous)
 		if raw := old.Spec.Template.Annotations[userAnnotation]; raw != "" && oldConfig.RunAsUser != nil && oldConfig.RunAsGroup != nil {
 			id, err := parseIdentity(raw)
@@ -188,9 +217,13 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 			}
 			recorded = &id
 		} else if request.mode == migrationAuto && oldToken(&old) == "" && sameImage &&
-			requestedIdentity == identityRequest(oldConfig) && ptr.Deref(st.Spec.Replicas, 1) <= ptr.Deref(old.Spec.Replicas, 1) && adoptLegacy(p, main, oldPod, previous, backend) {
+			requestedIdentity == identityRequest(oldConfig) && adoptLegacy(p, main, oldPod, previous, backend, init) {
 			if backend != nil {
 				setDefaultInitResources(st, &old, backend.DefaultSystemInitResources)
+				if backend.WorkloadGroup && (ptr.Deref(configured.RunAsUser, 0) != 0 || ptr.Deref(configured.RunAsNonRoot, false)) {
+					remind("WorkloadGroupPending", "keeps the template of an earlier Operator release, in which enableWorkloadGroup does not limit the CPU of a non-root process. "+
+						"The next image change adds the sidecar that applies the limit. %s.", HelperRequirement)
+				}
 			}
 			if len(st.Spec.VolumeClaimTemplates) != 0 {
 				sourceImage := previous.Image
@@ -294,8 +327,13 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if backend != nil {
 		// The node initializer uses the same policy as Preflight. Apply it after
 		// image identity resolution, including when only the image supplies a UID.
-		if _, err := resource.ApplyBESystemInitForUser(p, i, target.UID, backend.SystemInitMode, backend.SkipDefaultSystemInit, backend.Config); err != nil {
+		if _, err := resource.ApplyBESystemInitForUser(p, i, target.UID, backend.SystemInitMode, backend.SkipDefaultSystemInit, hasDefaultInit, backend.Config); err != nil {
 			return condition.Block(condition.ReasonInvalidConfiguration, err)
+		}
+		if hasDefaultInit && target.UID != 0 && backend.SystemInitMode == nil && !backend.SkipDefaultSystemInit &&
+			(recorded == nil || *recorded != target.identity) {
+			remind("DefaultInitKept", "runs as non-root UID %d and keeps the privileged %s container, which sets vm.max_map_count and turns swap off on the node. "+
+				"To remove it, make both settings permanent on every node and set systemInitMode: NodePrepared.", target.UID, resource.DefaultSystemInitContainerName)
 		}
 		setDefaultInitResources(st, &old, backend.DefaultSystemInitResources)
 		// A non-root process gets Workload Group CPU control from the helper
@@ -389,9 +427,13 @@ func prepare(ctx context.Context, c client.Client, owner client.Object, st *apps
 	if sc == nil {
 		sc = &corev1.SecurityContext{}
 	}
-	if sc.Privileged != nil && *sc.Privileged {
-		return condition.Block(condition.ReasonInvalidConfiguration,
-			fmt.Errorf("a non-root Doris main container must not be privileged; enableWorkloadGroup provides CPU control through the helper"))
+	if ptr.Deref(sc.Privileged, false) {
+		if backend == nil || !backend.IgnorePrivileged {
+			return condition.Block(condition.ReasonInvalidConfiguration,
+				fmt.Errorf("a non-root Doris main container must not be privileged; enableWorkloadGroup provides CPU control through the helper"))
+		}
+		remind("PrivilegedIgnored", "runs as non-root UID %d, so containerSecurityContext.privileged: true is ignored. "+
+			"Earlier Operator releases wrote it into compute groups with enableWorkloadGroup. Remove it from the custom resource.", target.UID)
 	}
 	sc.RunAsUser = ptr.To(target.UID)
 	sc.RunAsGroup = ptr.To(target.GID)
@@ -469,20 +511,19 @@ func addPermissionContainers(st *appsv1.StatefulSet, main *corev1.Container, tar
 
 // adoptLegacy preserves the old runtime fields while normal StatefulSet
 // reconciliation still applies changes such as scaling and ConfigMaps.
-func adoptLegacy(p *corev1.PodSpec, main *corev1.Container, oldPod *corev1.PodSpec, previous *corev1.Container, backend *BackendPolicy) bool {
+func adoptLegacy(p *corev1.PodSpec, main *corev1.Container, oldPod *corev1.PodSpec, previous *corev1.Container, backend *BackendPolicy, init *dorisv1.SystemInitialization) bool {
 	if backend == nil {
 		return true
 	}
-	configured := configuredIdentity(p, *main)
-	// Workload Group must not probe an unchanged legacy component merely to
-	// discover whether its process is non-root and needs the helper. Explicit
-	// non-root settings and previously resolved images take the managed path.
-	needsHelper := backend.WorkloadGroup && (ptr.Deref(configured.RunAsUser, 0) != 0 || ptr.Deref(configured.RunAsNonRoot, false))
-	if backend.SystemInitMode != nil || needsHelper ||
+	if backend.SystemInitMode != nil ||
 		!sameEnvSetting(main, previous, resource.ENABLE_WORKLOAD_GROUP) ||
 		!sameEnvSetting(main, previous, "SKIP_CHECK_ULIMIT") {
 		return false
 	}
+	// Earlier Operators made the main container privileged for Workload Group
+	// whether or not its process is root. Keep that until the image changes: a
+	// non-root process gets the helper with the next template. A main container
+	// without the privilege takes the managed path, which attaches the helper.
 	wantPrivileged := backend.WorkloadGroup
 	if main.SecurityContext != nil {
 		wantPrivileged = wantPrivileged || ptr.Deref(main.SecurityContext.Privileged, false)
@@ -494,20 +535,53 @@ func adoptLegacy(p *corev1.PodSpec, main *corev1.Container, oldPod *corev1.PodSp
 	if backend.WorkloadGroup {
 		enableLegacyWorkloadGroup(main)
 	}
-	inits := p.InitContainers[:0]
-	for _, init := range p.InitContainers {
-		if init.Name != resource.DefaultSystemInitContainerName {
-			inits = append(inits, init)
+	if rendered := findInit(p, resource.DefaultSystemInitContainerName); rendered != nil {
+		live := findInit(oldPod, resource.DefaultSystemInitContainerName)
+		if live == nil {
+			p.InitContainers = slices.DeleteFunc(p.InitContainers, func(c corev1.Container) bool { return c.Name == resource.DefaultSystemInitContainerName })
+			return true
 		}
-	}
-	p.InitContainers = inits
-	for _, init := range oldPod.InitContainers {
-		if init.Name == resource.DefaultSystemInitContainerName {
-			p.InitContainers = append([]corev1.Container{*init.DeepCopy()}, p.InitContainers...)
-			break
+		live = live.DeepCopy()
+		// The user names another image when the nodes cannot pull the live one,
+		// and removes the name to return to the default.
+		if live.Image != resource.LegacyInitImage || namesInitImage(init) {
+			live.Image, live.ImagePullPolicy = rendered.Image, rendered.ImagePullPolicy
 		}
+		*rendered = *live
 	}
 	return true
+}
+
+func namesInitImage(init *dorisv1.SystemInitialization) bool {
+	return init != nil && init.InitImage != ""
+}
+
+// keepLegacyInit leaves a custom initialization that names no image in the
+// default image of earlier Operators, because its command may need it. Callers
+// use it until the component image changes. It reports whether a command stays
+// in that image.
+func keepLegacyInit(p, oldPod *corev1.PodSpec, init *dorisv1.SystemInitialization) bool {
+	live := findInit(oldPod, resource.SystemInitContainerName)
+	if init == nil || namesInitImage(init) || live == nil || live.Image != resource.LegacyInitImage {
+		return false
+	}
+	if rendered := findInit(p, resource.SystemInitContainerName); rendered != nil {
+		rendered.Image, rendered.ImagePullPolicy = live.Image, live.ImagePullPolicy
+		return true
+	}
+	if len(live.Command) == 0 && len(live.Args) == 0 {
+		// Earlier Operators ran the image for an empty block as well.
+		p.InitContainers = append(p.InitContainers, *live.DeepCopy())
+	}
+	return false
+}
+
+func findInit(p *corev1.PodSpec, name string) *corev1.Container {
+	i := slices.IndexFunc(p.InitContainers, func(c corev1.Container) bool { return c.Name == name })
+	if i < 0 {
+		return nil
+	}
+	return &p.InitContainers[i]
 }
 
 func sameEnvSetting(a, b *corev1.Container, name string) bool {

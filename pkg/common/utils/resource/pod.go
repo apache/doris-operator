@@ -261,7 +261,7 @@ func NewPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}, com
 	}
 
 	builtIn := !skipInit && (componentType == v1.Component_BE || componentType == v1.Component_CN)
-	constructInitContainers(&pts.Spec, builtIn, spec.Image, spec.ImagePullPolicy, spec.SystemInitialization)
+	constructInitContainers(&pts.Spec, builtIn, spec.Image, spec.ImagePullPolicy, SystemInitialization(spec, componentType))
 	pts.Spec.Affinity = clusterAffinity(dcr, componentType, spec)
 
 	return pts
@@ -293,7 +293,7 @@ func NewPodTemplateSpecWithCommonSpec(skipDefaultInit bool, cs *dv1.CommonSpec, 
 		},
 	}
 	builtIn := !skipDefaultInit && componentType == dv1.DisaggregatedBE
-	constructInitContainers(&pts.Spec, builtIn, cs.Image, corev1.PullIfNotPresent, (*v1.SystemInitialization)(cs.SystemInitialization))
+	constructInitContainers(&pts.Spec, builtIn, cs.Image, corev1.PullIfNotPresent, DisaggregatedSystemInitialization(cs))
 	return pts
 }
 
@@ -333,6 +333,7 @@ func constructInitContainers(pod *corev1.PodSpec, builtIn bool, image string, po
 	if policy == "" {
 		policy = corev1.PullIfNotPresent
 	}
+	component := image
 	if si != nil && si.InitImage != "" {
 		image, policy = si.InitImage, corev1.PullIfNotPresent
 	}
@@ -341,14 +342,28 @@ func constructInitContainers(pod *corev1.PodSpec, builtIn bool, image string, po
 		c.ImagePullPolicy = policy
 		pod.InitContainers = append(pod.InitContainers, c)
 	}
-	// An empty block must not run the component's server entrypoint as an init.
-	if si != nil && (si.InitImage != "" || len(si.Command) != 0 || len(si.Args) != 0) {
+	// Without a command, the container runs the entrypoint of its image, which
+	// starts the server in the component's own image. initImage then only
+	// selects the image of default-init. Compare without the tag: an upgrade
+	// changes that of the component, and initImage often stays behind.
+	if si != nil && (len(si.Command) != 0 || len(si.Args) != 0 || ImageRepository(image) != ImageRepository(component)) {
 		custom := *si
 		custom.InitImage = image
 		c := newBaseInitContainer(SystemInitContainerName, &custom)
 		c.ImagePullPolicy = policy
 		pod.InitContainers = append(pod.InitContainers, c)
 	}
+}
+
+// ImageRepository removes the tag and digest from an image reference.
+func ImageRepository(image string) string {
+	if i := strings.Index(image, "@"); i >= 0 {
+		image = image[:i]
+	}
+	if colon := strings.LastIndex(image, ":"); colon > strings.LastIndex(image, "/") {
+		image = image[:colon]
+	}
+	return image
 }
 
 // newVolumesFromBaseSpec return corev1.Volume build from baseSpec.

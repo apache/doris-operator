@@ -113,7 +113,8 @@ func (bk *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := bk.CheckStorage(ctx, dcr, &st, plan); err != nil {
 		return nil, err
 	}
-	if err := runtimeuser.Prepare(ctx, bk.K8sclient, dcr, &st, nil); err != nil {
+	init := resource.SystemInitialization(&dcr.Spec.BrokerSpec.BaseSpec, v1.Component_Broker)
+	if err := runtimeuser.Prepare(ctx, bk.K8sclient, bk.K8srecorder, dcr, &st, init, nil); err != nil {
 		return nil, err
 	}
 	if err := resource.MountManagementCSI(&st, dcr); err != nil {

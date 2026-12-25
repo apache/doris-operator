@@ -349,7 +349,8 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,
 		DefaultSystemInitResources: cnSpec.DefaultSystemInitResources,
-		WorkloadGroup:              cnSpec.EnableWorkloadGroup, Config: config}
+		SystemInitialization:       resource.SystemInitialization(&cnSpec.BaseSpec, dorisv1.Component_CN),
+		WorkloadGroup:              cnSpec.EnableWorkloadGroup, Config: config, Recorder: cn.K8srecorder}
 	if err := runtimeuser.PrepareBackend(ctx, cn.K8sclient, dcr, &cnStatefulSet, policy, cnSpec.VolumePermissionMigration); err != nil {
 		return nil, fmt.Errorf("spec.cnSpec: %w", err)
 	}

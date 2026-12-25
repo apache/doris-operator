@@ -643,10 +643,12 @@ bool
 </em>
 </td>
 <td>
-<p>EnableWorkloadGroup is a switch that determines whether the doris cluster enables the workload group.
-Default value is &lsquo;false&rsquo;.
-Enabling it means that the container must be started in privileged mode.
-Please confirm whether the host machine and k8s cluster allow it.
+<p>EnableWorkloadGroup enables Workload Group CPU control. Default value is &lsquo;false&rsquo;.
+A root BE runs its container in privileged mode. A non-root BE keeps its unprivileged
+container, and the Operator adds the privileged doris-cgroup-helper sidecar. The helper
+requires Kubernetes 1.29 or later, and Linux cgroup v2, the CPU controller and a
+containerd systemd scope on the node.
+Please confirm whether the host machine and k8s cluster allow the privileged container.
 Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/4.x/admin-manual/workload-management/workload-group/">https://doris.apache.org/docs/4.x/admin-manual/workload-management/workload-group/</a></p>
 </td>
 </tr>
@@ -2640,7 +2642,8 @@ string
 </em>
 </td>
 <td>
-<p>Image for system initialization. Defaults to the component image.</p>
+<p>Image for system initialization. Defaults to the component image. A component created
+by an earlier Operator release switches to that default with its next image change.</p>
 </td>
 </tr>
 <tr>

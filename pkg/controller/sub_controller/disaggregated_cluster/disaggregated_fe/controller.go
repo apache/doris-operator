@@ -484,7 +484,8 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 		ddc.Spec.FeSpec.Replicas = &replicas
 	}
 	st := dfc.NewStatefulset(ddc, confMap)
-	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, ddc, st, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
+	init := resource.DisaggregatedSystemInitialization(&ddc.Spec.FeSpec.CommonSpec)
+	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, init, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
 	if err := feheap.Prepare(ddc, st, ddc.Spec.FeSpec.HeapMemory, confMap); err != nil {

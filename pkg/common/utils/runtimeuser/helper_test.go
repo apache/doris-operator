@@ -38,6 +38,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/validation/field"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -187,9 +188,13 @@ func TestHelperChecksDryRunAdmission(t *testing.T) {
 		mutate     func(*corev1.Pod) error
 	}{
 		{name: "accepted", mutate: func(*corev1.Pod) error { return nil }},
-		{name: "feature gate disabled", want: "HelperPlatformUnsupported", mutate: func(pod *corev1.Pod) error {
+		{name: "feature gate disabled", want: "needs Kubernetes 1.29 or later", mutate: func(pod *corev1.Pod) error {
 			findHelper(&pod.Spec).RestartPolicy = nil
 			return nil
+		}},
+		{name: "probes of init containers unsupported", want: "needs Kubernetes 1.29 or later", mutate: func(pod *corev1.Pod) error {
+			return apierrors.NewInvalid(schema.GroupKind{Kind: "Pod"}, "doris-check",
+				field.ErrorList{field.Forbidden(field.NewPath("spec", "initContainers").Index(1).Child("startupProbe"), "must not be set for init containers")})
 		}},
 		{name: "restricted policy", want: "HelperAdmissionBlocked", mutate: func(*corev1.Pod) error {
 			return apierrors.NewForbidden(schema.GroupResource{Resource: "pods"}, "doris-check", fmt.Errorf("violates PodSecurity"))
@@ -282,7 +287,7 @@ func TestHelperAdmissionMessageOmitsGeneratedName(t *testing.T) {
 		}
 		messages = append(messages, err.Error())
 	}
-	if messages[0] != messages[1] || strings.Contains(messages[0], suffixes[0]) ||
+	if messages[0] != messages[1] || strings.Contains(messages[0], suffixes[0]) || strings.Contains(messages[0], "1.29") ||
 		!strings.Contains(messages[0], `pods "doris-helper-check" is forbidden: violates PodSecurity`) {
 		t.Fatalf("admission messages are not stable: %q", messages)
 	}
