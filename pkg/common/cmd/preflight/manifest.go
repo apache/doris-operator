@@ -149,6 +149,7 @@ type component struct {
 	progress        []runtimeuser.PVCMigrationProgress
 	progressErr     error
 	startupChecks   string
+	reminders       []string
 }
 
 func (c component) admissionPod() *corev1.Pod {
@@ -249,7 +250,7 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 				config, c.renderErr = resource.ResolveMountedConfigMaps(item.base.ConfigMapInfo, configMaps, item.kind)
 			}
 			if c.renderErr == nil {
-				api.source, api.target = nil, nil
+				api.source, api.target, api.reminders = nil, nil, nil
 				c.statefulSet, c.renderErr = item.render(ctx, &cluster, config)
 				c.finish(ctx, api, &cluster, config)
 			} else {
@@ -341,7 +342,7 @@ func disaggregatedComponents(ctx context.Context, api *templateClient, cluster *
 			}
 		}
 		if c.renderErr == nil {
-			api.source, api.target = nil, nil
+			api.source, api.target, api.reminders = nil, nil, nil
 			c.statefulSet, c.renderErr = item.render(ctx, cluster, values)
 			c.finish(ctx, api, cluster, values)
 		}
@@ -359,7 +360,7 @@ func (c *component) finish(ctx context.Context, api *templateClient, owner clien
 	if err := api.Get(ctx, client.ObjectKeyFromObject(c.statefulSet), &old); err == nil {
 		c.previous = &old
 	}
-	c.source, c.target = api.source, api.target
+	c.source, c.target, c.reminders = api.source, api.target, api.reminders
 	c.progress, c.progressErr = runtimeuser.ReadMigrationProgress(ctx, api, owner, c.statefulSet)
 	uid, _ := configuredRuntimeIDs(c.template.Spec)
 	if c.be {
@@ -374,6 +375,7 @@ func (c *component) finish(ctx context.Context, api *templateClient, owner clien
 		c.systemInit.StartupCheckUnverified = c.startupChecks == "unverified"
 		c.systemInit.LegacySkip = c.startupChecks == "skipped" && c.systemInit.Mode == resource.SystemInitNodePrepared
 		c.systemInit.IdentityUnspecified = uid == nil
-		c.systemInit.RequiresNewOperator = c.nodeMode != nil || (uid != nil && *uid != 0 && !c.systemInit.LegacySkip)
+		c.systemInit.RequiresNewOperator = c.nodeMode != nil ||
+			(uid != nil && *uid != 0 && c.systemInit.Mode == resource.SystemInitNodePrepared && !c.systemInit.LegacySkip)
 	}
 }

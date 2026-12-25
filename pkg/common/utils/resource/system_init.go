@@ -22,9 +22,42 @@ import (
 	"slices"
 	"strings"
 
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 )
+
+// LegacyInitImage is the image that Operators before 27.0.0 used for init
+// containers when systemInitialization named none.
+const LegacyInitImage = "selectdb/alpine:latest"
+
+// SystemInitialization returns the systemInitialization of a DorisCluster
+// component, with an empty initImage when the cluster names none. Earlier
+// Operators ran the BE image on the BE even when it named LegacyInitImage.
+func SystemInitialization(spec *v1.BaseSpec, component v1.ComponentType) *v1.SystemInitialization {
+	if component != v1.Component_BE {
+		return spec.SystemInitialization
+	}
+	return withoutLegacyInitImage(spec.SystemInitialization)
+}
+
+// DisaggregatedSystemInitialization returns the systemInitialization of a
+// DorisDisaggregatedCluster component, with an empty initImage when the
+// cluster names none. Earlier Operators then wrote LegacyInitImage into the
+// custom resource, so it does not show a choice of the user.
+func DisaggregatedSystemInitialization(spec *dv1.CommonSpec) *v1.SystemInitialization {
+	return withoutLegacyInitImage((*v1.SystemInitialization)(spec.SystemInitialization))
+}
+
+func withoutLegacyInitImage(si *v1.SystemInitialization) *v1.SystemInitialization {
+	if si == nil || si.InitImage != LegacyInitImage {
+		return si
+	}
+	omitted := *si
+	omitted.InitImage = ""
+	return &omitted
+}
 
 const (
 	SystemInitOperator     = "Operator"
@@ -45,12 +78,16 @@ type BESystemInitPolicy struct {
 // the CR nor an identity resolver supplies a UID, use the legacy default unless
 // runAsNonRoot requires a non-root image.
 func ApplyBESystemInit(pod *corev1.PodSpec, mode *string, skip bool, config map[string]interface{}) (BESystemInitPolicy, error) {
-	return applyBESystemInit(pod, 0, nil, mode, skip, config)
+	return applyBESystemInit(pod, 0, nil, mode, skip, false, config)
 }
 
-// ApplyBESystemInitForUser applies the same policy using the resolved image identity.
-func ApplyBESystemInitForUser(pod *corev1.PodSpec, index int, uid int64, mode *string, skip bool, config map[string]interface{}) (BESystemInitPolicy, error) {
-	return applyBESystemInit(pod, index, &uid, mode, skip, config)
+// ApplyBESystemInitForUser applies the same policy using the resolved image
+// identity. initialized reports that the live StatefulSet has a default-init.
+// A non-root component then keeps it when neither mode nor skip is set: its
+// nodes may depend on it, and the Operator cannot tell whether they keep the
+// settings after a reboot.
+func ApplyBESystemInitForUser(pod *corev1.PodSpec, index int, uid int64, mode *string, skip, initialized bool, config map[string]interface{}) (BESystemInitPolicy, error) {
+	return applyBESystemInit(pod, index, &uid, mode, skip, initialized, config)
 }
 
 func ValidateBESystemInitMode(mode *string, skip bool) error {
@@ -66,7 +103,7 @@ func ValidateBESystemInitMode(mode *string, skip bool) error {
 	return nil
 }
 
-func applyBESystemInit(pod *corev1.PodSpec, index int, resolvedUID *int64, mode *string, skip bool, config map[string]interface{}) (BESystemInitPolicy, error) {
+func applyBESystemInit(pod *corev1.PodSpec, index int, resolvedUID *int64, mode *string, skip, initialized bool, config map[string]interface{}) (BESystemInitPolicy, error) {
 	main := &pod.Containers[index]
 	var uid *int64
 	var runAsNonRoot bool
@@ -85,7 +122,8 @@ func applyBESystemInit(pod *corev1.PodSpec, index int, resolvedUID *int64, mode 
 	if uid != nil && *uid == 0 && runAsNonRoot {
 		return BESystemInitPolicy{}, fmt.Errorf("runAsNonRoot: true conflicts with runAsUser: 0")
 	}
-	nonRoot := runAsNonRoot || ptr.Deref(uid, 0) != 0
+	// A kept default-init leaves the startup checks as they were as well.
+	nodePrepared := (runAsNonRoot || ptr.Deref(uid, 0) != 0) && !initialized
 	policy := BESystemInitPolicy{Mode: SystemInitOperator, LegacySkip: skip}
 	if err := ValidateBESystemInitMode(mode, skip); err != nil {
 		return policy, err
@@ -93,12 +131,12 @@ func applyBESystemInit(pod *corev1.PodSpec, index int, resolvedUID *int64, mode 
 	switch {
 	case mode != nil:
 		policy.Mode = *mode
-	case skip || nonRoot:
+	case skip || nodePrepared:
 		policy.Mode = SystemInitNodePrepared
 	default:
 		policy.IdentityUnspecified = uid == nil
 	}
-	policy.RequiresNewOperator = !skip && (mode != nil || nonRoot)
+	policy.RequiresNewOperator = !skip && (mode != nil || nodePrepared)
 	if policy.RequiresNewOperator {
 		source, value, unknown := beStartupCheckSetting(main, config)
 		if value == "true" {

@@ -20,6 +20,7 @@ package runtimeuser
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -87,11 +88,12 @@ func TestIdentityTransitions(t *testing.T) {
 			if hasInit(st, "migrate-volume-permissions") != tc.repair {
 				t.Fatalf("unexpected repair init: %+v", st.Spec.Template.Spec.InitContainers)
 			}
-			if hasInit(st, "default-init") != (tc.new == 0) {
+			// Only a new non-root component starts without the node initialization.
+			if hasInit(st, "default-init") != (tc.new == 0 || tc.existing) {
 				t.Fatalf("unexpected default-init for resolved uid %d", tc.new)
 			}
 			for _, v := range st.Spec.Template.Spec.InitContainers {
-				if tc.new != 0 && v.SecurityContext != nil && v.SecurityContext.Privileged != nil && *v.SecurityContext.Privileged {
+				if tc.new != 0 && v.Name != "default-init" && v.SecurityContext != nil && v.SecurityContext.Privileged != nil && *v.SecurityContext.Privileged {
 					t.Fatal("privileged init while helper disabled")
 				}
 			}
@@ -326,7 +328,7 @@ func TestWorkloadGroupFollowsResolvedIdentity(t *testing.T) {
 			}
 			nonRoot := tc.uid != 0
 			if hasInit(st, helperName) != nonRoot || ptr.Deref(main.SecurityContext.Privileged, false) == nonRoot ||
-				hasInit(st, "default-init") == nonRoot || hasInit(st, "migrate-volume-permissions") != tc.existing {
+				hasInit(st, "default-init") != (!nonRoot || tc.existing) || hasInit(st, "migrate-volume-permissions") != tc.existing {
 				t.Fatalf("Workload Group did not follow uid %d: %+v", tc.uid, st.Spec.Template.Spec)
 			}
 			if nonRoot && !slices.Contains(main.Env, corev1.EnvVar{Name: resource.ENABLE_WORKLOAD_GROUP, Value: "false"}) {
@@ -338,14 +340,19 @@ func TestWorkloadGroupFollowsResolvedIdentity(t *testing.T) {
 
 func TestAdoptLegacyStatefulSetWithoutPullingOldImage(t *testing.T) {
 	ctx := context.Background()
-	for _, name := range []string{"fe", "be", "compute"} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+	}{{"fe", 3}, {"fe", 4}, {"be", 3}, {"be", 4}, {"compute", 3}, {"compute", 4}} {
+		name := tc.name
+		t.Run(fmt.Sprintf("%s from 3 to %d replicas", name, tc.replicas), func(t *testing.T) {
 			owner, st, c := fixture(t, 0)
+			st.Spec.Replicas = ptr.To(int32(3))
 			st.OwnerReferences = []metav1.OwnerReference{{Name: owner.Name, UID: owner.UID}}
 			main := &st.Spec.Template.Spec.Containers[0]
 			main.Name, main.Image, main.SecurityContext = name, "private-registry.example/doris:gone", nil
 			old := st.DeepCopy()
-			old.Spec.Template.Spec.InitContainers[0].Image = "legacy-init:unchanged"
+			old.Spec.Template.Spec.InitContainers[0].Image = resource.LegacyInitImage
 			if name != "fe" {
 				old.Spec.Template.Spec.Containers[0].SecurityContext = &corev1.SecurityContext{Privileged: ptr.To(true)}
 				setEnv(main, resource.ENABLE_WORKLOAD_GROUP, "true")
@@ -354,9 +361,10 @@ func TestAdoptLegacyStatefulSetWithoutPullingOldImage(t *testing.T) {
 			if err := c.Create(ctx, old); err != nil {
 				t.Fatal(err)
 			}
+			st.Spec.Replicas = ptr.To(tc.replicas)
 			var err error
 			if name == "fe" {
-				err = Prepare(ctx, c, owner, st, nil)
+				err = Prepare(ctx, c, nil, owner, st, nil, nil)
 			} else {
 				err = PrepareBackend(ctx, c, owner, st, BackendPolicy{WorkloadGroup: true}, nil)
 			}
@@ -367,7 +375,7 @@ func TestAdoptLegacyStatefulSetWithoutPullingOldImage(t *testing.T) {
 				hasInit(st, "migrate-volume-permissions") || hasInit(st, "check-volume-permissions") {
 				t.Fatalf("adoption modified runtime state: %+v", st.Spec.Template)
 			}
-			if name != "fe" && (st.Spec.Template.Spec.InitContainers[0].Image != "legacy-init:unchanged" ||
+			if name != "fe" && (st.Spec.Template.Spec.InitContainers[0].Image != resource.LegacyInitImage ||
 				!ptr.Deref(main.SecurityContext.Privileged, false)) {
 				t.Fatal("adoption changed the old system initializer or WG privilege")
 			}
@@ -465,7 +473,7 @@ func TestLegacyDefaultInitResources(t *testing.T) {
 	base.Spec.Template.Spec.Containers[0].SecurityContext = nil
 	old := base.DeepCopy()
 	oldInit := &old.Spec.Template.Spec.InitContainers[0]
-	oldInit.Image = "legacy-init:1"
+	oldInit.Image = resource.LegacyInitImage
 	oldInit.Resources.Requests = corev1.ResourceList{corev1.ResourceCPU: kr.MustParse("10m")}
 	if err := c.Create(ctx, old); err != nil {
 		t.Fatal(err)
@@ -486,7 +494,7 @@ func TestLegacyDefaultInitResources(t *testing.T) {
 			delete(policy.DefaultSystemInitResources.Requests, corev1.ResourceCPU)
 		}
 		got := st.Spec.Template.Spec.InitContainers[0]
-		if got.Image != "legacy-init:1" || (tc.want == "" && len(got.Resources.Requests) != 0) || (tc.want != "" && got.Resources.Requests.Cpu().String() != tc.want) {
+		if got.Image != resource.LegacyInitImage || (tc.want == "" && len(got.Resources.Requests) != 0) || (tc.want != "" && got.Resources.Requests.Cpu().String() != tc.want) {
 			t.Fatalf("set %q, expected %q on legacy init, got %s %+v", tc.set, tc.want, got.Image, got.Resources)
 		}
 		old.Spec.Template = st.Spec.Template

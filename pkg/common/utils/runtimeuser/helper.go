@@ -48,6 +48,10 @@ const (
 	configPath  = "/var/lib/doris/helper-config"
 )
 
+// HelperRequirement names the first release that enables restartable init
+// containers with probes by default.
+const HelperRequirement = helperName + " needs Kubernetes 1.29 or later; set enableWorkloadGroup: false on an earlier version"
+
 //go:embed helper-common.sh
 var helperCommon string
 
@@ -91,8 +95,13 @@ func attachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 	if main.SecurityContext == nil || ptr.Deref(main.SecurityContext.RunAsUser, 0) == 0 {
 		return nil
 	}
-	if main.SecurityContext.RunAsGroup == nil || ptr.Deref(main.SecurityContext.Privileged, false) {
-		return fmt.Errorf("HelperConfigInvalid: %s needs a resolved non-privileged UID and GID", main.Name)
+	if ptr.Deref(main.SecurityContext.Privileged, false) {
+		// Preparation rejects this in a new template and keeps it in one that
+		// it adopts from an earlier Operator until the image changes.
+		return nil
+	}
+	if main.SecurityContext.RunAsGroup == nil {
+		return fmt.Errorf("HelperConfigInvalid: %s needs a resolved UID and GID", main.Name)
 	}
 	if p.HostPID || (p.OS != nil && p.OS.Name != corev1.Linux) ||
 		(p.NodeSelector[corev1.LabelOSStable] != "" && p.NodeSelector[corev1.LabelOSStable] != string(corev1.Linux)) {
@@ -197,11 +206,7 @@ if [[ "$1" == ready ]]; then mountpoint -q /doris-helper/cgroup/query; fi
 }
 
 func findHelper(pod *corev1.PodSpec) *corev1.Container {
-	i := slices.IndexFunc(pod.InitContainers, func(c corev1.Container) bool { return c.Name == helperName })
-	if i == -1 {
-		return nil
-	}
-	return &pod.InitContainers[i]
+	return findInit(pod, helperName)
 }
 
 // AdmitHelper checks a new or changed CPU helper before its rollout. The
@@ -251,7 +256,12 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, owner client.Obj
 		if old != nil && old.UID != "" && apierrors.IsForbidden(err) && strings.Contains(err.Error(), "exceeded quota:") {
 			return true, nil
 		}
-		err = fmt.Errorf("HelperAdmissionBlocked for %s: %w", st.Name, withoutGeneratedName(err))
+		requirement := ""
+		if apierrors.IsInvalid(err) {
+			// Earlier API servers reject the restart policy or the probes.
+			requirement = "; " + HelperRequirement
+		}
+		err = fmt.Errorf("HelperAdmissionBlocked for %s: %w%s", st.Name, withoutGeneratedName(err), requirement)
 		if rejectedByAPI(err) {
 			return false, condition.Block(condition.ReasonWorkloadGroupHelperBlocked, err)
 		}
@@ -263,7 +273,7 @@ func CheckHelperAdmission(ctx context.Context, c client.Client, owner client.Obj
 	}
 	admitted := findHelper(&pod.Spec)
 	if admitted == nil || ptr.Deref(admitted.RestartPolicy, "") != corev1.ContainerRestartPolicyAlways {
-		return blocked("HelperPlatformUnsupported for %s: the API server removed restartable init sidecars; check SidecarContainers support", st.Name)
+		return blocked("HelperPlatformUnsupported for %s: the API server removed restartable init sidecars; %s", st.Name, HelperRequirement)
 	}
 	if admitted.SecurityContext == nil || !ptr.Deref(admitted.SecurityContext.Privileged, false) ||
 		pod.Spec.HostPID || !ptr.Deref(pod.Spec.ShareProcessNamespace, false) ||

@@ -114,10 +114,12 @@ data reads and writes, and background cleanup.
   restartable sidecars, lifecycle hooks, probes, block devices and mount propagation
   are unsupported. Set a compatible user and group for the image and shared files.
   Kubernetes Pod security settings and admission rules still apply.
-- The existing `systemInitialization` retains its behavior. Custom initializers
-  follow the built-in steps, including any runtime configuration or workload
-  group setup. Include CPU and memory requests and limits when required by
-  quotas or the Pod's QoS class.
+- `systemInitialization` still runs its command as a privileged init container.
+  Without `initImage` it uses the component image. Components of an earlier release
+  [move to it with their next image change](../non-root-k8s-preflight.md#choose-how-to-prepare-be-nodes).
+- Custom initializers follow the built-in steps, including any runtime
+  configuration or workload group setup. Include CPU and memory requests and
+  limits when required by quotas or the Pod's QoS class.
 - A change to the Pod template can roll Pods. Invalid declarations are rejected
   by the validation webhook when enabled or reported through the cluster's
   `InvalidConfiguration` condition reason during rendering. Check Pod events

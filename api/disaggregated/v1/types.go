@@ -148,7 +148,7 @@ type ComputeGroup struct {
 	// EnableWorkloadGroup enables Workload Group CPU control for this compute group.
 	// Default value is 'false'. A root compute container runs in privileged mode. A non-root
 	// compute container stays unprivileged, and the Operator adds the privileged
-	// doris-cgroup-helper sidecar. The helper requires restartable init sidecars, Linux
+	// doris-cgroup-helper sidecar. The helper requires Kubernetes 1.29 or later, and Linux
 	// cgroup v2, the CPU controller and a containerd systemd scope on the node.
 	// Please confirm whether the host machine and k8s cluster allow the privileged container.
 	// Doris workloadgroup reference document: https://doris.apache.org/docs/admin-manual/resource-admin/workload-group
@@ -158,6 +158,8 @@ type ComputeGroup struct {
 
 	// SystemInitMode chooses a privileged Operator init or administrator-prepared nodes.
 	// Both explicit modes keep the BE startup checks enabled.
+	// When omitted, a new non-root component uses prepared nodes, a root component uses the
+	// Operator init, and an existing component keeps the Operator init that it has.
 	// +kubebuilder:validation:Enum=Operator;NodePrepared
 	// +optional
 	SystemInitMode *string `json:"systemInitMode,omitempty"`
@@ -310,7 +312,9 @@ type CommonSpec struct {
 }
 
 type SystemInitialization struct {
-	// Image for system initialization. Defaults to the component image.
+	// Image for system initialization. Defaults to the component image. A component created
+	// by an earlier Operator release switches to that default with its next image change.
+	// "selectdb/alpine:latest" means the default too, because earlier releases wrote it here.
 	InitImage string `json:"initImage,omitempty"`
 
 	// Entrypoint array. Not executed within a shell.

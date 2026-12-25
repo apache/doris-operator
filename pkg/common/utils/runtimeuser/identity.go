@@ -37,6 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	operatorresource "github.com/apache/doris-operator/pkg/common/utils/resource"
 )
 
 type identity struct {
@@ -282,17 +283,6 @@ func probeStuck(err error) bool {
 	return false
 }
 
-// imageRepository removes the tag and digest from an image reference.
-func imageRepository(image string) string {
-	if i := strings.Index(image, "@"); i >= 0 {
-		image = image[:i]
-	}
-	if colon := strings.LastIndex(image, ":"); colon > strings.LastIndex(image, "/") {
-		image = image[:colon]
-	}
-	return image
-}
-
 // imageDigest returns the "sha256:..." part of a pullable image reference.
 // A node can report the same content under another name: another registry
 // alias, or a local name that "ctr images import --digests" and "kind load"
@@ -312,7 +302,7 @@ func imageDigest(id string) string {
 // the probe's node knows.
 func pinnedImage(requested, imageID string) string {
 	digest := imageDigest(imageID)
-	repository := imageRepository(requested)
+	repository := operatorresource.ImageRepository(requested)
 	if digest == "" || repository == "" {
 		return ""
 	}
@@ -368,7 +358,7 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 		// No Pod runs, for example at zero replicas, or none can start.
 		return "", condition.Block(condition.ReasonImageIdentityBlocked, err)
 	}
-	repository := imageRepository(main.Image)
+	repository := operatorresource.ImageRepository(main.Image)
 	if repository == "" {
 		return "", blocked("no pullable image digest observed for %s", main.Image)
 	}

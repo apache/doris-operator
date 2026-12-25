@@ -33,7 +33,8 @@ For Helm, render the final manifests with the installation values first and pass
 
 - `systemInitMode: Operator` uses a privileged `default-init` with UID and GID 0. It raises low `vm.max_map_count` values and disables active swap that it can reach. BE still checks node settings and its own file-descriptor limit.
 - `systemInitMode: NodePrepared` uses nodes configured by the administrator and keeps BE's startup checks enabled. For all eligible nodes, set `vm.max_map_count` to at least 2000000, disable swap and give the BE container a numeric soft file-descriptor limit of at least 60000 for the 4.1.5 startup script.
-- Omitting `systemInitMode` selects `NodePrepared` when the main container resolves to a non-root identity: a nonzero UID from the security context or the image, or `runAsNonRoot: true`. Root identities keep the legacy default init. An existing StatefulSet that the Operator adopts keeps its current init until its image, identity, or startup settings change. When the image supplies the UID, run Preflight with `--probe` so it can resolve the identity.
+- Omitting `systemInitMode` selects `NodePrepared` for a new component when the main container resolves to a non-root identity: a nonzero UID from the security context or the image, or `runAsNonRoot: true`. Root identities use `default-init`. When the image supplies the UID, run Preflight with `--probe` so it can resolve the identity.
+- An existing component that has `default-init` keeps it while `systemInitMode` is omitted, also when you move it from a root to a non-root image. Its nodes can depend on this privileged step, and the Operator sees only the current settings of a node, not whether they survive a reboot. When a component moves to a non-root identity and keeps the step, the Operator records a `DefaultInitKept` Warning event. To remove the step, make `vm.max_map_count` and the disabled swap permanent on every node, for example in `/etc/sysctl.d` and `/etc/fstab`, and set `systemInitMode: NodePrepared`. Set it together with the new image to restart the Pods only once. `--probe` also reads only the current values, so a node that `default-init` has prepared passes. Check the files on the node.
 - Omitting `systemInitMode` and setting `skipDefaultSystemInit: true` retains the historical behavior. The Operator removes `default-init` and injects `SKIP_CHECK_ULIMIT=true`. The legacy flag conflicts with either explicit mode. Because the BE then starts without checking `vm.max_map_count`, swap or its file-descriptor limit, `--probe` reports a node below these values as ADVICE instead of BLOCKED. The BE can still fail or slow down under load on such a node.
 - `default-init` prints the values it finds and the changes it makes. When it cannot raise `vm.max_map_count` or turn swap off from the container, it fails with a message that names the setting to prepare on the node, and the end of its log stays in the Pod status as the termination message.
 - A custom `systemInitialization` keeps running its command in a privileged init container named `init`. That container has no identity of its own: it runs as the Pod's user, or as the user of its image when the Pod sets none. With a non-root image the command therefore runs as a non-root user, and commands that need root, such as `sysctl`, fail or are ignored. When the Pod runs as a non-root user, the Operator records a `SystemInitializationNonRoot` Warning event and Preflight reports ADVICE. Neither notices when only the main container is set to root through `containerSecurityContext` and the image's user is not root. Use `systemInitMode` for `vm.max_map_count` and swap, and prepare other node settings in advance.
@@ -42,21 +43,32 @@ For Helm, render the final manifests with the installation values first and pass
 `systemInitialization` commands now default to the component image, including
 private registries and digests. Integrated clusters inherit the component pull
 policy. Disaggregated clusters keep `IfNotPresent`. An explicit `initImage`
-applies to both steps with `IfNotPresent`, even if it matches the old Alpine
-default. Extra `initContainers` keep their own images. An empty
-`systemInitialization: {}` does not start the component server as an init.
+applies to both steps with `IfNotPresent`. Extra `initContainers` keep their
+own images.
 
-Before upgrading, compare the live StatefulSet images to the CR. Older BE and
-compute group controllers could replace an explicit `selectdb/alpine:latest`
-with the BE image. Remove that override to continue using the BE image. For
-commands that rely on Alpine tools, paths or its default user, select a
-compatible, pinned `initImage` explicitly. Supply a command when inheriting the
-component image to avoid passing custom arguments to the server entrypoint.
-Check that the image is available on every node and provides the required tools
-and privileges. A changed Pod template may cause a rolling restart. A failing
-init blocks startup until you fix the command or restore a compatible image.
+An existing component moves to this default with its next image change, so the
+Operator upgrade does not restart its Pods. Until then it runs the image that
+the earlier release chose: `selectdb/alpine:latest`, or the BE image on BE and
+compute groups since 25.5.3. A command that relies on Alpine tools such as
+`apk`, on its paths or on its default user can fail after the move. Name a
+compatible, pinned `initImage` for it before you change the component image.
+The Operator records an `InitImageChangePending` Warning event for a command
+that still runs in the old default, and Preflight reports it. Setting or
+removing `initImage` takes effect at once and restarts the Pods.
 
-Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. `enableWorkloadGroup` on BE, CN, or a compute group requests Workload Group CPU control, and the resolved identity selects how the Operator provides it. A root main container runs privileged, as in earlier releases. A non-root main container stays unprivileged, and the Operator adds the privileged `doris-cgroup-helper` sidecar. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
+`initImage: selectdb/alpine:latest` means the default on the BE of an integrated
+cluster and on all components of a disaggregated cluster. Earlier releases ran
+the BE image in spite of it, or wrote it into the custom resource themselves.
+Write `docker.io/selectdb/alpine:latest` to run a command there in that image.
+
+A `systemInitialization` without a command does not start the component server
+as an init. An empty block has no effect, and an `initImage` from the repository
+of the component image only sets the image of `default-init`. An image from
+another repository runs its own entrypoint. Check that the image is available on
+every node and provides the required tools and privileges. A failing init blocks
+startup until you fix the command or restore a compatible image.
+
+Configure `securityContext` and `containerSecurityContext` on the Doris main containers. Set the Pod's `fsGroup` to match the Doris group on storage that supports it. `enableWorkloadGroup` on BE, CN, or a compute group requests Workload Group CPU control, and the resolved identity selects how the Operator provides it. A root main container runs privileged, as in earlier releases. A non-root main container stays unprivileged, and the Operator adds the privileged `doris-cgroup-helper` sidecar, which needs Kubernetes 1.29 or later. See [Non-root images, privileged CPU helper, and existing volumes](non-root-runtime.md) for the helper requirements and PVC permission migration.
 
 The integrated chart exposes these settings under `feSpec`, `beSpec`, and
 `cnSpec`. The disaggregated chart uses `msSpec`, `feSpec`, and

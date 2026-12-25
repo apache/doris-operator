@@ -334,7 +334,7 @@ func TestRuntimeConfigStoreMountIsNotAMountChange(t *testing.T) {
 			return PrepareBackend(ctx, c, owner, st, BackendPolicy{}, nil)
 		},
 		"component": func(owner *dorisv1.DorisCluster, c client.Client, st *appsv1.StatefulSet) error {
-			return Prepare(ctx, c, owner, st, nil)
+			return Prepare(ctx, c, nil, owner, st, nil, nil)
 		},
 	}
 	for name, prepare := range prepare {

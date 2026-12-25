@@ -194,7 +194,7 @@ computeSpec:
     # limits: {cpu: 500m, memory: 128Mi}
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
   # Workload Group CPU control. A root compute group runs privileged. A non-root group
-  # gets the privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
+  # gets the privileged doris-cgroup-helper sidecar, which needs Kubernetes 1.29 or later, cgroup v2 and containerd.
   # enableWorkloadGroup: true
   env: []
   replicas: 2

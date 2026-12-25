@@ -54,9 +54,14 @@ type templateClient struct {
 	manifests      map[client.ObjectKey]*corev1.ConfigMap
 	migrations     map[client.ObjectKey]*corev1.ConfigMap
 	source, target *runtimeuser.IdentityEvidence
+	reminders      []string
 }
 
-var _ runtimeuser.ImageIdentityReader = (*templateClient)(nil)
+var (
+	_ runtimeuser.ImageIdentityReader = (*templateClient)(nil)
+	_ runtimeuser.IdentityObserver    = (*templateClient)(nil)
+	_ runtimeuser.ReminderObserver    = (*templateClient)(nil)
+)
 
 func (c *templateClient) Get(ctx context.Context, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 	if cm, ok := obj.(*corev1.ConfigMap); ok {
@@ -139,6 +144,10 @@ func (*templateClient) DeleteAllOf(context.Context, client.Object, ...client.Del
 
 func (c *templateClient) ObserveIdentities(source, target *runtimeuser.IdentityEvidence) {
 	c.source, c.target = source, target
+}
+
+func (c *templateClient) ObserveReminder(message string) {
+	c.reminders = append(c.reminders, message)
 }
 
 func (*templateClient) Status() client.SubResourceWriter {

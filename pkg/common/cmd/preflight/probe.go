@@ -28,6 +28,7 @@ import (
 	"time"
 
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -60,10 +61,14 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 		if c.previous != nil && exceededQuota(admitted) {
 			r.add(pending, check, "representative Pod would exceed quota alongside the existing Pods (%s); assess actual rollout capacity", apiReason(admitted))
 		} else {
-			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)", apiReason(admitted))
+			requirement := ""
+			if hasHelper(c.template.Spec) && apierrors.IsInvalid(admitted) {
+				requirement = "; " + runtimeuser.HelperRequirement
+			}
+			r.add(blocked, check, "API dry-run using the CLI identity failed (%s)%s", apiReason(admitted), requirement)
 		}
 	} else if hasHelper(c.template.Spec) && !hasHelper(selected.Spec) {
-		r.add(blocked, check, "API admission removed restartable init sidecars required by the Workload Group helper")
+		r.add(blocked, check, "API admission removed restartable init sidecars; %s", runtimeuser.HelperRequirement)
 	} else {
 		r.add(passed, check, "API server accepted the representative Pod using the CLI identity")
 	}
@@ -78,10 +83,14 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 	privilegedMain := mainSecurity != nil && ptr.Deref(mainSecurity.Privileged, false)
 	nonRoot := uid != nil && *uid != 0
 	if nonRoot && privilegedMain {
-		r.add(blocked, c.name, "set containerSecurityContext.privileged: false for the non-root main container; enableWorkloadGroup provides CPU control through the helper")
+		// The Operator renders this only when it keeps an existing template.
+		r.add(advice, c.name, "the non-root main container of an earlier Operator release stays privileged until its image changes; later templates do not allow containerSecurityContext.privileged: true for it")
+	}
+	for _, reminder := range c.reminders {
+		r.add(advice, c.name+" reminder", "%s", reminder)
 	}
 	if hasHelper(c.template.Spec) {
-		r.add(advice, c.name+" Workload Group", "enableWorkloadGroup on this non-root component adds the privileged doris-cgroup-helper sidecar; each eligible node needs restartable init sidecars, Linux cgroup v2, the CPU controller and a containerd systemd scope")
+		r.add(advice, c.name+" Workload Group", "enableWorkloadGroup on this non-root component adds the privileged doris-cgroup-helper sidecar; it needs Kubernetes 1.29 or later, and Linux cgroup v2, the CPU controller and a containerd systemd scope on each eligible node")
 	}
 
 	automatic := c.systemInit.Mode == resource.SystemInitOperator
@@ -133,7 +142,7 @@ func (r *report) checkComponent(ctx context.Context, probes probeRunner, c compo
 			r.add(pending, c.name+" external volume", "verify the target user can access existing claim %s", volume.PersistentVolumeClaim.ClaimName)
 		}
 	}
-	if !live || (nonRoot && privilegedMain) || c.template.Spec.Containers[0].Image == "" {
+	if !live || c.template.Spec.Containers[0].Image == "" {
 		return
 	}
 	// The live probes of a component are independent of each other.
@@ -358,7 +367,7 @@ func (r *report) checkHelperNode(check string, node corev1.Node, cgroup string) 
 	case info.ContainerRuntimeVersion != "" && !strings.HasPrefix(info.ContainerRuntimeVersion, "containerd://"):
 		r.add(blocked, check, "the Workload Group helper requires a containerd systemd scope")
 	case err == nil && version.LessThan(k8sversion.MustParseSemantic("1.29.0")):
-		r.add(blocked, check, "kubelet version predates supported restartable init sidecars")
+		r.add(blocked, check, "the node runs kubelet %s; %s", info.KubeletVersion, runtimeuser.HelperRequirement)
 	case cgroup == "v1":
 		r.add(blocked, check, "the node does not use Linux cgroup v2, which the Workload Group helper requires")
 	case cgroup == "v2":

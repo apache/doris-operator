@@ -235,7 +235,8 @@ func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc
 		return nil, err
 	}
 	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
-	if err := runtimeuser.Prepare(ctx, dms.K8sclient, ddc, st, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
+	init := resource.DisaggregatedSystemInitialization(&ddc.Spec.MetaService.CommonSpec)
+	if err := runtimeuser.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, init, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
 	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {

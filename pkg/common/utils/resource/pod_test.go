@@ -721,13 +721,17 @@ func TestBETerminationRejectsInvalidSeconds(t *testing.T) {
 
 func TestSystemInitUsesComponentImage(t *testing.T) {
 	const component = "offline.example/doris@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
-	for _, override := range []string{"", "registry.example/init:1", "selectdb/alpine:latest"} {
-		want := override
-		if want == "" {
-			want = component
-		}
-		check := func(pod corev1.PodTemplateSpec, builtIn bool, policy corev1.PullPolicy) {
+	for _, override := range []string{"", "registry.example/init:1", LegacyInitImage, "docker.io/" + LegacyInitImage} {
+		// Earlier Operators did not run LegacyInitImage where replaced is true,
+		// or wrote it into the custom resource themselves.
+		check := func(pod corev1.PodTemplateSpec, builtIn, replaced bool, policy corev1.PullPolicy) {
 			t.Helper()
+			want := override
+			if override == "" || (replaced && override == LegacyInitImage) {
+				want = component
+			} else {
+				policy = corev1.PullIfNotPresent
+			}
 			inits := pod.Spec.InitContainers
 			wantCount := 1
 			if builtIn {
@@ -751,18 +755,14 @@ func TestSystemInitUsesComponentImage(t *testing.T) {
 			spec := getBaseSpecFromCluster(cluster, ct)
 			spec.Image, spec.ImagePullPolicy = component, corev1.PullNever
 			spec.SystemInitialization = &v1.SystemInitialization{InitImage: override, Command: []string{"true"}}
-			policy := corev1.PullNever
-			if override != "" {
-				policy = corev1.PullIfNotPresent
-			}
-			check(NewPodTemplateSpec(cluster, nil, ct), ct == v1.Component_BE || ct == v1.Component_CN, policy)
+			check(NewPodTemplateSpec(cluster, nil, ct), ct == v1.Component_BE || ct == v1.Component_CN, ct == v1.Component_BE, corev1.PullNever)
 			if spec.SystemInitialization.InitImage != override {
 				t.Fatal("mutated cluster spec")
 			}
 		}
 		for _, ct := range []dv1.DisaggregatedComponentType{dv1.DisaggregatedBE, dv1.DisaggregatedMS, dv1.DisaggregatedFE} {
 			spec := &dv1.CommonSpec{Image: component, SystemInitialization: &dv1.SystemInitialization{InitImage: override, Command: []string{"true"}}}
-			check(NewPodTemplateSpecWithCommonSpec(false, spec, ct), ct == dv1.DisaggregatedBE, corev1.PullIfNotPresent)
+			check(NewPodTemplateSpecWithCommonSpec(false, spec, ct), ct == dv1.DisaggregatedBE, true, corev1.PullIfNotPresent)
 			if spec.SystemInitialization.InitImage != override {
 				t.Fatal("mutated disaggregated spec")
 			}
@@ -771,6 +771,33 @@ func TestSystemInitUsesComponentImage(t *testing.T) {
 	pod := NewPodTemplateSpecWithCommonSpec(true, &dv1.CommonSpec{Image: component, SystemInitialization: &dv1.SystemInitialization{}}, dv1.DisaggregatedBE)
 	if len(pod.Spec.InitContainers) != 0 {
 		t.Fatal("empty initialization must not launch the server image")
+	}
+}
+
+// Without a command an init container runs the entrypoint of its image. That
+// is useful in a tool image, but starts the server in a Doris image, which a
+// user names to replace the image of default-init. An upgrade changes the tag
+// of the component image only.
+func TestInitImageWithoutCommand(t *testing.T) {
+	const component = "registry.example:5000/doris:be-4.1.7"
+	for _, tc := range []struct {
+		image string
+		runs  bool
+	}{
+		{component, false},
+		{"registry.example:5000/doris:be-4.1.6", false},
+		{"registry.example:5000/doris@sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", false},
+		{"registry.example:5000/tools:1", true},
+		{"registry.example:5000/doris-tools", true},
+	} {
+		spec := &dv1.CommonSpec{Image: component, SystemInitialization: &dv1.SystemInitialization{InitImage: tc.image}}
+		inits := NewPodTemplateSpecWithCommonSpec(false, spec, dv1.DisaggregatedBE).Spec.InitContainers
+		if inits[0].Name != DefaultSystemInitContainerName || inits[0].Image != tc.image {
+			t.Errorf("%s: default-init runs %s", tc.image, inits[0].Image)
+		}
+		if runs := len(inits) == 2 && inits[1].Name == SystemInitContainerName && inits[1].Image == tc.image; runs != tc.runs {
+			t.Errorf("%s: runs its entrypoint=%t, want %t", tc.image, runs, tc.runs)
+		}
 	}
 }
 
