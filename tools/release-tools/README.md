@@ -41,6 +41,18 @@ The checked-out branch and any uncommitted changes stay out of the build.
 Use a final numeric tag such as `26.0.1`. Older tags retain their original
 Dockerfiles and chart metadata.
 
+Set the version in these files **before you create the tag**. Users install from
+the tag, and an older image may not know the arguments in the manifests.
+
+- `config/operator/operator.yaml`, `config/operator/disaggregated-operator.yaml`
+  and `config/operator/operator-sign-ns.yaml`: the Operator image.
+- `helm-charts/doris-operator/values.yaml`: `dorisOperator.image.tag`.
+- `README.md` at the root: the version in the installation steps.
+
+Steps 02 and 05 stop if a manifest or the chart in the tag names another image.
+After the release, set the manifests and the chart on `master` to the next
+version, so that they never combine new arguments with a published image.
+
 Edit `release.env` before each release. In particular, verify:
 
 - `VERSION`, `TAG`, `GIT_REMOTE`, and all derived artifact/SVN paths.
@@ -191,14 +203,13 @@ can overwrite a published tag. Use the preview to verify the source commit.
 ```bash
 # Set TAG to the approved release tag in your shell.
 ./05-publish-images.sh "$TAG"                # Preview only
-./05-publish-images.sh "$TAG" --push         # Confirm and publish versioned images
+./05-publish-images.sh "$TAG" --push         # Confirm and publish
 ```
 
-For a release that should also advance both moving tags, use
-`./05-publish-images.sh "$TAG" --push --latest` **instead of** the second command.
-The versioned tags are `apache/doris:operator-<tag>` and `apache/doris:debug-<tag>`.
-The optional moving tags are `operator-latest` and `debug-latest`. The shared
-`apache/doris:latest` tag is never used. The script runs the builds sequentially.
+The script publishes only `apache/doris:operator-<tag>` and `apache/doris:debug-<tag>`.
+**Never move `operator-latest`.** It stays on 26.0.1. The manifests and charts up to
+26.0.1 use it and pull it on every start, so a newer Operator there would run with
+their old CRDs and permissions. The script runs the builds sequentially.
 If the second build fails, inspect the registry before retrying. Check each
 manifest with `docker buildx imagetools inspect` and record its digest.
 Describe the images as convenience builds and link to the approved source

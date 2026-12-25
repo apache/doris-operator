@@ -41,6 +41,7 @@ for text in \
   '--verify-tag' \
   'The whole run is idempotent' \
   'apache/doris:operator-' \
+  'Never move `operator-latest`' \
   'Subject:' \
   'refuses to overwrite' \
   'does not inspect, compare, promote, move, or delete anything under dev SVN' \

@@ -28,7 +28,9 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/util/version"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/discovery"
 	"k8s.io/client-go/metadata"
 )
 
@@ -48,6 +50,25 @@ func clusterControllers(disaggregated bool) []clusterController {
 		})
 	}
 	return controllers
+}
+
+// The first Kubernetes release with autoscaling/v2, which the controllers watch. Older releases
+// also reject the validation rules in the CRDs. Keep kubeVersion in the Helm charts the same.
+var minKubernetesVersion = version.MustParseGeneric("1.23")
+
+// Without this check, the controllers wait two minutes for an API that never appears. The Pod is
+// ready in the meantime, so a rolling upgrade would remove the previous Operator.
+func checkKubernetesVersion(client discovery.ServerVersionInterface) error {
+	server, err := client.ServerVersion()
+	if err != nil {
+		// waitForClusterAPI retries and reports an API server that is not available.
+		setupLog.Info("cannot read the Kubernetes version", "error", err.Error())
+		return nil
+	}
+	if current, err := version.ParseGeneric(server.GitVersion); err == nil && current.LessThan(minKubernetesVersion) {
+		return fmt.Errorf("Kubernetes %s is not supported, this Operator needs Kubernetes %s or later", server.GitVersion, minKubernetesVersion)
+	}
+	return nil
 }
 
 // Probe the same namespaced or cluster-wide APIs as the informers. This needs

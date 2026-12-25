@@ -22,6 +22,8 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -30,11 +32,90 @@ import (
 
 	"github.com/apache/doris-operator/cmd/operator/conf"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/apimachinery/pkg/version"
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/tools/clientcmd"
+	clientcmdapi "k8s.io/client-go/tools/clientcmd/api"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
 )
+
+const runMain = "DORIS_OPERATOR_TEST_RUN_MAIN"
+
+// Lets a test start the real operator in a child process and observe how it exits.
+func TestMain(m *testing.M) {
+	if os.Getenv(runMain) != "" {
+		main()
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// The operator has to give up before it serves the readiness probe. A rolling upgrade
+// then keeps the previous operator, which still manages the clusters.
+func TestOperatorRefusesOldKubernetes(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/version" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"major":"1","minor":"22+","gitVersion":"v1.22.17-eks-1"}`))
+	}))
+	defer server.Close()
+	kubeconfig := filepath.Join(t.TempDir(), "kubeconfig")
+	config := clientcmdapi.NewConfig()
+	config.Clusters["test"] = &clientcmdapi.Cluster{Server: server.URL}
+	config.Contexts["test"] = &clientcmdapi.Context{Cluster: "test"}
+	config.CurrentContext = "test"
+	if err := clientcmd.WriteToFile(*config, kubeconfig); err != nil {
+		t.Fatal(err)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, os.Args[0], "--kubeconfig", kubeconfig, "--metrics-bind-address=0", "--health-probe-bind-address=0")
+	cmd.Env = append(os.Environ(), runMain+"=1")
+	out, err := cmd.CombinedOutput()
+	var exit *exec.ExitError
+	if !errors.As(err, &exit) || exit.ExitCode() != 1 {
+		t.Fatalf("want exit code 1, got %v:\n%s", err, out)
+	}
+	for _, want := range []string{"v1.22.17-eks-1", "1.23 or later"} {
+		if !strings.Contains(string(out), want) {
+			t.Errorf("the log should mention %q:\n%s", want, out)
+		}
+	}
+}
+
+func TestCheckKubernetesVersion(t *testing.T) {
+	for _, tc := range []struct {
+		server    kubernetesVersion
+		supported bool
+	}{
+		{kubernetesVersion{version: "v1.19.16"}, false},
+		{kubernetesVersion{version: "v1.22.17-eks-1"}, false},
+		{kubernetesVersion{version: "v1.23.0"}, true},
+		{kubernetesVersion{version: "v1.23.17+k3s1"}, true},
+		{kubernetesVersion{version: "v1.35.8"}, true},
+		{kubernetesVersion{version: "unknown"}, true},
+		{kubernetesVersion{err: errors.New("no permission")}, true},
+	} {
+		if err := checkKubernetesVersion(tc.server); (err == nil) != tc.supported {
+			t.Errorf("%+v: supported should be %t, got %v", tc.server, tc.supported, err)
+		}
+	}
+}
+
+type kubernetesVersion struct {
+	version string
+	err     error
+}
+
+func (v kubernetesVersion) ServerVersion() (*version.Info, error) {
+	return &version.Info{GitVersion: v.version}, v.err
+}
 
 func TestPrintReleaseVersion(t *testing.T) {
 	var out strings.Builder

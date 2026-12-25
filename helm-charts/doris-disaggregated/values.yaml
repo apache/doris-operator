@@ -185,7 +185,9 @@ computeSpec:
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
-  skipDefaultSystemInit: false
+  # This switch and enableWorkloadGroup are off when omitted. Do not write false here. Helm 3 would
+  # then replace the list of compute groups and delete a group that was added with kubectl.
+  # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
   # Optional resources for the built-in default-init container when it runs.
   defaultSystemInitResources: {}
     # requests: {cpu: 100m, memory: 64Mi}
@@ -193,7 +195,7 @@ computeSpec:
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the Compute identity.
   # Workload Group CPU control. A root compute group runs privileged. A non-root group
   # gets the privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
-  enableWorkloadGroup: false
+  # enableWorkloadGroup: true
   env: []
   replicas: 2
   image:

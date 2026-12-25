@@ -288,6 +288,7 @@ func TestStandaloneOperatorAccess(t *testing.T) {
 	for _, manifest := range []string{"operator.yaml", "disaggregated-operator.yaml", "operator-sign-ns.yaml"} {
 		t.Run(manifest, func(t *testing.T) {
 			run := setupInstaller(t)
+			run("kubectl", "apply", "--server-side", "-f", "config/crd/bases/crds.yaml")
 			run("kubectl", "apply", "-f", "config/operator/"+manifest)
 			const namespace = "doris"
 			account := run("kubectl", "get", "deployment", "doris-operator", "-n", namespace,
@@ -296,6 +297,11 @@ func TestStandaloneOperatorAccess(t *testing.T) {
 			run("kubectl", "auth", "can-i", "create", "statefulsets.apps", "-n", namespace, as)
 			run("kubectl", "auth", "can-i", "get", "secrets", "-n", namespace, as)
 			run("kubectl", "auth", "can-i", "update", "leases.coordination.k8s.io", "-n", namespace, as)
+			// The operator sets blockOwnerDeletion on objects owned by either kind of cluster. Where
+			// OwnerReferencesPermissionEnforcement is on, as on OpenShift, that needs this permission.
+			for _, owner := range []string{dorisClusterResource, disaggregatedClusterResource} {
+				run("kubectl", "auth", "can-i", "update", owner, "--subresource=finalizers", "-n", namespace, as)
+			}
 			checkRestrictedAccess(t, namespace, account)
 
 			volumes := run("kubectl", "get", "deployment", "doris-operator", "-n", namespace, "-o",

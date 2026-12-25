@@ -33,7 +33,8 @@ git init -q "$repo"
 git -C "$repo" config user.name "Release Test"
 git -C "$repo" config user.email "release-test@example.com"
 printf 'source\n' > "${repo}/source.txt"
-git -C "$repo" add source.txt
+copy_installation_files "$repo" operator-9.9.9
+git -C "$repo" add source.txt config helm-charts
 git -C "$repo" commit -q -m initial
 git -C "$repo" tag 9.9.9
 git init -q --bare "$remote"
@@ -258,5 +259,22 @@ if printf 'y\ny\n' | PATH="$test_path" "${tool_copy}/02-package-sign-upload.sh" 
 fi
 assert_file_not_contains "$FAKE_SVN_LOG" "checkout"
 assert_file_not_contains "$FAKE_SVN_LOG" "commit"
+
+# Every installation file must already name the released image in the tag.
+unset FAKE_EXISTING_URL
+: > "$FAKE_SVN_LOG"
+for file in config/operator/{operator,disaggregated-operator,operator-sign-ns}.yaml helm-charts/doris-operator/values.yaml; do
+  copy_installation_files "$repo" operator-9.9.9
+  sed "s/operator-9.9.9$/operator-9.9.8/" "${repo}/${file}" > "${tmp}/stale"
+  cp "${tmp}/stale" "${repo}/${file}"
+  git -C "$repo" commit -qam "stale ${file}"
+  git -C "$repo" tag -f 9.9.9 >/dev/null
+  git -C "$repo" push -qf "$remote" refs/tags/9.9.9
+  if printf 'y\ny\n' | PATH="$test_path" "${tool_copy}/02-package-sign-upload.sh" > "${tmp}/stale-output" 2>&1; then
+    fail "candidate workflow accepted an older image in ${file}"
+  fi
+  assert_file_contains "${tmp}/stale-output" "${file} in tag 9.9.9 must use apache/doris:operator-9.9.9"
+done
+[[ ! -s "$FAKE_SVN_LOG" ]] || fail "candidate workflow used SVN before checking the installation files"
 
 pass

@@ -39,3 +39,5 @@ version: {operatorVersion}
 # follow Semantic Versioning. They should reflect the version the application is using.
 # It is recommended to use it with quotes.
 appVersion: "3.4.0"
+
+kubeVersion: ">= 1.23.0-0"

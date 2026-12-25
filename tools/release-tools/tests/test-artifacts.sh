@@ -34,9 +34,13 @@ git -C "$repo" config user.name "Release Test"
 git -C "$repo" config user.email "release-test@example.com"
 printf 'tagged image\n' > "$repo/Dockerfile"
 printf 'tagged debug\n' > "$repo/Dockerfile_doris_debug"
-git -C "$repo" add helm-charts Dockerfile Dockerfile_doris_debug LICENSE NOTICE
+# Releases up to 26.0.1 install a moving tag.
+copy_installation_files "$repo" operator-latest
+git -C "$repo" add config helm-charts Dockerfile Dockerfile_doris_debug LICENSE NOTICE
 git -C "$repo" commit -qm initial
 git -C "$repo" tag -a 9.9.8 -m previous
+copy_installation_files "$repo" operator-9.9.9
+git -C "$repo" commit -qam pinned
 git -C "$repo" tag -a 9.9.9 -m current
 export DORIS_RELEASE_REMOTE="$tmp/remote.git"
 git init -q --bare "$DORIS_RELEASE_REMOTE"
@@ -67,11 +71,15 @@ assert_file_contains "$tmp/plan" 'apache/doris:debug-9.9.9'
 assert_file_not_contains "$tmp/plan" 'latest'
 if "$images" 9.9.9 --push <<< n >/dev/null 2>&1; then fail "ignored cancellation"; fi
 assert_not_exists "$DOCKER_LOG"
-"$images" 9.9.9 --push --latest <<< y >/dev/null
+if "$images" 9.9.9 --push --latest <<< y >/dev/null 2>&1; then fail "accepted a moving tag"; fi
+if "$images" 9.9.8 --push <<< y > "$tmp/moving" 2>&1; then fail "published a release that installs a moving tag"; fi
+assert_file_contains "$tmp/moving" 'must use apache/doris:operator-9.9.8'
+assert_not_exists "$DOCKER_LOG"
+"$images" 9.9.9 --push <<< y >/dev/null
 assert_file_contains "$DOCKER_LOG" "--build-arg VERSION=9.9.9 --build-arg COMMIT=$(git -C "$repo" rev-parse 'refs/tags/9.9.9^{commit}')"
-assert_file_contains "$DOCKER_LOG" 'linux/amd64,linux/arm64 --file Dockerfile --tag apache/doris:operator-9.9.9 --tag apache/doris:operator-latest --push'
-assert_file_contains "$DOCKER_LOG" 'Dockerfile_doris_debug --tag apache/doris:debug-9.9.9 --tag apache/doris:debug-latest --push'
-assert_file_not_contains "$DOCKER_LOG" 'apache/doris:latest'
+assert_file_contains "$DOCKER_LOG" 'linux/amd64,linux/arm64 --file Dockerfile --tag apache/doris:operator-9.9.9 --push'
+assert_file_contains "$DOCKER_LOG" 'Dockerfile_doris_debug --tag apache/doris:debug-9.9.9 --push'
+assert_file_not_contains "$DOCKER_LOG" 'latest'
 assert_file_not_contains "$DOCKER_LOG" 'selectdb'
 
 url=https://downloads.example.test/releases
@@ -89,8 +97,10 @@ for name in doris doris-operator doris-disaggregated doris-foundationdb; do
   assert_file_contains "$tmp/files" "$name/LICENSE"
   assert_file_contains "$tmp/files" "$name/NOTICE"
 done
-helm template test "$tmp/packages/doris-operator-9.9.9.tgz" > "$tmp/render"
-assert_file_contains "$tmp/render" 'image: apache/doris:operator-9.9.9'
+for v in previous/doris-operator-9.9.8 packages/doris-operator-9.9.9; do
+  helm template test "$tmp/$v.tgz" > "$tmp/render"
+  assert_file_contains "$tmp/render" "image: apache/doris:operator-${v##*-}"
+done
 for args in '--initial --merge missing' '--merge missing' ''; do
   # shellcheck disable=SC2086
   if "$charts" 9.9.9 --url "$url" $args >/dev/null 2>&1; then fail "accepted invalid arguments: $args"; fi

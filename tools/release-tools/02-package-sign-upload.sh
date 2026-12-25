@@ -30,6 +30,7 @@ export GPG_TTY="$(tty 2>/dev/null || true)"
 SIGNER="$(resolve_signing_key)"
 ok "signer: ${SIGNER}"
 verify_tag_consistency
+verify_pinned_manifests
 prepare_source_artifacts "$SIGNER"
 
 stage_and_commit_version_dir \

@@ -24,6 +24,8 @@ import (
 	"slices"
 	"testing"
 
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	admissionv1 "k8s.io/api/admissionregistration/v1"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -130,6 +132,26 @@ func checkOperatorRules(t *testing.T, rules []rbacv1.PolicyRule) {
 					}
 				}
 			}
+		}
+	}
+}
+
+// The operator sets blockOwnerDeletion on objects owned by either kind of cluster. Where
+// OwnerReferencesPermissionEnforcement is on, as on OpenShift, that needs this permission.
+func TestOperatorMayBlockOwnerDeletion(t *testing.T) {
+	var role rbacv1.ClusterRole
+	if err := yaml.UnmarshalStrict(renderTemplate(t, "doris-operator", "templates/clusterrole.yaml", ""), &role); err != nil {
+		t.Fatal(err)
+	}
+	for group, resource := range map[string]string{
+		dorisv1.GroupVersion.Group: "dorisclusters/finalizers",
+		dv1.GroupVersion.Group:     "dorisdisaggregatedclusters/finalizers",
+	} {
+		if !slices.ContainsFunc(role.Rules, func(rule rbacv1.PolicyRule) bool {
+			return slices.Contains(rule.APIGroups, group) && slices.Contains(rule.Resources, resource) &&
+				slices.Contains(rule.Verbs, "update")
+		}) {
+			t.Errorf("the operator may not update %s in %s", resource, group)
 		}
 	}
 }

@@ -275,6 +275,12 @@ rules:
   - apiGroups:
       - disaggregated.cluster.doris.com
     resources:
+      - dorisdisaggregatedclusters/finalizers
+    verbs:
+      - update
+  - apiGroups:
+      - disaggregated.cluster.doris.com
+    resources:
       - dorisdisaggregatedclusters/status
     verbs:
       - get
@@ -353,11 +359,11 @@ spec:
             - --leader-elect
             - --leader-election-id=e1370669.selectdb.com
             - -namespace=doris
-          image: apache/doris:operator-latest
-          # Always pulls the moving operator-latest tag again on every start. If you pin a release tag or a digest
-          # instead, use IfNotPresent, so a restarted operator can start from the image on the node while the
-          # registry is unreachable.
-          imagePullPolicy: Always
+          # The release that these manifests belong to. Another release may not know the arguments above or may
+          # need other permissions. IfNotPresent lets a restarted operator start from the image on the node while
+          # the registry is unreachable.
+          image: apache/doris:operator-27.0.0
+          imagePullPolicy: IfNotPresent
           name: dorisoperator
           securityContext:
             allowPrivilegeEscalation: false

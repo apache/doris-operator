@@ -273,7 +273,9 @@ beSpec:
   # volumePermissionMigration: {mode: VerifyOnly}
   securityContext: {}
   containerSecurityContext: {}
-  skipDefaultSystemInit: false
+  # This switch and enableWorkloadGroup are off when omitted. Do not write false here. Helm 3 would
+  # then overwrite a value that was set with kubectl.
+  # skipDefaultSystemInit: true  # Historical opt-out. Use only when systemInitMode is omitted.
   # Optional resources for the built-in default-init container when it runs.
   defaultSystemInitResources: {}
     # requests: {cpu: 100m, memory: 64Mi}
@@ -281,7 +283,7 @@ beSpec:
   # systemInitMode: NodePrepared  # Or Operator. Omit to select by the BE identity.
   # Workload Group CPU control. A root BE runs privileged. A non-root BE gets the
   # privileged doris-cgroup-helper sidecar, which needs cgroup v2 and containerd.
-  enableWorkloadGroup: false
+  # enableWorkloadGroup: true
   # annotations for be pods and service
   annotations: {}
   replicas: 3

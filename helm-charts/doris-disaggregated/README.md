@@ -8,6 +8,7 @@
     Doris storage-compute decoupled cluster use the FoundationDB as meta storage component, please prepare a foundationdb cluster before deploy doris storage-compute decoupled cluster. please refer the [foundationdb official doc site](https://apple.github.io/foundationdb/administration.html#starting-and-stopping) to deploy on machine, or you can use the [fdb-kubernetes-operator](https://github.com/FoundationDB/fdb-kubernetes-operator) to deploy on kubernetes. doris operator provide a sample [helm chart](https://artifacthub.io/packages/helm/doris/doris-foundationdb) that integrate the official fdb-kubernetes-operator chart to deploy foundationdb on kubernetes. 
 
 ## Install
+The chart needs Kubernetes 1.23 or later and Helm 3.11.3 or later.
 Use the Helm repository URL and chart version from the Apache Doris release
 instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
 `CHART_VERSION` to the published version.
