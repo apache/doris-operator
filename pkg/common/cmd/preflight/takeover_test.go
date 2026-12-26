@@ -93,9 +93,12 @@ func readTakeover(t *testing.T, file string) (*unstructured.Unstructured, *templ
 func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 	want := map[string][]string{
 		"dcr-colocated.json": nil,
+		"dcr-copies.json":    nil,
 		"dcr-default.json":   nil,
 		"dcr-diskless.json":  nil,
 		"dcr-dropped.json":   nil,
+		"dcr-elsewhere.json": nil,
+		"dcr-held.json":      nil,
 		"dcr-ownerless.json": nil,
 		"ddc-diskless.json":  nil,
 		"ddc-ownerless.json": nil,
@@ -104,6 +107,7 @@ func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 		"dcr-paused.json":    {"d-fe keeps an update that was halted", "d-be keeps an update that was halted", "d-cn keeps an update that was halted"},
 		"dcr-grace.json":     nil,
 		"dcr-removed.json":   nil,
+		"dcr-restart.json":   nil,
 		"dcr-shared.json":    nil,
 		"dcr-tls.json":       nil,
 		"ddc.json":           {"d-ms still runs its systemInitialization command", "d-limit keeps the template"},
@@ -117,8 +121,11 @@ func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, file := range files {
-		if filepath.Base(file) == "dcr-dropped.json" {
+		switch filepath.Base(file) {
+		case "dcr-dropped.json":
 			continue // Preflight needs a feSpec.
+		case "dcr-held.json":
+			continue // TestPreflightReportsMisplacedVolumes checks it.
 		}
 		for _, oldOperator := range []bool{true, false} {
 			cluster, api := readTakeover(t, file)
@@ -144,6 +151,53 @@ func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 			}
 			if !slices.EqualFunc(reminders, want[filepath.Base(file)], strings.HasPrefix) {
 				t.Errorf("%s: got reminders %q, want %q", file, reminders, want[filepath.Base(file)])
+			}
+		}
+	}
+}
+
+// The earlier Operator mounted these volumes where the first copy of the
+// configuration file says, while Doris reads the second one. The CN of dcr-held
+// has a copy in the conf directory, which both use.
+func TestPreflightReportsMisplacedVolumes(t *testing.T) {
+	samples := filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1")
+	raw, err := os.ReadFile(filepath.Join(samples, "dcr-copies.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Without this role, the CN stores tablets.
+	tablets := filepath.Join(t.TempDir(), "dcr-tablets.json")
+	if err := os.WriteFile(tablets, bytes.ReplaceAll(raw, []byte(`be_node_role = computation\n`), nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]map[string][]string{
+		filepath.Join(samples, "dcr-held.json"): {
+			"spec.feSpec": {"fe.conf", `"fe-other" (/opt/other)`, `"fe-conf" (/etc/doris)`, "/data/meta", "/old/meta", `remove "fe-other"`},
+			"spec.beSpec": {"be.conf", `"be-other" (/opt/other)`, `"be-conf" (/etc/doris)`, "/data/be", "/old/be", `remove "be-other"`},
+		},
+		tablets: {"spec.cnSpec": {"be.conf", `"cn-other" (/opt/other)`, `"cn-conf" (/etc/doris)`, "/data/cn", "/old/cn", `remove "cn-other"`}},
+	} {
+		cluster, api := readTakeover(t, file)
+		components, _, err := buildComponents(context.Background(), api, cluster)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range components {
+			var results report
+			results.checkComponents(context.Background(), probeRunner{api: api}, []component{c}, nil, nil, options{}, true, true, "the administrator")
+			var message string
+			for _, result := range results {
+				if result.Status == blocked {
+					message += result.Message
+				}
+			}
+			if (message != "") != (want[c.name] != nil) {
+				t.Errorf("%s, %s: blocked by %q, want %q", filepath.Base(file), c.name, message, want[c.name])
+			}
+			for _, text := range want[c.name] {
+				if !strings.Contains(message, text) {
+					t.Errorf("%s, %s: the report does not name %s: %s", filepath.Base(file), c.name, text, message)
+				}
 			}
 		}
 	}

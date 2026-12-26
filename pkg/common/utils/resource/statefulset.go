@@ -137,18 +137,13 @@ func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, compone
 
 // StatefulSetDeepEqual preserves compatible DCR pod templates across operator upgrades.
 func StatefulSetDeepEqual(new, old *appv1.StatefulSet, excludeReplicas bool) bool {
-	if StatefulsetDeepEqualWithKey(new, old, v1.ComponentResourceHash, excludeReplicas) {
-		return true
-	}
 	candidate := new.DeepCopy()
-	changed := preserveLegacyContainerDefaults(candidate, old)
 	// Check both exceptions together. Writes of other fields, such as replicas
 	// or the update strategy, can reuse the live pod template, while any other
 	// difference in the template keeps the desired one intact.
-	if !changed || !KeepsPodTemplate(candidate, old) {
-		return false
+	if preserveLegacyContainerDefaults(candidate, old) && KeepsPodTemplate(candidate, old) {
+		new.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
 	}
-	new.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
 	return StatefulsetDeepEqualWithKey(new, old, v1.ComponentResourceHash, excludeReplicas)
 }
 

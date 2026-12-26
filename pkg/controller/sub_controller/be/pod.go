@@ -23,6 +23,7 @@ import (
 	"strconv"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -30,12 +31,15 @@ import (
 func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_BE)
 	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
-		return corev1.PodTemplateSpec{}, err
+		return corev1.PodTemplateSpec{}, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.beSpec: %w", err))
 	}
 
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
-	beContainer := be.beContainer(dcr, config)
+	beContainer, err := be.beContainer(dcr, config)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	containers = append(containers, beContainer)
 
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.BeSpec.ContainerSecurityContext)
@@ -44,14 +48,18 @@ func (be *Controller) buildBEPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 	return podTemplateSpec, nil
 }
 
-func (be *Controller) beContainer(dcr *v1.DorisCluster, config map[string]interface{}) corev1.Container {
+func (be *Controller) beContainer(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.Container, error) {
 	c := resource.NewBaseMainContainer(dcr, config, v1.Component_BE)
 	addr, port := v1.GetConfigFEAddrForAccess(dcr, v1.Component_BE)
 	var feConfig map[string]interface{}
 	//if fe addr not config, we should use external service as addr and port get from fe config.
 	if addr == "" {
 		if dcr.Spec.FeSpec != nil {
-			feConfig, _ = be.GetConfig(context.Background(), &dcr.Spec.FeSpec.ConfigMapInfo, dcr.Namespace, v1.Component_FE)
+			var err error
+			feConfig, err = be.GetConfig(context.Background(), &dcr.Spec.FeSpec.BaseSpec, dcr.Namespace, v1.Component_FE)
+			if err != nil {
+				return corev1.Container{}, err
+			}
 		}
 
 		addr = v1.GenerateExternalServiceName(dcr, v1.Component_FE)
@@ -80,5 +88,5 @@ func (be *Controller) beContainer(dcr *v1.DorisCluster, config map[string]interf
 		})
 	}
 
-	return c
+	return c, nil
 }

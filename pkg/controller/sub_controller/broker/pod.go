@@ -26,26 +26,32 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-func (broker *Controller) buildBrokerPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) corev1.PodTemplateSpec {
+func (broker *Controller) buildBrokerPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_Broker)
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
-	bkContainer := broker.brokerContainer(dcr)
+	bkContainer, err := broker.brokerContainer(dcr, config)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	containers = append(containers, bkContainer)
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.BrokerSpec.ContainerSecurityContext)
 	podTemplateSpec.Spec.Containers = containers
-	return podTemplateSpec
+	return podTemplateSpec, nil
 }
 
-func (broker *Controller) brokerContainer(dcr *v1.DorisCluster) corev1.Container {
-	config, _ := broker.GetConfig(context.Background(), &dcr.Spec.BrokerSpec.ConfigMapInfo, dcr.Namespace, v1.Component_Broker)
+func (broker *Controller) brokerContainer(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.Container, error) {
 	c := resource.NewBaseMainContainer(dcr, config, v1.Component_Broker)
 	addr, port := v1.GetConfigFEAddrForAccess(dcr, v1.Component_Broker)
 	var feConfig map[string]interface{}
 	//if fe addr not config, we should use external service as addr and port get from fe config.
 	if addr == "" {
 		if dcr.Spec.FeSpec != nil {
-			feConfig, _ = broker.getFeConfig(context.Background(), &dcr.Spec.FeSpec.ConfigMapInfo, dcr.Namespace)
+			var err error
+			feConfig, err = broker.getFeConfig(context.Background(), &dcr.Spec.FeSpec.BaseSpec, dcr.Namespace)
+			if err != nil {
+				return corev1.Container{}, err
+			}
 		}
 
 		addr = v1.GenerateExternalServiceName(dcr, v1.Component_FE)
@@ -67,5 +73,5 @@ func (broker *Controller) brokerContainer(dcr *v1.DorisCluster) corev1.Container
 		Value: feQueryPort,
 	})
 
-	return c
+	return c, nil
 }

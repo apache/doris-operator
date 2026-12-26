@@ -136,8 +136,11 @@ func (r *report) renderFailure(check string, err error) {
 	var cleanup cleanupError
 	var shutdown *resource.BEShutdownSettingError
 	var conflict *dv1.ServiceNameConflict
+	var copies *resource.ConfigCopyError
 	classified, held := condition.From(err)
 	switch {
+	case errors.As(err, &copies):
+		r.add(blocked, check, "%s", copies)
 	case held && classified.Reason == "WaitSharedPVC":
 		r.add(pending, check, "create the referenced shared PVC in the cluster namespace")
 	case held && (classified.Reason == "SharedStorageMigrationRequired" || classified.Reason == "StorageMigrationRequired"):

@@ -25,6 +25,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 )
 
@@ -121,8 +122,35 @@ func TestLeftoverSettingsWaitOnlyWhereNewPodsDoHarm(t *testing.T) {
 			if kept := KeepsPodTemplate(desired, live); kept != tc.kept {
 				t.Errorf("kept a removed setting: %t, want %t", kept, tc.kept)
 			}
+			live.Spec.Template.Spec.NodeSelector = nil
+
+			// An earlier Operator can have used the ports of another configuration file.
+			useWebPort(&live.Spec.Template.Spec.Containers[0], 8140)
+			useWebPort(&desired.Spec.Template.Spec.Containers[0], 8040)
+			if kept := KeepsPodTemplate(desired, live); kept != tc.kept {
+				t.Errorf("kept the ports: %t, want %t", kept, tc.kept)
+			}
+			if !tc.kept {
+				return
+			}
+			RecordTemplate(desired, live, live)
+			if kept := KeptSettings(live); !slices.Equal(kept, []string{"spec.containers.ports", "spec.containers.readinessProbe", "spec.terminationGracePeriodSeconds"}) {
+				t.Errorf("recorded %q", kept)
+			}
+			if !KeepsPodTemplate(desired, live) {
+				t.Error("the recorded ports must not replace Pods")
+			}
+			useWebPort(&desired.Spec.Template.Spec.Containers[0], 8240)
+			if KeepsPodTemplate(desired, live) {
+				t.Error("missed the next change of the ports")
+			}
 		})
 	}
+}
+
+func useWebPort(container *corev1.Container, port int32) {
+	container.Ports = []corev1.ContainerPort{{Name: "webserver-port", ContainerPort: port}}
+	container.ReadinessProbe = &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: HEALTH_API_PATH, Port: intstr.FromInt32(port)}}}
 }
 
 func TestRolloutPaused(t *testing.T) {

@@ -19,9 +19,11 @@ package resource
 
 import (
 	"bytes"
+	"cmp"
 	"errors"
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -215,6 +217,67 @@ func GetMountConfigMapInfo(c dorisv1.ConfigMapInfo) (finalConfigMaps []dorisv1.M
 	return finalConfigMaps
 }
 
+// ConfigFile is a mounted ConfigMap with the configuration file of a component.
+type ConfigFile struct {
+	ConfigMap *corev1.ConfigMap
+	// Dir is the directory where the ConfigMap is mounted.
+	Dir   string
+	order int
+}
+
+// ConfigFiles returns the ConfigMaps of a component that contain its
+// configuration file, in the order of the cluster definition, which decided in
+// earlier releases. UsedConfigFile returns the one that Doris reads.
+func ConfigFiles(spec *dorisv1.BaseSpec, configMaps []*corev1.ConfigMap, component dorisv1.ComponentType) []ConfigFile {
+	source := config_env_path
+	for _, env := range spec.EnvVars {
+		if env.Name == config_env_name {
+			source = path.Clean(cmp.Or(env.Value, config_env_path))
+		}
+	}
+	var files []ConfigFile
+	for _, ref := range GetMountConfigMapInfo(spec.ConfigMapInfo) {
+		configMap := findConfigMap(configMaps, ref.ConfigMapName)
+		if configMap == nil {
+			continue
+		}
+		if _, ok := configMap.Data[getDefaultResolveKey(component)]; !ok {
+			continue
+		}
+		file := ConfigFile{ConfigMap: configMap, Dir: path.Clean(cmp.Or(ref.MountPath, config_env_path)), order: 2}
+		switch file.Dir {
+		case getDefaultDorisHome(component) + "/conf":
+			file.order = 0
+		case source:
+			file.order = 1
+		}
+		files = append(files, file)
+	}
+	return files
+}
+
+// UsedConfigFile returns the file that Doris reads, or nil if no ConfigMap has
+// one. The startup script of the images links the files of
+// CONFIGMAP_MOUNT_PATH, which is /etc/doris by default, into the conf
+// directory. It cannot replace those of a ConfigMap that is mounted on the conf
+// directory itself. An image with another startup script may read a file from
+// any other directory, so the first one counts if both have none.
+func UsedConfigFile(files []ConfigFile) *ConfigFile {
+	if len(files) == 0 {
+		return nil
+	}
+	used := slices.MinFunc(files, func(a, b ConfigFile) int { return cmp.Compare(a.order, b.order) })
+	return &used
+}
+
+func findConfigMap(configMaps []*corev1.ConfigMap, name string) *corev1.ConfigMap {
+	i := slices.IndexFunc(configMaps, func(cm *corev1.ConfigMap) bool { return cm != nil && cm.Name == name })
+	if i < 0 {
+		return nil
+	}
+	return configMaps[i]
+}
+
 // CoreConfigMapName is shared by the ConfigMap watch and the startup parser.
 func CoreConfigMapName(info dorisv1.ConfigMapInfo) string {
 	for _, ref := range GetMountConfigMapInfo(info) {
@@ -225,19 +288,25 @@ func CoreConfigMapName(info dorisv1.ConfigMapInfo) string {
 	return ""
 }
 
-// ResolveMountedConfigMaps prevents an auxiliary mount containing a copy of
-// fe.conf or be.conf from masking the watched file. With custom paths only,
-// retain the existing file search without opting into restart monitoring.
-func ResolveMountedConfigMaps(info dorisv1.ConfigMapInfo, cms []*corev1.ConfigMap, component dorisv1.ComponentType) (map[string]interface{}, error) {
-	if name := CoreConfigMapName(info); name != "" {
-		for _, cm := range cms {
-			if cm != nil && cm.Name == name {
-				return ResolveConfigMaps([]*corev1.ConfigMap{cm}, component)
-			}
-		}
-		return nil, fmt.Errorf("core ConfigMap %q not found", name)
+// ResolveMountedConfigMaps parses the configuration file that Doris reads.
+// Without one, Doris uses the file of its image, and the settings are empty. It
+// also returns the watched ConfigMap, unless Doris reads the file from another
+// one, which does not opt into restart monitoring.
+func ResolveMountedConfigMaps(spec *dorisv1.BaseSpec, configMaps []*corev1.ConfigMap, component dorisv1.ComponentType) (map[string]interface{}, *corev1.ConfigMap, error) {
+	name := CoreConfigMapName(spec.ConfigMapInfo)
+	watched := findConfigMap(configMaps, name)
+	if name != "" && watched == nil {
+		return nil, nil, fmt.Errorf("core ConfigMap %q not found", name)
 	}
-	return ResolveConfigMaps(cms, component)
+	used := UsedConfigFile(ConfigFiles(spec, configMaps, component))
+	if used == nil {
+		return map[string]interface{}{}, watched, nil
+	}
+	if used.ConfigMap != watched {
+		watched = nil
+	}
+	config, err := ResolveConfigMaps([]*corev1.ConfigMap{used.ConfigMap}, component)
+	return config, watched, err
 }
 
 func GetDorisCoreConfigMapNames(dcr *dorisv1.DorisCluster) map[dorisv1.ComponentType]string {

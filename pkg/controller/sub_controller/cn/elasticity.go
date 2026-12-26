@@ -111,7 +111,7 @@ func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, retiring boo
 		return nil, nil, errors.New("expected FE and CN specs")
 	}
 	live := New(p.Client, cn.K8srecorder)
-	config, err := live.GetConfig(ctx, &dcr.Spec.CnSpec.ConfigMapInfo, dcr.Namespace)
+	config, err := live.GetConfig(ctx, &dcr.Spec.CnSpec.BaseSpec, dcr.Namespace)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -122,7 +122,7 @@ func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, retiring boo
 	if err != nil {
 		return nil, nil, err
 	}
-	fe, err := live.getFeConfig(ctx, &dcr.Spec.FeSpec.ConfigMapInfo, dcr.Namespace)
+	fe, err := live.getFeConfig(ctx, &dcr.Spec.FeSpec.BaseSpec, dcr.Namespace)
 	if err != nil {
 		return nil, nil, err
 	}

@@ -71,6 +71,32 @@ func (d *SubDefaultController) CheckStorage(ctx context.Context, dc *v1.DorisClu
 	return nil
 }
 
+// CheckConfigCopies holds a component that has several copies of its
+// configuration file until the volumes are where Doris keeps the data.
+func (d *SubDefaultController) CheckConfigCopies(ctx context.Context, dc *v1.DorisCluster, spec *v1.BaseSpec, component v1.ComponentType, config map[string]interface{}) error {
+	refs := resource.GetMountConfigMapInfo(spec.ConfigMapInfo)
+	if len(refs) < 2 {
+		return nil
+	}
+	configMaps, err := k8s.GetConfigMaps(ctx, d.K8sclient, dc.Namespace, refs)
+	if err != nil {
+		return err
+	}
+	files := resource.ConfigFiles(spec, configMaps, component)
+	if len(files) < 2 {
+		return nil
+	}
+	var live apps.StatefulSet
+	key := client.ObjectKey{Namespace: dc.Namespace, Name: v1.GenerateComponentStatefulSetName(dc, component)}
+	if err := d.K8sclient.Get(ctx, key, &live); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	if err := k8s.ValidateResourceOwner(dc, &live); err != nil {
+		return err
+	}
+	return condition.Block("StorageMigrationRequired", resource.CheckConfigCopies(spec, files, config, component, &live))
+}
+
 func (d *SubDefaultController) warnShared(dc *v1.DorisCluster, msg string) {
 	if d.K8srecorder != nil {
 		d.K8srecorder.Event(dc, core.EventTypeWarning, string(CheckSharePVC), msg)

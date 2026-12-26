@@ -121,11 +121,14 @@ func TestTakeoverKeepsRunningPods(t *testing.T) {
 		name := strings.TrimSuffix(filepath.Base(file), ".json")
 		t.Run(release+"/"+name, func(t *testing.T) {
 			cluster := restoreCluster(t, api, file, name)
-			if name == "dcr-dropped" {
+			switch name {
+			case "dcr-dropped":
 				takeOverDroppedComponents(t, api, cluster.(*dorisv1.DorisCluster))
-				return
+			case "dcr-held":
+				takeOverHeldComponents(t, api, cluster.(*dorisv1.DorisCluster))
+			default:
+				takeOver(t, api, cluster, &writes)
 			}
-			takeOver(t, api, cluster, &writes)
 		})
 	}
 }
@@ -134,6 +137,7 @@ func TestTakeoverKeepsRunningPods(t *testing.T) {
 var takeoverReminders = map[string][]string{
 	"dcr-init":     {"InitImageChangePending d-cn", "InitImageChangePending d-fe"},
 	"dcr-nonroot":  {"WorkloadGroupPending d-be"},
+	"dcr-copies":   {"PodSettingsKept d-be"},
 	"dcr-diskless": {"PodSettingsKept d-be", "PodSettingsKept d-fe"},
 	"dcr-grace":    {"PodSettingsKept d-be"},
 	"dcr-paused":   {"RolloutPaused d-be", "RolloutPaused d-broker", "RolloutPaused d-cn", "RolloutPaused d-fe"},
@@ -144,10 +148,13 @@ var takeoverReminders = map[string][]string{
 }
 
 // takeoverRollouts lists the StatefulSets that still run settings which were
-// removed from the cluster. The upgrade replaces their Pods once. A restart of
-// an FE, BE or CN without a persistent volume would lose its data, so the -diskless
-// clusters keep the settings of these components until the next change.
+// removed from the cluster, or that follow a copy of the configuration file
+// which Doris does not read. The upgrade replaces their Pods once. A restart of
+// an FE, BE or CN without a persistent volume would lose its data, so the
+// -diskless clusters and the BE of dcr-copies keep the settings of these
+// components until the next change.
 var takeoverRollouts = map[string][]string{
+	"dcr-copies":   {"d-cn", "d-fe"},
 	"dcr-diskless": {"d-broker"},
 	"dcr-removed":  {"d-be", "d-broker", "d-fe"},
 	"ddc-diskless": {"d-cg1", "d-ms"},
@@ -235,6 +242,100 @@ func takeOverDroppedComponents(t *testing.T, api client.Client, cluster *dorisv1
 	c := meta.FindStatusCondition(cluster.Status.Conditions, condition.Reconciled)
 	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != condition.ReasonInvalidConfiguration || !strings.Contains(c.Message, "feSpec") || !strings.Contains(c.Message, "feAddress") {
 		t.Errorf("the status does not explain the missing FE: %+v", c)
+	}
+}
+
+// takeOverHeldComponents upgrades a cluster with two copies of fe.conf and
+// be.conf that name different data directories. The earlier release mounted the
+// volumes where the first copy says. Doris reads the second one, so its data is
+// inside the containers, and the restart that moves the volumes would lose it.
+func takeOverHeldComponents(t *testing.T, api client.Client, cluster *dorisv1.DorisCluster) {
+	ctx := context.Background()
+	reconciler := takeoverReconciler(api, record.NewFakeRecorder(1000), cluster)
+	inNamespace := client.InNamespace(cluster.Namespace)
+	read := func() (map[string]*appsv1.StatefulSet, map[string]corev1.ServiceSpec) {
+		t.Helper()
+		var statefulSets appsv1.StatefulSetList
+		var services corev1.ServiceList
+		if err := errors.Join(api.List(ctx, &statefulSets, inNamespace), api.List(ctx, &services, inNamespace)); err != nil {
+			t.Fatal(err)
+		}
+		sets, specs := map[string]*appsv1.StatefulSet{}, map[string]corev1.ServiceSpec{}
+		for i := range statefulSets.Items {
+			sets[statefulSets.Items[i].Name] = &statefulSets.Items[i]
+		}
+		for _, service := range services.Items {
+			specs[service.Name] = service.Spec
+		}
+		return sets, specs
+	}
+	reconcileCluster := func(step string, want metav1.ConditionStatus) string {
+		t.Helper()
+		for i := 0; i < 3; i++ {
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := api.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+			t.Fatal(err)
+		}
+		c := meta.FindStatusCondition(cluster.Status.Conditions, condition.Reconciled)
+		if c == nil || c.Status != want {
+			t.Fatalf("%s: the cluster has the condition %+v, want %s", step, c, want)
+		}
+		return c.Message
+	}
+	before, services := read()
+	unchanged := func(step string) {
+		t.Helper()
+		after, now := read()
+		for _, name := range []string{"d-fe", "d-be"} {
+			if after[name].ResourceVersion != before[name].ResourceVersion {
+				t.Errorf("%s wrote the held StatefulSet %s:\n%s", step, name, diff.ObjectReflectDiff(before[name], after[name]))
+			}
+		}
+		for name, spec := range services {
+			if !equality.Semantic.DeepEqual(spec.Ports, now[name].Ports) {
+				t.Errorf("%s changed the ports of Service %s", step, name)
+			}
+		}
+		// The CN has a copy in the conf directory, which Doris reads. The earlier
+		// release used it as well.
+		if !equality.Semantic.DeepEqual(after["d-cn"].Spec.Template, before["d-cn"].Spec.Template) {
+			t.Errorf("%s changed the Pod template of d-cn:\n%s", step, diff.ObjectReflectDiff(before["d-cn"].Spec.Template, after["d-cn"].Spec.Template))
+		}
+	}
+	message := reconcileCluster("the upgrade", metav1.ConditionFalse)
+	unchanged("the upgrade")
+	for _, want := range []string{"spec.feSpec", `"fe-conf"`, `"fe-other"`, "/data/meta", "/old/meta", "spec.beSpec", `"be-conf"`, `"be-other"`, "/data/be", "/old/be"} {
+		if !strings.Contains(message, want) {
+			t.Errorf("the status does not mention %s: %s", want, message)
+		}
+	}
+
+	// Another change must not move the volumes either.
+	cluster.Spec.FeSpec.Service = &dorisv1.ExportService{Type: corev1.ServiceTypeNodePort}
+	cluster.Spec.BeSpec.EnvVars = append(cluster.Spec.BeSpec.EnvVars, corev1.EnvVar{Name: "NEXT_CHANGE", Value: "1"})
+	cluster.Spec.BeSpec.Replicas = ptr.To(*cluster.Spec.BeSpec.Replicas + 1)
+	if err := api.Update(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	reconcileCluster("another change", metav1.ConditionFalse)
+	unchanged("another change")
+
+	// Without the copy that Doris does not read, the volumes move at once.
+	for _, spec := range []*dorisv1.BaseSpec{&cluster.Spec.FeSpec.BaseSpec, &cluster.Spec.BeSpec.BaseSpec} {
+		spec.ConfigMapInfo.ConfigMaps = spec.ConfigMapInfo.ConfigMaps[1:]
+	}
+	if err := api.Update(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	reconcileCluster("the removal of the copies", metav1.ConditionTrue)
+	after, _ := read()
+	for name, want := range map[string]corev1.VolumeMount{"d-fe": {Name: "fe-meta", MountPath: "/data/meta"}, "d-be": {Name: "be-storage", MountPath: "/data/be"}} {
+		if !slices.Contains(after[name].Spec.Template.Spec.Containers[0].VolumeMounts, want) {
+			t.Errorf("the removal of the copies left the volume of %s at another directory: %+v", name, after[name].Spec.Template.Spec.Containers[0].VolumeMounts)
+		}
 	}
 }
 
@@ -393,8 +494,49 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 				}
 			}
 		}
+		if kept := resource.KeptSettings(st); len(kept) != 0 {
+			t.Errorf("the next change kept %q of %s", kept, name)
+		}
 		if namespace := cluster.GetNamespace(); strings.HasSuffix(namespace, "-removed") || strings.HasSuffix(namespace, "-diskless") {
 			checkLeftovers(t, st)
+		}
+	}
+
+	if dcr, ok := cluster.(*dorisv1.DorisCluster); ok && dcr.Spec.EnableRestartWhenConfigChange {
+		clear(rollouts)
+		conf := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: dcr.Spec.BeSpec.ConfigMapInfo.ConfigMapName, Namespace: dcr.Namespace}}
+		if err := api.Get(ctx, client.ObjectKeyFromObject(conf), conf); err != nil {
+			t.Fatal(err)
+		}
+		conf.Data["be.conf"] += "max_tablet_version_num = 3000\n"
+		if err := api.Update(ctx, conf); err != nil {
+			t.Fatal(err)
+		}
+		reconcileCluster()
+		if rollouts["d-be"] != 1 || rollouts["d-fe"] != 0 {
+			t.Errorf("a change of be.conf rewrote the Pod templates %v times, want once for the BE", rollouts)
+		}
+	}
+
+	if cluster.GetNamespace() == "dcr-elsewhere" {
+		// The other components connect to the query port of fe.conf. A typing
+		// error in it must not send them to the default port.
+		conf := &corev1.ConfigMap{}
+		if err := api.Get(ctx, client.ObjectKey{Name: "fe-conf", Namespace: cluster.GetNamespace()}, conf); err != nil {
+			t.Fatal(err)
+		}
+		conf.Data["fe.conf"] += "broken = ${broken}\n"
+		if err := api.Update(ctx, conf); err != nil {
+			t.Fatal(err)
+		}
+		last := statefulSets()
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err == nil {
+			t.Error("the Operator accepted a broken fe.conf")
+		}
+		for name, st := range statefulSets() {
+			if !equality.Semantic.DeepEqual(last[name].Spec.Template, st.Spec.Template) {
+				t.Errorf("a broken fe.conf changed the Pod template of %s:\n%s", name, diff.ObjectReflectDiff(last[name].Spec.Template, st.Spec.Template))
+			}
 		}
 	}
 }

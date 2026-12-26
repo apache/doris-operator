@@ -166,17 +166,35 @@ func rolloutUnknown(live *appsv1.StatefulSet) bool {
 // Pods, because it has no persistent volume or only one for the logs. A CN
 // stores tablets unless its be.conf makes it a computation node.
 func losesData(live *appsv1.StatefulSet) bool {
-	stateful := []string{string(v1.Component_FE), string(v1.Component_BE), string(v1.Component_CN)}
-	for _, container := range live.Spec.Template.Spec.Containers {
-		if !slices.Contains(stateful, container.Name) {
-			continue
+	return statefulContainer(live) != nil && len(dataMounts(live)) == 0
+}
+
+func statefulContainer(live *appsv1.StatefulSet) *corev1.Container {
+	names := []string{string(v1.Component_FE), string(v1.Component_BE), string(v1.Component_CN)}
+	containers := live.Spec.Template.Spec.Containers
+	for i := range containers {
+		if slices.Contains(names, containers[i].Name) {
+			return &containers[i]
 		}
-		return !slices.ContainsFunc(container.VolumeMounts, func(mount corev1.VolumeMount) bool {
-			return path.Base(mount.MountPath) != "log" && slices.ContainsFunc(live.Spec.VolumeClaimTemplates,
-				func(claim corev1.PersistentVolumeClaim) bool { return claim.Name == mount.Name })
-		})
 	}
-	return false
+	return nil
+}
+
+// dataMounts returns the mounts of the persistent volumes of an FE, BE or CN,
+// except the one for the logs.
+func dataMounts(live *appsv1.StatefulSet) []corev1.VolumeMount {
+	container := statefulContainer(live)
+	if container == nil {
+		return nil
+	}
+	var mounts []corev1.VolumeMount
+	for _, mount := range container.VolumeMounts {
+		if path.Base(mount.MountPath) != "log" && slices.ContainsFunc(live.Spec.VolumeClaimTemplates,
+			func(claim corev1.PersistentVolumeClaim) bool { return claim.Name == mount.Name }) {
+			mounts = append(mounts, mount)
+		}
+	}
+	return mounts
 }
 
 // keptSettings compares the live Pod template with the desired one. It returns
@@ -197,6 +215,7 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 	// Pods would do harm.
 	if RolloutPaused(live) || losesData(live) {
 		acceptUndeclared("", asked, found, record, kept)
+		acceptConfigured(asked, found, record, kept)
 	}
 	// Earlier Operators computed another limit from the same configuration.
 	const grace = "terminationGracePeriodSeconds"
@@ -207,6 +226,26 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 	have = corev1.PodTemplateSpec{}
 	convertJSON(found, &have)
 	return kept, equality.Semantic.DeepEqual(want, have) && len(RemovedPodLabels(desired, live)) == 0
+}
+
+// acceptConfigured accepts the ports and probes of the component container.
+// Earlier Operators took them from the configuration file that the cluster
+// lists first, which is not always the one that Doris reads.
+func acceptConfigured(asked, found map[string]any, record *templateRecord, kept map[string]any) {
+	next := asked["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	for _, container := range found["spec"].(map[string]any)["containers"].([]any) {
+		live := container.(map[string]any)
+		if live["name"] != next["name"] {
+			continue
+		}
+		for _, field := range []string{"ports", "livenessProbe", "readinessProbe", "startupProbe"} {
+			value, path := next[field], "spec.containers."+field
+			if reflect.DeepEqual(live[field], value) || !record.accepts(path, value) {
+				continue
+			}
+			live[field], kept[path] = value, value
+		}
+	}
 }
 
 func convertJSON(from, to any) {

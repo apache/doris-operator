@@ -473,15 +473,15 @@ func GetPods(ctx context.Context, k8sclient client.Client, namespace string, lab
 }
 
 // GetConfig get conf from configmap by componentType , if not use configmap get an empty map.
-func GetConfig(ctx context.Context, k8sclient client.Client, configMapInfo *dorisv1.ConfigMapInfo, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, error) {
-	config, _, err := GetConfigWithSource(ctx, k8sclient, configMapInfo, namespace, componentType)
+func GetConfig(ctx context.Context, k8sclient client.Client, spec *dorisv1.BaseSpec, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, error) {
+	config, _, err := GetConfigWithSource(ctx, k8sclient, spec, namespace, componentType)
 	return config, err
 }
 
 // GetConfigWithSource keeps the exact ConfigMap used to validate the mount
 // layout. A second read during publish could pick up an unvalidated edit.
-func GetConfigWithSource(ctx context.Context, k8sclient client.Client, configMapInfo *dorisv1.ConfigMapInfo, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, *corev1.ConfigMap, error) {
-	cms := resource.GetMountConfigMapInfo(*configMapInfo)
+func GetConfigWithSource(ctx context.Context, k8sclient client.Client, spec *dorisv1.BaseSpec, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, *corev1.ConfigMap, error) {
+	cms := resource.GetMountConfigMapInfo(spec.ConfigMapInfo)
 	if len(cms) == 0 {
 		return make(map[string]interface{}), nil, nil
 	}
@@ -489,14 +489,7 @@ func GetConfigWithSource(ctx context.Context, k8sclient client.Client, configMap
 	if err != nil {
 		return nil, nil, err
 	}
-	config, resolveErr := resource.ResolveMountedConfigMaps(*configMapInfo, configMaps, componentType)
-	name := resource.CoreConfigMapName(*configMapInfo)
-	for _, cm := range configMaps {
-		if cm.Name == name {
-			return config, cm, resolveErr
-		}
-	}
-	return config, nil, resolveErr
+	return resource.ResolveMountedConfigMaps(spec, configMaps, componentType)
 }
 
 // ApplyFoundationDBCluster apply FoundationDBCluster to apiserver.

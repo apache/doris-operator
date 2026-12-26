@@ -34,6 +34,7 @@ somebody edited the objects by hand, the Operator corrects it at once:
 | The Pod template of a StatefulSet was edited by hand | Reverts the edit. This replaces each Pod once. | |
 | The replicas of a StatefulSet were changed by hand | Restores the number of replicas | |
 | A Service was edited by hand | Reverts the edit | `ServiceReverted` |
+| The ports are from a copy of `fe.conf` or `be.conf` that [Doris does not read](persistent_volume.md#several-copies-of-a-configuration-file) | Uses the ports of the right copy. This replaces each Pod once. | |
 | The StatefulSets and Services have lost their owner, for example in a restored backup | Manages them again. The Pods stay. | `OwnerRestored` |
 | The earlier release has not applied a change of the resource yet | Applies the change | |
 
@@ -46,6 +47,12 @@ Before the upgrade, compare the StatefulSets of each cluster with its resource:
 - BE Pods that were added with `kubectl scale` stop without moving their data, and
   so do CN Pods that are not computation nodes. Add them to `replicas`, or
   [decommission them first](scale_up_down.md#manual-scale-in).
+- If a component has several copies of its configuration file, its volumes can be
+  mounted where Doris does not keep the data. The Operator does not update this
+  component until you have
+  [moved the data](persistent_volume.md#volumes-that-followed-another-configuration-file).
+  [Preflight](../non-root-k8s-preflight.md#existing-clusters) finds these
+  components before the upgrade.
 
 ### Upgrade one cluster at a time
 
@@ -68,9 +75,9 @@ once and brings in everything that was kept until then.
 
 - An FE, BE or CN without a persistent volume can have metadata or data inside its
   Pods, and new Pods would lose it. A setting that is not in the resource, such as
-  a `nodeSelector`, therefore stays for now. An edited environment variable or
-  resource request is still reverted at once. Pause such a cluster before the
-  upgrade and compare its StatefulSets with the cluster resource.
+  a `nodeSelector`, therefore stays for now. So do the ports and probes. An edited
+  environment variable or resource request is still reverted at once. Pause such a
+  cluster before the upgrade and compare its StatefulSets with the cluster resource.
 - The settings of a StatefulSet also stay while its update is
   [halted by hand](#updates-that-were-halted-by-hand).
 - Earlier releases computed another

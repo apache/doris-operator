@@ -33,6 +33,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
+	"maps"
 	"path"
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -120,8 +121,8 @@ func (d *SubDefaultController) ClassifyPodsByStatus(namespace string, status *do
 	return nil
 }
 
-func (d *SubDefaultController) GetConfig(ctx context.Context, configMapInfo *dorisv1.ConfigMapInfo, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, error) {
-	config, err := k8s.GetConfig(ctx, d.K8sclient, configMapInfo, namespace, componentType)
+func (d *SubDefaultController) GetConfig(ctx context.Context, spec *dorisv1.BaseSpec, namespace string, componentType dorisv1.ComponentType) (map[string]interface{}, error) {
+	config, err := k8s.GetConfig(ctx, d.K8sclient, spec, namespace, componentType)
 	if err != nil {
 		klog.Errorf("SubDefaultController GetConfig get configmap failed, namespace: %s,err: %s \n", namespace, err.Error())
 	}
@@ -130,10 +131,13 @@ func (d *SubDefaultController) GetConfig(ctx context.Context, configMapInfo *dor
 
 // coreConfigHash fingerprints the parsed startup settings. Additional
 // mounted ConfigMaps do not by themselves opt a component into restarts.
-func coreConfigHash(cluster *dorisv1.DorisCluster, component dorisv1.ComponentType, config map[string]interface{}) string {
-	if resource.GetDorisCoreConfigMapNames(cluster)[component] == "" {
+func coreConfigHash(watched *corev1.ConfigMap, config map[string]interface{}) string {
+	if watched == nil {
 		return ""
 	}
+	// Earlier releases did not store this second copy of the lower-case key.
+	config = maps.Clone(config)
+	delete(config, "SKIP_CHECK_ULIMIT")
 	return set.Map2Hash(config)
 }
 
@@ -154,7 +158,7 @@ func (d *SubDefaultController) GetFinalPersistentVolumes(ctx context.Context, dc
 		klog.Infof("GetFinalPersistentVolumes the componentType %s is not supported.", componentType)
 	}
 
-	config, err := d.GetConfig(ctx, &baseSpec.ConfigMapInfo, dcr.Namespace, componentType)
+	config, err := d.GetConfig(ctx, &baseSpec, dcr.Namespace, componentType)
 	if err != nil {
 		klog.Errorf("GetFinalPersistentVolumes GetConfig failed, namespace: %s,err: %s \n", dcr.Namespace, err.Error())
 		return nil, err

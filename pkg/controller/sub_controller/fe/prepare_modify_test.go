@@ -129,3 +129,13 @@ func TestObserverScaleDownRequiresManagementBinding(t *testing.T) {
 		t.Fatalf("expected missing CSI binding to stop observer removal, got %v", err)
 	}
 }
+
+func TestObserverScaleDownRequiresConfiguration(t *testing.T) {
+	cluster := rootTestCluster()
+	cluster.Spec.FeSpec.ConfigMapInfo.ConfigMapName = "missing-config"
+	fc, _ := newFeController(t)
+	err := fc.dropObserverBySqlClient(context.Background(), fc.K8sclient, cluster)
+	if err == nil || !strings.Contains(err.Error(), "missing-config") {
+		t.Fatalf("expected the missing ConfigMap to stop observer removal, got %v", err)
+	}
+}

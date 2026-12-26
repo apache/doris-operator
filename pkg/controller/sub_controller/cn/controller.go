@@ -24,7 +24,6 @@ import (
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
@@ -82,7 +81,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 
 	cnSpec := dcr.Spec.CnSpec
 
-	config, err := cn.GetConfig(ctx, &cnSpec.ConfigMapInfo, dcr.Namespace)
+	config, source, err := k8s.GetConfigWithSource(ctx, cn.K8sclient, &cnSpec.BaseSpec, dcr.Namespace, dorisv1.Component_CN)
 	if err != nil {
 		klog.Errorf("cn controller sync resolve cn configMap failed, namespace %s ，err : %s", dcr.Namespace, err.Error())
 		return err
@@ -138,7 +137,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 	if dcr.Status.CnStatus == nil {
 		dcr.Status.CnStatus = &dorisv1.CnStatus{}
 	}
-	if err := cn.PrepareRestart(ctx, dcr, dorisv1.Component_CN, oldStatus, config, cnStatefulSet); err != nil {
+	if err := cn.PrepareRestart(ctx, dcr, dorisv1.Component_CN, oldStatus, config, source, cnStatefulSet); err != nil {
 		return err
 	}
 	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
@@ -306,12 +305,12 @@ func (cn *Controller) DeleteAutoscaler(ctx context.Context, dcr *dorisv1.DorisCl
 	return nil
 }
 
-func (cn *Controller) GetConfig(ctx context.Context, info *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	return k8s.GetConfig(ctx, cn.K8sclient, info, namespace, dorisv1.Component_CN)
+func (cn *Controller) GetConfig(ctx context.Context, spec *dorisv1.BaseSpec, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, cn.K8sclient, spec, namespace, dorisv1.Component_CN)
 }
 
-func (cn *Controller) getFeConfig(ctx context.Context, info *dorisv1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	return k8s.GetConfig(ctx, cn.K8sclient, info, namespace, dorisv1.Component_FE)
+func (cn *Controller) getFeConfig(ctx context.Context, spec *dorisv1.BaseSpec, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, cn.K8sclient, spec, namespace, dorisv1.Component_FE)
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
@@ -319,10 +318,13 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	cnSpec := dcr.Spec.CnSpec
 	cnStatefulSet, err := cn.buildCnStatefulSet(dcr, config)
 	if err != nil {
-		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.cnSpec: %w", err))
+		return nil, err
 	}
 	plan := resource.PlanSharedStorage(dcr, dorisv1.Component_CN, config)
 	if err := cn.CheckStorage(ctx, dcr, &cnStatefulSet, plan); err != nil {
+		return nil, err
+	}
+	if err := cn.CheckConfigCopies(ctx, dcr, &cnSpec.BaseSpec, dorisv1.Component_CN, config); err != nil {
 		return nil, err
 	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,

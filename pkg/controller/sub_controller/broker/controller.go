@@ -66,7 +66,7 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 
 	//get the broker configMap for resolve ports.
 	//2. get config for generate statefulset and service.
-	config, err := bk.GetConfig(ctx, &brokerSpec.ConfigMapInfo, dcr.Namespace, v1.Component_Broker)
+	config, err := bk.GetConfig(ctx, &brokerSpec.BaseSpec, dcr.Namespace, v1.Component_Broker)
 	if err != nil {
 		klog.Error("BrokerController Sync ", "resolve broker configmap failed, namespace ", dcr.Namespace, " error ", err)
 		return err
@@ -108,7 +108,10 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 
 // RenderStatefulSet is shared by reconciliation and preflight.
 func (bk *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
-	st := bk.buildBKStatefulSet(dcr, config)
+	st, err := bk.buildBKStatefulSet(dcr, config)
+	if err != nil {
+		return nil, err
+	}
 	plan := resource.PlanSharedStorage(dcr, v1.Component_Broker, config)
 	if err := bk.CheckStorage(ctx, dcr, &st, plan); err != nil {
 		return nil, err
@@ -156,6 +159,6 @@ func (bk *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) 
 	return true, nil
 }
 
-func (bk *Controller) getFeConfig(ctx context.Context, info *v1.ConfigMapInfo, namespace string) (map[string]interface{}, error) {
-	return k8s.GetConfig(ctx, bk.K8sclient, info, namespace, v1.Component_FE)
+func (bk *Controller) getFeConfig(ctx context.Context, spec *v1.BaseSpec, namespace string) (map[string]interface{}, error) {
+	return k8s.GetConfig(ctx, bk.K8sclient, spec, namespace, v1.Component_FE)
 }
