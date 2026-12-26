@@ -97,7 +97,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 
 	feSpec := cluster.Spec.FeSpec
 	//get the fe configMap for resolve ports.
-	config, source, err := k8s.GetConfigWithSource(ctx, fc.K8sclient, &feSpec.BaseSpec.ConfigMapInfo, cluster.Namespace, v1.Component_FE)
+	config, source, err := k8s.GetConfigWithSource(ctx, fc.K8sclient, &feSpec.BaseSpec, cluster.Namespace, v1.Component_FE)
 	if err != nil {
 		klog.Error("fe Controller Sync ", "resolve fe configmap failed, namespace ", cluster.Namespace, " error :", err)
 		return err
@@ -107,6 +107,9 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	fc.CheckSecretExist(ctx, cluster, v1.Component_FE)
 
 	// A rejected storage edit must not change the ports of the working FE.
+	if err := fc.CheckConfigCopies(ctx, cluster, &feSpec.BaseSpec, v1.Component_FE, config); err != nil {
+		return err
+	}
 	var st *appv1.StatefulSet
 	if resource.HasSharedVolume(cluster, v1.Component_FE) {
 		st, err = fc.RenderStatefulSet(ctx, cluster, config)
@@ -157,7 +160,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		return err
 	}
 
-	if err := fc.PrepareRestart(ctx, cluster, v1.Component_FE, oldStatus, config, st); err != nil {
+	if err := fc.PrepareRestart(ctx, cluster, v1.Component_FE, oldStatus, config, source, st); err != nil {
 		return err
 	}
 	if err := fc.PublishSharedConfig(ctx, cluster, st, v1.Component_FE, source); err != nil {
@@ -180,6 +183,9 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	st := fc.buildFEStatefulSet(cluster, config)
 	plan := resource.PlanSharedStorage(cluster, v1.Component_FE, config)
 	if err := fc.CheckStorage(ctx, cluster, &st, plan); err != nil {
+		return nil, err
+	}
+	if err := fc.CheckConfigCopies(ctx, cluster, &cluster.Spec.FeSpec.BaseSpec, v1.Component_FE, config); err != nil {
 		return nil, err
 	}
 	class := cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass

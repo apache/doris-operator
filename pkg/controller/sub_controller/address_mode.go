@@ -160,7 +160,7 @@ func (d *SubDefaultController) CheckHostType(ctx context.Context, dcr *dorisv1.D
 	if addr, _ := dorisv1.GetConfigFEAddrForAccess(dcr, componentType); addr != "" {
 		return nil
 	}
-	config, err := d.GetConfig(ctx, &dcr.Spec.FeSpec.ConfigMapInfo, dcr.Namespace, dorisv1.Component_FE)
+	config, err := d.GetConfig(ctx, &dcr.Spec.FeSpec.BaseSpec, dcr.Namespace, dorisv1.Component_FE)
 	if err != nil {
 		return err
 	}
@@ -228,16 +228,10 @@ func (d *SubDefaultController) feCreated(ctx context.Context, dcr *dorisv1.Doris
 // feIPModeSetting describes the fe.conf of a DorisCluster that starts FE in IP
 // mode.
 func (d *SubDefaultController) feIPModeSetting(ctx context.Context, dcr *dorisv1.DorisCluster, config map[string]interface{}) ipModeSetting {
-	file := "the fe.conf"
-	for _, info := range resource.GetMountConfigMapInfo(dcr.Spec.FeSpec.ConfigMapInfo) {
-		cm, err := k8s.GetConfigMap(ctx, d.K8sclient, dcr.Namespace, info.ConfigMapName)
-		if err != nil {
-			continue
-		}
-		if _, ok := cm.Data[resource.FE_RESOLVEKEY]; ok {
-			file = "the fe.conf in ConfigMap " + info.ConfigMapName
-			break
-		}
+	file, spec := "the fe.conf", &dcr.Spec.FeSpec.BaseSpec
+	configMaps, err := k8s.GetConfigMaps(ctx, d.K8sclient, dcr.Namespace, resource.GetMountConfigMapInfo(spec.ConfigMapInfo))
+	if used := resource.UsedConfigFile(resource.ConfigFiles(spec, configMaps, dorisv1.Component_FE)); err == nil && used != nil {
+		file = "the fe.conf in ConfigMap " + used.ConfigMap.Name
 	}
 	s := ipModeSetting{fix: "set enable_fqdn_mode = true in that fe.conf"}
 	switch value, set := resource.FQDNModeValue(config); {

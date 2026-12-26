@@ -25,6 +25,7 @@ import (
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	apps "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -35,7 +36,7 @@ const CoreConfigHashAnnotation = "doris.apache.org/core-config-hash"
 // PrepareRestart uses the same parsed configuration as the Pod builder. The
 // template records what the StatefulSet was asked to run, even if the status
 // write failed or the Operator restarted after applying it.
-func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.DorisCluster, component v1.ComponentType, old v1.ComponentStatus, config map[string]interface{}, desired *apps.StatefulSet) error {
+func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.DorisCluster, component v1.ComponentType, old v1.ComponentStatus, config map[string]interface{}, watched *corev1.ConfigMap, desired *apps.StatefulSet) error {
 	status := cluster.GetComponentStatus(component)
 	template := &desired.Spec.Template.ObjectMeta
 	// The builder can share the user's annotations map with the CR.
@@ -46,7 +47,7 @@ func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.D
 		status.ComponentCondition.Phase = v1.Restarting
 	}
 
-	hash := coreConfigHash(cluster, component, config)
+	hash := coreConfigHash(watched, config)
 	if hash == "" || !cluster.Spec.EnableRestartWhenConfigChange {
 		status.CoreConfigMapHashValue = hash
 		return nil

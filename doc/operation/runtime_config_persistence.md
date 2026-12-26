@@ -156,9 +156,10 @@ the component's `restartedAt` timestamp. Existing workloads without the
 digest keep their templates until a configuration change requires an update.
 The first observation of a legacy workload with no stored hash sets a baseline.
 
-The default startup mount (`/etc/doris`) takes precedence over copies of
-the same file mounted elsewhere. With only custom mount paths, the existing
-file search applies and the component has no automatic restart trigger.
+The Operator watches only the ConfigMap at `/etc/doris`, the default
+`mountPath`. If Doris reads its configuration file
+[from another ConfigMap](persistent_volume.md#several-copies-of-a-configuration-file),
+the component has no automatic restart trigger.
 
 The Operator submits the latest template even while an earlier version is
 starting. A failed startup must not prevent a corrected template from being
@@ -168,8 +169,10 @@ startup and persisted runtime overrides survive a restart.
 
 Disabling automatic restarts does not undo an existing template annotation.
 The status hash may reflect a newer observation than the running Pods.
-Re-enabling the option can roll a workload that has an older template digest.
-A legacy workload without a digest uses the stored status as its baseline.
+If the startup settings changed while the option was off, enabling it again
+restarts a workload that has an older template digest at once. Do this at a
+quiet time. A legacy workload without a digest uses the stored status as its
+baseline. It keeps the old settings until the next change or restart.
 
 If startup fails, correct the configuration and verify the new template
 before replacing a stuck Pod. Ensure FE voting quorum and durable storage

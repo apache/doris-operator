@@ -65,7 +65,7 @@ func TestApplyDorisClusterReturnsConflict(t *testing.T) {
 func TestCoreConfigReadReturnsMissingConfigMap(t *testing.T) {
 	c := fake.NewClientBuilder().Build()
 	d := &sc.SubDefaultController{K8sclient: c}
-	conf, err := d.GetConfig(context.Background(), &dorisv1.ConfigMapInfo{ConfigMapName: "missing"}, "audit", dorisv1.Component_FE)
+	conf, err := d.GetConfig(context.Background(), &dorisv1.BaseSpec{ConfigMapInfo: dorisv1.ConfigMapInfo{ConfigMapName: "missing"}}, "audit", dorisv1.Component_FE)
 	if err == nil {
 		t.Fatal("error correctly propagated", err)
 	}

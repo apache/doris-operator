@@ -184,6 +184,9 @@ func TestLegacyReadinessProbeWithTemplateChange(t *testing.T) {
 			desired := NewStatefulSet(dcr, nil, v1.Component_BE)
 			desired.Spec.Template.Spec.Containers = []corev1.Container{{Name: string(v1.Component_BE)}}
 			c := &desired.Spec.Template.Spec.Containers[0]
+			// Without a volume for its data, a BE keeps the probe of the live template.
+			c.VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: be_storage_path}}
+			desired.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
 			c.ReadinessProbe = buildFQDNReadinessExecProbe("true", config, 8030, "/health")
 			live := desired.DeepCopy()
 			old := &live.Spec.Template.Spec.Containers[0]

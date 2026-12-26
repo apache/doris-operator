@@ -232,19 +232,19 @@ func TestResolveMountedConfigMaps(t *testing.T) {
 			coreRef := dorisv1.MountConfigMapInfo{ConfigMapName: main.Name, MountPath: ConfigEnvPath}
 			aux := dorisv1.MountConfigMapInfo{ConfigMapName: other.Name, MountPath: "/extra"}
 			for _, refs := range [][]dorisv1.MountConfigMapInfo{{aux, coreRef}, {coreRef, aux}} {
-				info := dorisv1.ConfigMapInfo{ConfigMaps: refs}
-				got, err := ResolveMountedConfigMaps(info, []*corev1.ConfigMap{other, main}, role)
-				if err != nil || got["sys_log_level"] != "INFO" || CoreConfigMapName(info) != "core" {
-					t.Fatalf("wrong source: %v %v", got, err)
+				spec := &dorisv1.BaseSpec{ConfigMapInfo: dorisv1.ConfigMapInfo{ConfigMaps: refs}}
+				got, source, err := ResolveMountedConfigMaps(spec, []*corev1.ConfigMap{other, main}, role)
+				if err != nil || got["sys_log_level"] != "INFO" || source != main {
+					t.Fatalf("wrong source: %v %v %v", got, source, err)
 				}
-				if _, err := ResolveMountedConfigMaps(info, []*corev1.ConfigMap{other}, role); err == nil {
+				if _, _, err := ResolveMountedConfigMaps(spec, []*corev1.ConfigMap{other}, role); err == nil {
 					t.Fatal("missing core file was masked")
 				}
 			}
-			custom := dorisv1.ConfigMapInfo{ConfigMaps: []dorisv1.MountConfigMapInfo{aux}}
-			got, err := ResolveMountedConfigMaps(custom, []*corev1.ConfigMap{other}, role)
-			if err != nil || got["sys_log_level"] != "ERROR" || CoreConfigMapName(custom) != "" {
-				t.Fatalf("custom-only lookup changed: %v %v", got, err)
+			custom := &dorisv1.BaseSpec{ConfigMapInfo: dorisv1.ConfigMapInfo{ConfigMaps: []dorisv1.MountConfigMapInfo{aux}}}
+			got, source, err := ResolveMountedConfigMaps(custom, []*corev1.ConfigMap{other}, role)
+			if err != nil || got["sys_log_level"] != "ERROR" || source != nil {
+				t.Fatalf("custom-only lookup changed: %v %v %v", got, source, err)
 			}
 		})
 	}

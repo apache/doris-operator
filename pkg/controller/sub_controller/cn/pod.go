@@ -19,9 +19,11 @@ package cn
 
 import (
 	"context"
+	"fmt"
 	"strconv"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
 )
@@ -29,11 +31,14 @@ import (
 func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[string]interface{}) (corev1.PodTemplateSpec, error) {
 	podTemplateSpec := resource.NewPodTemplateSpec(dcr, config, v1.Component_CN)
 	if err := resource.AddBETerminationGracePeriodSeconds(&podTemplateSpec, config); err != nil {
-		return corev1.PodTemplateSpec{}, err
+		return corev1.PodTemplateSpec{}, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.cnSpec: %w", err))
 	}
 	var containers []corev1.Container
 	containers = append(containers, podTemplateSpec.Spec.Containers...)
-	cnContainer := cn.cnContainer(dcr, config)
+	cnContainer, err := cn.cnContainer(dcr, config)
+	if err != nil {
+		return corev1.PodTemplateSpec{}, err
+	}
 	containers = append(containers, cnContainer)
 
 	containers = resource.ApplySecurityContext(containers, dcr.Spec.CnSpec.ContainerSecurityContext)
@@ -41,7 +46,7 @@ func (cn *Controller) buildCnPodTemplateSpec(dcr *v1.DorisCluster, config map[st
 	return podTemplateSpec, nil
 }
 
-func (cn *Controller) cnContainer(dcr *v1.DorisCluster, cnConfig map[string]interface{}) corev1.Container {
+func (cn *Controller) cnContainer(dcr *v1.DorisCluster, cnConfig map[string]interface{}) (corev1.Container, error) {
 	container := resource.NewBaseMainContainer(dcr, cnConfig, v1.Component_CN)
 	address, port := v1.GetConfigFEAddrForAccess(dcr, v1.Component_CN)
 	// if address is empty
@@ -49,7 +54,11 @@ func (cn *Controller) cnContainer(dcr *v1.DorisCluster, cnConfig map[string]inte
 	if address == "" {
 		if dcr.Spec.FeSpec != nil {
 			//if fe exist, get fe config.
-			feConfig, _ = cn.getFeConfig(context.Background(), &dcr.Spec.FeSpec.ConfigMapInfo, dcr.Namespace)
+			var err error
+			feConfig, err = cn.getFeConfig(context.Background(), &dcr.Spec.FeSpec.BaseSpec, dcr.Namespace)
+			if err != nil {
+				return corev1.Container{}, err
+			}
 		}
 
 		address = v1.GenerateExternalServiceName(dcr, v1.Component_FE)
@@ -76,5 +85,5 @@ func (cn *Controller) cnContainer(dcr *v1.DorisCluster, cnConfig map[string]inte
 	if dcr.Spec.CnSpec.EnableWorkloadGroup {
 		container.Env = append(container.Env, corev1.EnvVar{Name: resource.ENABLE_WORKLOAD_GROUP, Value: "true"})
 	}
-	return container
+	return container, nil
 }

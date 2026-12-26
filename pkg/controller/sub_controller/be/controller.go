@@ -22,7 +22,6 @@ import (
 	"fmt"
 
 	"github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
@@ -72,7 +71,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	beSpec := dcr.Spec.BeSpec
 	//get the be configMap for resolve ports.
 	//2. get config for generate statefulset and service.
-	config, source, err := k8s.GetConfigWithSource(ctx, be.K8sclient, &beSpec.ConfigMapInfo, dcr.Namespace, v1.Component_BE)
+	config, source, err := k8s.GetConfigWithSource(ctx, be.K8sclient, &beSpec.BaseSpec, dcr.Namespace, v1.Component_BE)
 	if err != nil {
 		klog.Error("BeController Sync ", "resolve be configmap failed, namespace ", dcr.Namespace, " error :", err)
 		return err
@@ -113,7 +112,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	if err := be.PrepareRestart(ctx, dcr, v1.Component_BE, oldStatus, config, st); err != nil {
+	if err := be.PrepareRestart(ctx, dcr, v1.Component_BE, oldStatus, config, source, st); err != nil {
 		return err
 	}
 	if err := be.PublishSharedConfig(ctx, dcr, st, v1.Component_BE, source); err != nil {
@@ -151,10 +150,13 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	beSpec := dcr.Spec.BeSpec
 	st, err := be.buildBEStatefulSet(dcr, config)
 	if err != nil {
-		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.beSpec: %w", err))
+		return nil, err
 	}
 	plan := resource.PlanSharedStorage(dcr, v1.Component_BE, config)
 	if err := be.CheckStorage(ctx, dcr, &st, plan); err != nil {
+		return nil, err
+	}
+	if err := be.CheckConfigCopies(ctx, dcr, &beSpec.BaseSpec, v1.Component_BE, config); err != nil {
 		return nil, err
 	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,

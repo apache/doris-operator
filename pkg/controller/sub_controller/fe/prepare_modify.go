@@ -102,7 +102,10 @@ func (fc *Controller) dropObserverBySqlClient(ctx context.Context, k8sclient cli
 	serviceName := v1.GenerateExternalServiceName(targetDCR, v1.Component_FE)
 	// When the operator and dcr are deployed in different namespace, it will be inaccessible, so need to add the dcr svc namespace
 	host := serviceName + "." + targetDCR.Namespace
-	maps, _ := k8s.GetConfig(ctx, k8sclient, &targetDCR.Spec.FeSpec.ConfigMapInfo, targetDCR.Namespace, v1.Component_FE)
+	maps, err := k8s.GetConfig(ctx, k8sclient, &targetDCR.Spec.FeSpec.BaseSpec, targetDCR.Namespace, v1.Component_FE)
+	if err != nil {
+		return err
+	}
 	queryPort := resource.GetPort(maps, resource.QUERY_PORT)
 
 	// connect to doris sql to get master node

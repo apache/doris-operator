@@ -25,6 +25,7 @@ import (
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/set"
 	appsv1 "k8s.io/api/apps/v1"
@@ -51,7 +52,7 @@ func configRestartFixture(t *testing.T) (*SubDefaultController, client.Client, *
 	d := &SubDefaultController{K8sclient: c, K8srecorder: record.NewFakeRecorder(20)}
 	cluster := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"}, Spec: dorisv1.DorisClusterSpec{BeSpec: &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{ConfigMapInfo: dorisv1.ConfigMapInfo{ConfigMapName: cm.Name}}}}, Status: dorisv1.DorisClusterStatus{BEStatus: &dorisv1.ComponentStatus{ComponentCondition: dorisv1.ComponentCondition{Phase: dorisv1.Available}}}}
 	cluster.Spec.EnableRestartWhenConfigChange = true
-	config, err := d.GetConfig(context.Background(), &cluster.Spec.BeSpec.ConfigMapInfo, cluster.Namespace, dorisv1.Component_BE)
+	config, err := d.GetConfig(context.Background(), &cluster.Spec.BeSpec.BaseSpec, cluster.Namespace, dorisv1.Component_BE)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,12 +65,12 @@ func configRestartFixture(t *testing.T) (*SubDefaultController, client.Client, *
 
 func prepareBEConfig(d *SubDefaultController, cluster *dorisv1.DorisCluster, old dorisv1.ComponentStatus) (*appsv1.StatefulSet, error) {
 	ctx := context.Background()
-	config, err := d.GetConfig(ctx, &cluster.Spec.BeSpec.ConfigMapInfo, cluster.Namespace, dorisv1.Component_BE)
+	config, source, err := k8s.GetConfigWithSource(ctx, d.K8sclient, &cluster.Spec.BeSpec.BaseSpec, cluster.Namespace, dorisv1.Component_BE)
 	if err != nil {
 		return nil, err
 	}
 	st := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: cluster.Namespace}}
-	return st, d.PrepareRestart(ctx, cluster, dorisv1.Component_BE, old, config, st)
+	return st, d.PrepareRestart(ctx, cluster, dorisv1.Component_BE, old, config, source, st)
 }
 
 func TestUnchangedConfigDoesNotRestartDuringConcurrentDdcParsing(t *testing.T) {
@@ -142,6 +143,38 @@ func TestChangedConfigStillTriggersRestart(t *testing.T) {
 	}
 	if st.Spec.Template.Annotations[CoreConfigHashAnnotation] == "" || cluster.Status.BEStatus.ComponentCondition.Phase != dorisv1.Restarting {
 		t.Fatal("real configuration change did not trigger restart")
+	}
+}
+
+// The ConfigMap in /etc/doris can start with other files only. Doris then uses
+// the be.conf of its image, and a be.conf that is added later is a change.
+func TestAddedConfigFileTriggersRestart(t *testing.T) {
+	d, c, cluster, cm := configRestartFixture(t)
+	ctx := context.Background()
+	config := cm.Data["be.conf"]
+	cm.Data = map[string]string{"hdfs-site.xml": "<configuration/>"}
+	if err := c.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	// Earlier releases stored no hash in this case.
+	cluster.Status.BEStatus.CoreConfigMapHashValue = ""
+	st, err := prepareBEConfig(d, cluster, *cluster.Status.BEStatus.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Spec.Template.Annotations[CoreConfigHashAnnotation] != "" || cluster.Status.BEStatus.CoreConfigMapHashValue == "" {
+		t.Fatalf("the upgrade restarts BE or stores no hash: %+v", cluster.Status.BEStatus)
+	}
+	cm.Data["be.conf"] = config
+	if err := c.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	st, err = prepareBEConfig(d, cluster, *cluster.Status.BEStatus.DeepCopy())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Spec.Template.Annotations[CoreConfigHashAnnotation] == "" {
+		t.Fatal("the added be.conf did not trigger a restart")
 	}
 }
 

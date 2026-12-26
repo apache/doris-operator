@@ -190,6 +190,18 @@ for pending results as well as blockers.
 
 ## Existing clusters
 
+Run Preflight before you upgrade the Operator. Build `dorisctl` from the release
+that you will install, and check the current resource of each cluster:
+
+```bash
+kubectl -n doris get doriscluster <name> -o yaml > cluster.yaml
+dorisctl preflight -f cluster.yaml --operator-namespace doris-operator
+```
+
+Without `--probe`, this creates nothing in the cluster. A component that the new
+Operator would not update is BLOCKED, for example because its
+[volumes followed another configuration file](operation/persistent_volume.md#volumes-that-followed-another-configuration-file).
+
 For an existing cluster, Preflight previews the manifest with the
 annotations that the cluster keeps after the apply. The Operator records
 its choices for the cluster in the `doris.apache.org/fe-heap-policy` and
@@ -202,7 +214,6 @@ value in the manifest always wins.
 Inventory the PVCs and their mount paths before upgrading. Verify existing files with the new process UID/GID, including FE logs and metadata, and arrange a storage-side permission migration when `fsGroup` cannot provide access. Preflight uses disposable claims and reports the manual check for existing data. Keep the same PVCs across the rollout and verify old data and new writes.
 
 When switching an existing BE to `systemInitMode: NodePrepared` or the historical skip flag, confirm the StatefulSet template has removed `default-init` before checking the replacement Pod. Upgrade the Operator first if it still uses the old StatefulSet merge behavior.
-
 
 ## Standalone CLI archives
 

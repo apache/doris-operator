@@ -111,7 +111,7 @@ func (f *addressModeFixture) controller(t *testing.T) (*SubDefaultController, *r
 
 func (f *addressModeFixture) feConfig(t *testing.T, d *SubDefaultController) map[string]interface{} {
 	t.Helper()
-	config, err := d.GetConfig(context.Background(), &f.dcr.Spec.FeSpec.ConfigMapInfo, "test", dorisv1.Component_FE)
+	config, err := d.GetConfig(context.Background(), &f.dcr.Spec.FeSpec.BaseSpec, "test", dorisv1.Component_FE)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -198,6 +198,12 @@ func TestCheckFEAddressMode(t *testing.T) {
 		{name: "an FE that joins external frontends", noSQL: true, fixture: func() *addressModeFixture {
 			f := newAddressModeFixture(noKey)
 			f.dcr.Spec.FeSpec.FeAddress = &dorisv1.FeAddress{Endpoints: dorisv1.Endpoints{Address: []string{"10.1.0.1"}, Port: 9030}}
+			return f
+		}()},
+		{name: "new cluster with a copy that FE does not read", noSQL: true, blocked: "the fe.conf in ConfigMap fe-conf does not set enable_fqdn_mode", fixture: func() *addressModeFixture {
+			f := newAddressModeFixture(noKey)
+			f.dcr.Spec.FeSpec.ConfigMapInfo = dorisv1.ConfigMapInfo{ConfigMaps: []dorisv1.MountConfigMapInfo{{ConfigMapName: "copy", MountPath: "/opt/copy"}, {ConfigMapName: "fe-conf"}}}
+			f.objects = append(f.objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "copy", Namespace: "test"}, Data: map[string]string{"fe.conf": fqdnConf}})
 			return f
 		}()},
 		// Running clusters.

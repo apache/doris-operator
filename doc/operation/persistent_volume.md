@@ -61,7 +61,7 @@ kubectl get pvc
 | WaitSharedPVC | Create the external claim in the cluster namespace. An existing Pending filesystem claim can proceed with WaitForFirstConsumer. |
 | InvalidConfiguration | Restore the last working configuration and move the shared files to a dedicated directory. A shared mount alone cannot prove a conflict existed before the edit. Use a separate Filesystem PVC for shared files. |
 | SharedStorageMigrationRequired | The old workload already contains overlapping mounts. Verify which files each replica actually uses and back up the data before moving shared files. |
-| StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. |
+| StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. If the message names several ConfigMaps, the [volumes followed another configuration file](#volumes-that-followed-another-configuration-file). |
 
 The Operator holds an unsafe component without replacing its StatefulSet or
 creating, resizing or deleting its claims. Submit a corrected spec and configuration
@@ -86,6 +86,73 @@ An unchanged legacy template, including a replica-only edit, keeps its direct
 reference until a planned template update. Kubernetes can still project in-place
 edits of that original ConfigMap. Use a separate immutable ConfigMap per version
 and restore unsafe edits immediately on these workloads.
+
+### Volumes that followed another configuration file
+
+A volume without a `mountPath` is mounted at the data directory from `fe.conf` or
+`be.conf`. Release 26.0.1 and earlier read this file from the first ConfigMap in
+the list that has it, even if Doris reads
+[another one](#several-copies-of-a-configuration-file). Doris then keeps its data
+inside the containers while the volumes stay empty, and every replaced Pod loses
+its data.
+
+The Operator does not update such a component. It reports
+`StorageMigrationRequired` with the ConfigMaps and the directories. The other
+components continue. [Preflight](../non-root-k8s-preflight.md#existing-clusters)
+shows the same message before you upgrade the Operator, and you can follow the same
+steps with the earlier release.
+
+Move the data first. The correction replaces the Pods, and a restarted container
+loses its data too. In this example, BE keeps its data in the default directory,
+and the volumes are mounted at `/data/be`:
+
+1. Back up important tables and stop the writes.
+2. Find the data. Compare both directories in a Pod:
+
+   ```shell
+   kubectl -n <namespace> exec <cluster>-be-0 -c be -- \
+     du -sh /opt/apache-doris/be/storage /data/be
+   ```
+
+   If the data is on the volume, this image reads another file than the official
+   images. Name the directory of that file in the environment variable
+   `CONFIGMAP_MOUNT_PATH` in `envVars`, or remove the other copies from
+   `configMapInfo`. The volumes stay where they are, and you can skip the other
+   steps.
+3. Stop Doris from moving tablets. Otherwise, a BE that restarts hands its tablets
+   to another BE, which loses them if its data is already copied:
+
+   ```sql
+   ADMIN SET ALL FRONTENDS CONFIG ("disable_tablet_scheduler" = "true");
+   ```
+
+   FE forgets this setting when it restarts. If the volumes of FE are wrong too,
+   finish the next two steps for BE and CN before you start them for FE.
+4. Copy the data to the volume, one Pod after the other. BE pauses meanwhile. A
+   very long pause fails the liveness probe, which restarts the container:
+
+   ```shell
+   kubectl -n <namespace> exec <cluster>-be-0 -c be -- bash -c '
+     pid=$(cat /opt/apache-doris/be/bin/be.pid)
+     kill -STOP $pid
+     cp -a /opt/apache-doris/be/storage/. /data/be/ && echo copied
+     kill -CONT $pid'
+   ```
+
+   If there is much data, run `cp -a` without the pause first, and then the whole
+   command with `cp -au`. The pause then only copies what has changed.
+
+   For CN, use the Pods and the container `cn`. For FE, use the container `fe`, the
+   file `/opt/apache-doris/fe/bin/fe.pid` and the directory `meta_dir`, which is
+   `/opt/apache-doris/fe/doris-meta` by default.
+5. Right after the copies, remove the ConfigMap that Doris does not read from
+   `configMapInfo` of this component. If the message asks for it, also list the
+   volumes in `persistentVolumes` with their current names and the right
+   `mountPath`, because the names cannot change. The Operator then mounts the
+   volumes at the data directories and replaces each Pod once. Wait until all Pods
+   are ready again.
+6. Set `disable_tablet_scheduler` to `false`, check the tables and start the writes
+   again.
 
 ## StorageClass
 
@@ -175,6 +242,31 @@ spec:
 ```
 
 ## Customized ConfigMap
+
+### Several copies of a configuration file
+
+`configMapInfo.configMaps` can mount several ConfigMaps in different directories.
+Keep `fe.conf`, `be.conf` or `apache_hdfs_broker.conf` in only one of them. If
+more ConfigMaps of a component have this file, the Operator takes the ports and
+data directories from the one that Doris reads:
+
+1. The ConfigMap on the `conf` directory of the component, such as
+   `/opt/apache-doris/be/conf`.
+2. The ConfigMap at `/etc/doris`, which is the default `mountPath`. The environment
+   variable `CONFIGMAP_MOUNT_PATH` in `envVars` can name another directory instead.
+3. The first ConfigMap in the list that has the file. The official images do not
+   read it. This is for images with another startup script.
+
+If no ConfigMap has this file, for example because you only mount `hdfs-site.xml`,
+the Operator uses the default ports and directories.
+
+Release 26.0.1 and earlier always used the first ConfigMap in the list. After an
+upgrade, the Operator corrects the ports of the Services and Pods, which replaces
+each Pod once. If the data directories differ, the
+[volumes followed another configuration file](#volumes-that-followed-another-configuration-file).
+
+### Example
+
 Doris uses `ConfigMap` in Kubernetes to decouple configuration files and services. Before deploying `doriscluster`, you need to deploy the `ConfigMap` you want to use under the same `namespace` in advance. The following example shows that FE uses `ConfigMap` named fe-configmap and BE uses `ConfigMap` named be-configmap. Cluster related yaml:
 
 ConfigMap sample for FE
