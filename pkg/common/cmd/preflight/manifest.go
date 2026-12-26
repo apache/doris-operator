@@ -208,6 +208,7 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 	if cluster.Spec.FeSpec == nil {
 		return nil, nil, fmt.Errorf("spec.feSpec is required for preflight")
 	}
+	api.cluster = &cluster
 	if err := prepareClusterPolicies(ctx, api, &cluster); err != nil {
 		return nil, nil, err
 	}
@@ -293,6 +294,7 @@ func disaggregatedComponents(ctx context.Context, api *templateClient, cluster *
 	if err := cluster.ServiceNameConflicts(nil).First(); err != nil {
 		return nil, nil, err
 	}
+	api.cluster = cluster
 	if err := prepareClusterPolicies(ctx, api, cluster); err != nil {
 		return nil, nil, err
 	}

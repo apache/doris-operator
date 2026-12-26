@@ -77,6 +77,54 @@ func TestTemplateRecordNamesKeptSettings(t *testing.T) {
 	}
 }
 
+// A setting that was removed from the cluster goes at once, unless new Pods
+// would lose data or continue a rollout that was halted by hand.
+func TestLeftoverSettingsWaitOnlyWhereNewPodsDoHarm(t *testing.T) {
+	const claim = "volume"
+	halted := func(st *appsv1.StatefulSet) { st.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType }
+	for _, tc := range []struct {
+		name, container, mount string
+		edit                   func(*appsv1.StatefulSet)
+		kept                   bool
+	}{
+		{"FE without a volume", "fe", "", nil, true},
+		{"FE with a volume for its logs", "fe", "/opt/apache-doris/fe/log", nil, true},
+		{"FE with a volume for its metadata", "fe", "/opt/apache-doris/fe/doris-meta", nil, false},
+		{"BE without a volume", "be", "", nil, true},
+		{"BE with a volume for its data", "be", "/opt/apache-doris/be/storage", nil, false},
+		{"BE with a volume in a custom directory", "be", "/data1", nil, false},
+		{"CN without a volume", "cn", "", nil, true},
+		{"CN with a volume for its data", "cn", "/opt/apache-doris/be/storage", nil, false},
+		{"broker", "broker", "", nil, false},
+		{"meta service", "metaservice", "", nil, false},
+		{"compute group", "compute", "", nil, false},
+		{"halted rollout", "be", "/opt/apache-doris/be/storage", halted, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			desired, live := recordedStatefulSet(), recordedStatefulSet()
+			for _, st := range []*appsv1.StatefulSet{desired, live} {
+				main := &st.Spec.Template.Spec.Containers[0]
+				main.Name = tc.container
+				if tc.mount != "" {
+					main.VolumeMounts = []corev1.VolumeMount{{Name: "config", MountPath: "/etc/doris"}, {Name: claim, MountPath: tc.mount}}
+					st.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: claim}}}
+				}
+			}
+			if tc.edit != nil {
+				tc.edit(live)
+			}
+			live.Spec.Template.Spec.TerminationGracePeriodSeconds = ptr.To(int64(120))
+			if !KeepsPodTemplate(desired, live) {
+				t.Error("the shutdown limit of an earlier Operator must not replace Pods")
+			}
+			live.Spec.Template.Spec.NodeSelector = map[string]string{"kubernetes.io/arch": "arm64"}
+			if kept := KeepsPodTemplate(desired, live); kept != tc.kept {
+				t.Errorf("kept a removed setting: %t, want %t", kept, tc.kept)
+			}
+		})
+	}
+}
+
 func TestRolloutPaused(t *testing.T) {
 	onDelete := func(st *appsv1.StatefulSet) { st.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType }
 	partition := func(n int32) func(*appsv1.StatefulSet) {

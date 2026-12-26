@@ -24,9 +24,7 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
-	appsv1 "k8s.io/api/apps/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
@@ -54,15 +52,8 @@ func (f pendingDcrController) UpdateComponentStatus(*dorisv1.DorisCluster) error
 func (f pendingDcrController) GetControllerName() string                         { return "test" }
 
 func TestDcrBackendWaitContinuesSyncAndRequeuesHealthyCluster(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := appsv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := dorisv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
 	dcr := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"}, Spec: dorisv1.DorisClusterSpec{FeSpec: &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1))}}}, Status: dorisv1.DorisClusterStatus{FEStatus: &dorisv1.ComponentStatus{ComponentCondition: dorisv1.ComponentCondition{Phase: dorisv1.Available}}}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(dcr).WithObjects(dcr).Build()
+	c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithStatusSubresource(dcr).WithObjects(dcr).Build()
 	feCalls, beCalls := 0, 0
 	r := &DorisClusterReconciler{Client: c, Recorder: record.NewFakeRecorder(10), Scs: map[string]sc.SubController{"fe": pendingDcrController{true, &feCalls}, "be": pendingDcrController{false, &beCalls}}}
 	for i := 0; i < 3; i++ {
@@ -98,17 +89,10 @@ func (f pendingDdcController) UpdateComponentStatus(client.Object) error { retur
 func (f pendingDdcController) GetControllerName() string                 { return "test" }
 
 func TestDdcBackendWaitContinuesSyncAndSurvivesHealthyStatus(t *testing.T) {
-	scheme := runtime.NewScheme()
-	if err := appsv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
-	if err := dv1.AddToScheme(scheme); err != nil {
-		t.Fatal(err)
-	}
 	ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "test"}, Status: dv1.DorisDisaggregatedClusterStatus{
 		FEStatus: dv1.FEStatus{Phase: dv1.Ready, AvailableStatus: dv1.Available}, MetaServiceStatus: dv1.MetaServiceStatus{Phase: dv1.Ready, AvailableStatus: dv1.Available}, ClusterHealth: dv1.ClusterHealth{CGCount: 1, CGAvailableCount: 1},
 	}}
-	c := fake.NewClientBuilder().WithScheme(scheme).WithStatusSubresource(ddc).WithObjects(ddc).Build()
+	c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithStatusSubresource(ddc).WithObjects(ddc).Build()
 	feCalls, beCalls := 0, 0
 	r := &DisaggregatedClusterReconciler{Client: c, Recorder: record.NewFakeRecorder(10), Scs: map[string]sc.DisaggregatedSubController{"fe": pendingDdcController{true, &feCalls}, "be": pendingDdcController{false, &beCalls}}}
 	for i := 0; i < 3; i++ {

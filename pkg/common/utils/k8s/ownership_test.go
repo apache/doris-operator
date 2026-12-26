@@ -18,12 +18,14 @@ package k8s_test
 
 import (
 	"context"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -55,7 +57,7 @@ func TestApplyRejectsForeignOwnedResource(t *testing.T) {
 				c := fake.NewClientBuilder().WithObjects(old).Build()
 				var err error
 				if kind == "Service" {
-					err = k8s.ApplyService(context.Background(), c, desired.(*corev1.Service), resource.ServiceDeepEqual)
+					err = k8s.ApplyService(context.Background(), c, record.NewFakeRecorder(10), &dorisv1.DorisCluster{}, desired.(*corev1.Service), resource.ServiceDeepEqual)
 				} else {
 					err = k8s.ApplyStatefulSet(context.Background(), c, desired.(*appsv1.StatefulSet), func(*appsv1.StatefulSet, *appsv1.StatefulSet) bool { return false })
 				}
@@ -94,5 +96,33 @@ func TestHPAUpdateRejectsForeignOwner(t *testing.T) {
 	}
 	if got.Spec.MaxReplicas != 3 {
 		t.Fatal("foreign HPA was overwritten")
+	}
+}
+
+// The pre-check reads a StatefulSet by its name only, so the label counts too.
+func TestLostOwner(t *testing.T) {
+	now := metav1.Now()
+	for _, test := range []struct {
+		name string
+		edit func(*metav1.ObjectMeta)
+		want bool
+	}{
+		{"of the cluster", func(*metav1.ObjectMeta) {}, true},
+		{"without the label", func(object *metav1.ObjectMeta) { object.Labels = nil }, false},
+		{"label of another cluster", func(object *metav1.ObjectMeta) { object.Labels[dorisv1.OwnerReference] = "e" }, false},
+		{"name that the Operator does not use", func(object *metav1.ObjectMeta) { object.Name = "d-copy" }, false},
+		{"with an owner", func(object *metav1.ObjectMeta) {
+			object.OwnerReferences = []metav1.OwnerReference{{Kind: "Other", Name: "d", UID: "other"}}
+		}, false},
+		{"being deleted", func(object *metav1.ObjectMeta) { object.DeletionTimestamp = &now }, false},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			object := metav1.ObjectMeta{Name: "d-be", Namespace: "test", Labels: map[string]string{dorisv1.OwnerReference: "d"}}
+			test.edit(&object)
+			cluster := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "test", UID: "current"}}
+			if got := k8s.LostOwner(cluster, &appsv1.StatefulSet{ObjectMeta: object}); got != test.want {
+				t.Errorf("got %t, want %t", got, test.want)
+			}
+		})
 	}
 }

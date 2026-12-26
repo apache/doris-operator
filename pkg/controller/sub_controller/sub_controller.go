@@ -36,6 +36,7 @@ import (
 	"path"
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"slices"
 	"strconv"
 	"time"
 )
@@ -279,6 +280,14 @@ func (d *SubDefaultController) FindSecretTLSConfig(feConfMap map[string]interfac
 // ClearCommonResources removes only children of this DorisCluster. A previous
 // cleanup attempt may have deleted some of them before it failed.
 func (d *SubDefaultController) ClearCommonResources(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) (bool, error) {
+	// A cluster that was created again has no status, but it can own a
+	// component of the former cluster.
+	hasStatus := map[dorisv1.ComponentType]bool{
+		dorisv1.Component_FE:     dcr.Status.FEStatus != nil,
+		dorisv1.Component_BE:     dcr.Status.BEStatus != nil,
+		dorisv1.Component_CN:     dcr.Status.CnStatus != nil,
+		dorisv1.Component_Broker: dcr.Status.BrokerStatus != nil,
+	}[componentType]
 	children := []client.Object{
 		&appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateComponentStatefulSetName(dcr, componentType)}},
 		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: dorisv1.GenerateInternalCommunicateServiceName(dcr, componentType)}},
@@ -292,7 +301,19 @@ func (d *SubDefaultController) ClearCommonResources(ctx context.Context, dcr *do
 			return false, err
 		}
 		if err := k8s.ValidateResourceOwner(dcr, child); err != nil {
-			return false, err
+			if hasStatus {
+				return false, err
+			}
+			// The cluster never had this component, so the object belongs to
+			// someone else.
+			continue
+		}
+		if st, ok := child.(*appv1.StatefulSet); ok && dcr.DeletionTimestamp.IsZero() && st.DeletionTimestamp.IsZero() {
+			claims := "It has no PVCs of its own."
+			if len(st.Spec.VolumeClaimTemplates) != 0 {
+				claims = "Its PVCs are kept."
+			}
+			d.K8srecorder.Eventf(dcr, corev1.EventTypeWarning, string(ComponentRemoved), "Deleting StatefulSet %s and its Services, because %sSpec is not in the cluster definition. %s", st.Name, componentType, claims)
 		}
 		// A same-name replacement must survive a stale read.
 		uid := child.GetUID()
@@ -315,10 +336,22 @@ func (d *SubDefaultController) CheckFEAvailable(ctx context.Context, dcr *dorisv
 	if err := d.K8sclient.Get(ctx, key, &endpoints); err != nil && !apierrors.IsNotFound(err) {
 		return fmt.Errorf("read FE endpoints %s: %w", key, err)
 	}
-	for _, subset := range endpoints.Subsets {
-		if len(subset.Addresses) > 0 {
-			return nil
+	ready := slices.ContainsFunc(endpoints.Subsets, func(subset corev1.EndpointSubset) bool { return len(subset.Addresses) > 0 })
+	if ready && dcr.Spec.FeSpec == nil {
+		// The Operator deletes the FE of a removed feSpec with its Service. Only
+		// a Service of the user can lead to another FE.
+		var service corev1.Service
+		err := d.K8sclient.Get(ctx, key, &service)
+		if client.IgnoreNotFound(err) != nil {
+			return fmt.Errorf("read FE Service %s: %w", key, err)
 		}
+		ready = err == nil && k8s.ValidateResourceOwner(dcr, &service) != nil
+	}
+	if ready {
+		return nil
+	}
+	if dcr.Spec.FeSpec == nil {
+		return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("the cluster has no feSpec, and %sSpec.feAddress is not set", component))
 	}
 	return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready address on FE Service %s", key))
 }

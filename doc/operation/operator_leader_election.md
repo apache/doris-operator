@@ -64,7 +64,6 @@ container arguments:
 ```yaml
 args:
   - --leader-elect
-  - --leader-election-id=e1370669.selectdb.com
   - --leader-election-lease-duration=170s
   - --leader-election-renew-deadline=100s
   - --leader-election-retry-period=5s

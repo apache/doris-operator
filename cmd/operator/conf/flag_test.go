@@ -19,6 +19,10 @@ package conf
 
 import (
 	"flag"
+	"os"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -62,6 +66,27 @@ func TestLeaderElectionIDFlag(t *testing.T) {
 				t.Fatalf("LeaderElectionID = %q, want %q", parsed.LeaderElectionID, tt.want)
 			}
 		})
+	}
+}
+
+// To go back to 26.0.1, an administrator changes only the image of the
+// Operator. The install manifests must not pass a flag that it does not know.
+func TestInstallManifestFlags(t *testing.T) {
+	argument := regexp.MustCompile(`(?m)^ +- "?--?([a-z-]+)`)
+	for _, manifest := range []string{"operator.yaml", "operator-sign-ns.yaml", "disaggregated-operator.yaml"} {
+		data, err := os.ReadFile(filepath.Join("..", "..", "..", "config", "operator", manifest))
+		if err != nil {
+			t.Fatal(err)
+		}
+		flags := argument.FindAllStringSubmatch(string(data), -1)
+		if len(flags) == 0 {
+			t.Errorf("found no flags in %s", manifest)
+		}
+		for _, flag := range flags {
+			if !slices.Contains([]string{"metrics-bind-address", "health-probe-bind-address", "namespace", "leader-elect", "version", "enable-unnamedwatches"}, flag[1]) {
+				t.Errorf("%s passes --%s", manifest, flag[1])
+			}
+		}
 	}
 }
 

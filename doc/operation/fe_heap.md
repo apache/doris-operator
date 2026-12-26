@@ -93,7 +93,9 @@ in the CR annotation `doris.apache.org/fe-heap-policy`:
 A CR with existing status or an owned StatefulSet defaults to `legacy`, including
 StatefulSets with older non-controller owner references. New CRs default to
 `auto`. The annotation survives operator restarts, scaling and StatefulSet
-recreation. Do not remove it to change policies.
+recreation. Do not remove it to change policies. If it gets lost, for example
+through `kubectl replace` or because the CR is created again over its former
+StatefulSets, a cluster whose FE already has an automatic heap returns to `auto`.
 
 To opt an existing cluster in during a planned FE update:
 

@@ -207,10 +207,7 @@ func TestReconcileRefreshesExternalFDBWhileHealthy(t *testing.T) {
 		{name: "unhealthy keeps faster retry", refNamespace: "fdb-system", unhealthy: true, interval: 10 * time.Second},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			scheme := runtime.NewScheme()
-			if err := dv1.AddToScheme(scheme); err != nil {
-				t.Fatal(err)
-			}
+			scheme := conditionScheme(t)
 			ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "doris-system", Generation: 1,
 				Annotations: map[string]string{runtimeconfig.PolicyAnnotation: runtimeconfig.Legacy}}}
 			ddc.Spec.MetaService.FDB = dv1.FDB{Address: tc.address, ConfigMapNamespaceName: dv1.NamespaceName{Namespace: tc.refNamespace, Name: "fdb-config"}}

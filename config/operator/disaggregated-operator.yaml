@@ -375,7 +375,6 @@ spec:
             - /dorisoperator
           args:
             - --leader-elect
-            - --leader-election-id=e1370669.selectdb.com
           # The release that these manifests belong to. Another release may not know the arguments above or may
           # need other permissions. IfNotPresent lets a restarted operator start from the image on the node while
           # the registry is unreachable.

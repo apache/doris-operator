@@ -232,7 +232,7 @@ func (dcgs *DisaggregatedComputeGroupsController) getMasterSqlClient(ctx context
 	}
 
 	// Connect to the master and run the SQL statement of system admin, because it is not excluded that the user can shrink be and fe at the same time
-	masterDBClient, err := mysql.NewDorisMasterSqlDB(dbConf, tlsConfig, secret)
+	masterDBClient, err := connectDorisMaster(dbConf, tlsConfig, secret)
 	if err != nil {
 		klog.Errorf("getMasterSqlClient NewDorisMasterSqlDB failed for ddc %s namespace %s, get fe node connection err:%s", cluster.Namespace, cluster.Name, err.Error())
 		return nil, err

@@ -19,15 +19,21 @@ package computegroups
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"testing"
 
+	"github.com/DATA-DOG/go-sqlmock"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	operatorresource "github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
+	"github.com/jmoiron/sqlx"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
@@ -37,6 +43,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -544,5 +551,132 @@ func TestRemovedGroupClaimsAreDeleted(t *testing.T) {
 	case e := <-dcgs.K8srecorder.(*record.FakeRecorder).Events:
 		t.Fatalf("waiting for a Pod is not worth a Warning: %s", e)
 	default:
+	}
+}
+
+func TestGroupIdsByStatefulSet(t *testing.T) {
+	backend := func(host, id string) *mysql.Backend {
+		return &mysql.Backend{Host: host, Tag: `{"compute_group_name":"name","` + mysql.COMPUTE_GROUP_ID + `":"` + id + `"}`}
+	}
+	ids, err := groupIdsByStatefulSet([]*mysql.Backend{
+		backend("d-cg-1-0.d-cg-1.ns.svc.cluster.local", "id-1"), backend("d-cg-1-10.d-cg-1.ns.svc.cluster.local", "id-1"),
+		backend("d-cg-2-0", "id-2"), backend("10.0.0.7", "id-3"), backend("external", "id-3"),
+	})
+	if want := map[string]string{"d-cg-1": "id-1", "d-cg-2": "id-2"}; err != nil || !maps.Equal(ids, want) {
+		t.Errorf("got %v, %v, want %v", ids, err, want)
+	}
+	for _, tag := range []string{"", `{"location":"default"}`} {
+		if ids, err := groupIdsByStatefulSet([]*mysql.Backend{{Host: "d-cg-1-0", Tag: tag}}); err == nil {
+			t.Errorf("tag %q: got %v without an error", tag, ids)
+		}
+	}
+}
+
+// A compute group that is not in the cluster any more leaves Doris before its
+// workload goes. A cluster that was created again has no status of the group, so
+// Doris has to tell the id.
+func TestRemovedGroupLeavesDoris(t *testing.T) {
+	const show, drop = "show backends", `ALTER SYSTEM DROPP BACKEND "doris-cg2-0.doris-cg2:9050"`
+	unknown := errors.New("no FE answers")
+	for _, test := range []struct {
+		name     string
+		status   []dv1.ComputeGroupStatus
+		deleting bool
+		asked    int // connections that ask for the ids of all groups
+		listed   int // removed groups that Doris is asked to drop
+		err      error
+	}{
+		{name: "created again", asked: 1, listed: 1},
+		{name: "id not recorded yet", status: []dv1.ComputeGroupStatus{{UniqueId: "cg2"}}, asked: 1, listed: 2},
+		{name: "id recorded", status: []dv1.ComputeGroupStatus{{UniqueId: "cg2", ComputeGroupId: "id-2"}}, listed: 1},
+		{name: "Doris does not answer", asked: 1, err: unknown},
+		{name: "cluster being deleted", deleting: true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ddc := newTestDDC()
+			ddc.UID, ddc.Spec.FeSpec.Replicas = "ddc-uid", ptr.To(int32(1))
+			ddc.Spec.ComputeGroups, ddc.Status.ComputeGroupStatuses = []dv1.ComputeGroup{*newTestCG("cg1")}, test.status
+			if test.deleting {
+				ddc.DeletionTimestamp = ptr.To(metav1.Now())
+			}
+			dcgs := &DisaggregatedComputeGroupsController{}
+			var objects []client.Object
+			for _, id := range []string{"cg1", "cg2"} {
+				object := metav1.ObjectMeta{Name: "doris-" + id, Namespace: ddc.Namespace, Labels: dcgs.newCG2LayerSchedulerLabels(ddc.Name, id),
+					OwnerReferences: []metav1.OwnerReference{{Name: ddc.Name, UID: ddc.UID}}}
+				objects = append(objects, &appv1.StatefulSet{ObjectMeta: object}, &corev1.Service{ObjectMeta: object})
+			}
+			scheme := runtime.NewScheme()
+			for _, add := range []func(*runtime.Scheme) error{appv1.AddToScheme, corev1.AddToScheme, dv1.AddToScheme} {
+				if err := add(scheme); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c, recorder := fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(), record.NewFakeRecorder(10)
+			dcgs.K8sclient, dcgs.APIReader, dcgs.K8srecorder = c, c, recorder
+
+			asked, connected := 0, 0
+			doris := func(count *int, queries int, prepare func(sqlmock.Sqlmock)) func(mysql.DBConfig, *mysql.TLSConfig, *corev1.Secret) (*mysql.DB, error) {
+				return func(mysql.DBConfig, *mysql.TLSConfig, *corev1.Secret) (*mysql.DB, error) {
+					*count++
+					if test.err != nil {
+						return nil, test.err
+					}
+					raw, mock, err := sqlmock.New()
+					if err != nil {
+						t.Fatal(err)
+					}
+					for i := 0; i < queries; i++ {
+						rows := sqlmock.NewRows([]string{"Host", "HeartbeatPort", "Tag"})
+						for _, id := range []string{"1", "2"} {
+							rows.AddRow("doris-cg"+id+"-0.doris-cg"+id, 9050, `{"`+mysql.COMPUTE_GROUP_ID+`":"id-`+id+`"}`)
+						}
+						mock.ExpectQuery(show).WillReturnRows(rows)
+					}
+					prepare(mock)
+					mock.ExpectClose()
+					t.Cleanup(func() {
+						if err := mock.ExpectationsWereMet(); err != nil {
+							t.Error(err)
+						}
+					})
+					return &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}, nil
+				}
+			}
+			t.Cleanup(func() { connectDoris, connectDorisMaster = mysql.NewDorisSqlDB, mysql.NewDorisMasterSqlDB })
+			connectDoris = doris(&asked, 1, func(sqlmock.Sqlmock) {})
+			connectDorisMaster = doris(&connected, test.listed, func(mock sqlmock.Sqlmock) {
+				mock.ExpectExec(drop).WillReturnResult(sqlmock.NewResult(0, 0))
+			})
+
+			_, err := dcgs.ClearResources(context.Background(), ddc)
+			if !errors.Is(err, test.err) {
+				t.Fatalf("got error %v, want %v", err, test.err)
+			}
+			if asked != test.asked || connected != min(test.listed, 1) {
+				t.Errorf("asked for the ids %d times, connected to the master %d times", asked, connected)
+			}
+			for _, id := range []string{"cg1", "cg2"} {
+				for _, object := range []client.Object{&appv1.StatefulSet{}, &corev1.Service{}} {
+					err := c.Get(context.Background(), types.NamespacedName{Namespace: ddc.Namespace, Name: "doris-" + id}, object)
+					if stays := id == "cg1" || test.err != nil; stays && err != nil || !stays && !apierrors.IsNotFound(err) {
+						t.Errorf("%T of %s: %v", object, id, err)
+					}
+				}
+			}
+			var events []string
+			for len(recorder.Events) != 0 {
+				events = append(events, <-recorder.Events)
+			}
+			want := []string{"Warning " + string(sc.ComponentRemoved)}
+			if test.deleting {
+				want = nil
+			} else if test.err != nil {
+				want = []string{"Warning " + string(sc.CGSqlExecFailed)}
+			}
+			if !slices.EqualFunc(events, want, strings.HasPrefix) {
+				t.Errorf("got events %q, want %q", events, want)
+			}
+		})
 	}
 }

@@ -30,6 +30,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -98,13 +99,13 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 	svc := resource.BuildExternalService(dcr, dorisv1.Component_CN, config)
 	internalSVC := resource.BuildInternalService(dcr, dorisv1.Component_CN, config)
 
-	if err := k8s.ApplyService(ctx, cn.K8sclient, &internalSVC, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, cn.K8sclient, cn.K8srecorder, dcr, &internalSVC, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("cn controller sync apply internalService name=%s, namespace=%s, clusterName=%s failed.message=%s.",
 			internalSVC.Name, internalSVC.Namespace, dcr.Name, err.Error())
 		return err
 	}
 
-	if err := k8s.ApplyService(ctx, cn.K8sclient, &svc, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, cn.K8sclient, cn.K8srecorder, dcr, &svc, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("cn controller sync apply externalService name=%s, namespace=%s, clusterName=%s failed.message=%s.",
 			svc.Name, svc.Namespace, dcr.Name, err.Error())
 		return err
@@ -175,7 +176,7 @@ func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error
 	if cluster.Spec.CnSpec.AutoScalingPolicy != nil {
 		cs.HorizontalScaler = &dorisv1.HorizontalScaler{
 			Version: cluster.Spec.CnSpec.AutoScalingPolicy.Version,
-			Name:    cn.generateAutoScalerName(cluster),
+			Name:    resource.CNAutoscalerName(cluster),
 		}
 	}
 
@@ -245,13 +246,15 @@ func (cn *Controller) deployAutoScaler(ctx context.Context, policy dorisv1.AutoS
 }
 
 func (cn *Controller) ClearResources(ctx context.Context, dcr *dorisv1.DorisCluster) (bool, error) {
-	if dcr.Spec.CnSpec == nil && dcr.DeletionTimestamp.IsZero() && dcr.Status.CnStatus != nil {
+	if dcr.Spec.CnSpec == nil && dcr.DeletionTimestamp.IsZero() {
 		if s := scaling.Find(dcr.Status.Elasticity, "cn"); s != nil && s.CommittedReplicas > 0 {
 			return true, nil
 		}
-		reader := cn.Reader
-		if reader == nil {
-			reader = cn.K8sclient
+		// Most clusters without cnSpec never had a CN, so do not ask the API
+		// server about it on every reconcile.
+		var reader client.Reader = cn.K8sclient
+		if cn.Reader != nil && dcr.Status.CnStatus != nil {
+			reader = cn.Reader
 		}
 		var live appv1.StatefulSet
 		if err := reader.Get(ctx, client.ObjectKey{Namespace: dcr.Namespace, Name: dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_CN)}, &live); err == nil {
@@ -261,9 +264,6 @@ func (cn *Controller) ClearResources(ctx context.Context, dcr *dorisv1.DorisClus
 		} else if !apierrors.IsNotFound(err) {
 			return false, err
 		}
-	}
-	if dcr.Status.CnStatus == nil {
-		return true, nil
 	}
 	// clear autoscaler when autoscaler config deleted or the doriscluster deleted.
 	// guard the dereference, only calls ClearResources when CnSpec is nil.
@@ -283,7 +283,16 @@ func (cn *Controller) ClearResources(ctx context.Context, dcr *dorisv1.DorisClus
 
 func (cn *Controller) DeleteAutoscaler(ctx context.Context, dcr *dorisv1.DorisCluster) error {
 	if dcr.Status.CnStatus == nil || dcr.Status.CnStatus.HorizontalScaler == nil || dcr.Status.CnStatus.HorizontalScaler.Name == "" {
-		return nil
+		// A cluster that was created again has no status, but it can own the
+		// autoscaler of the former cluster.
+		var former autoscalingv2.HorizontalPodAutoscaler
+		if err := cn.K8sclient.Get(ctx, client.ObjectKey{Namespace: dcr.Namespace, Name: resource.CNAutoscalerName(dcr)}, &former); err != nil {
+			return client.IgnoreNotFound(err)
+		}
+		if k8s.ValidateResourceOwner(dcr, &former) != nil {
+			return nil
+		}
+		return client.IgnoreNotFound(cn.K8sclient.Delete(ctx, &former))
 	}
 
 	autoScalerName := dcr.Status.CnStatus.HorizontalScaler.Name

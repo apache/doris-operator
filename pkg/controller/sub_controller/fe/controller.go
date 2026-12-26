@@ -39,13 +39,12 @@ type Controller struct {
 }
 
 func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisCluster) (bool, error) {
-	// A cluster using an external FE may never have had managed FE resources.
-	if cluster.Status.FEStatus == nil {
-		return true, nil
-	}
-
 	if cluster.Spec.FeSpec == nil {
 		return fc.ClearCommonResources(ctx, cluster, v1.Component_FE)
+	}
+
+	if cluster.Status.FEStatus == nil {
+		return true, nil
 	}
 
 	if err := fc.RecycleResources(ctx, cluster, v1.Component_FE); err != nil {
@@ -120,12 +119,12 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	svc := resource.BuildExternalService(cluster, v1.Component_FE, config)
 	//create or update fe external and domain search service, update the status of fe on src.
 	internalService := resource.BuildInternalService(cluster, v1.Component_FE, config)
-	if err := k8s.ApplyService(ctx, fc.K8sclient, &internalService, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, fc.K8sclient, fc.K8srecorder, cluster, &internalService, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("fe controller sync apply internalService name=%s, namespace=%s, clusterName=%s failed.message=%s.",
 			internalService.Name, internalService.Namespace, cluster.Name, err.Error())
 		return err
 	}
-	if err := k8s.ApplyService(ctx, fc.K8sclient, &svc, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, fc.K8sclient, fc.K8srecorder, cluster, &svc, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("fe controller sync apply external service name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			svc.Name, svc.Namespace, cluster.Name, err.Error())
 		return err

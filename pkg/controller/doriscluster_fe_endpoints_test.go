@@ -27,6 +27,7 @@ import (
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -221,6 +222,42 @@ func TestCheckFEAvailable(t *testing.T) {
 	if wait, ok := condition.From(err); !ok || !wait.Waiting || wait.Reason != condition.ReasonWaitFEAvailable {
 		t.Fatalf("expected BE to wait for missing endpoints, got %v", err)
 	}
+	// No FE will ever appear if the cluster declares none.
+	withoutFE := cluster.DeepCopy()
+	withoutFE.Spec.FeSpec = nil
+	err = d.CheckFEAvailable(ctx, withoutFE, dorisv1.Component_BE)
+	if blocked, ok := condition.From(err); !ok || blocked.Waiting || blocked.Reason != condition.ReasonInvalidConfiguration ||
+		!strings.Contains(err.Error(), "feSpec") || !strings.Contains(err.Error(), "beSpec.feAddress") {
+		t.Fatalf("expected BE to ask for an FE, got %v", err)
+	}
+	if err := d.CheckFEAvailable(ctx, withoutFE, dorisv1.Component_CN); err != nil {
+		t.Fatalf("CN has an explicit address: %v", err)
+	}
+
+	// The Operator deletes the FE and its Service, so BE must not follow a
+	// template change now. A Service of the user can lead to an external FE.
+	own := []metav1.OwnerReference{resource.GetOwnerReference(withoutFE)}
+	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: dorisv1.GenerateExternalServiceName(cluster, dorisv1.Component_FE)}}
+	endpoints := &corev1.Endpoints{ObjectMeta: service.ObjectMeta, Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "192.0.2.1"}}}}}
+	deleting := service.DeepCopy()
+	deleting.OwnerReferences = own
+	for name, tc := range map[string]struct {
+		objects   []client.Object
+		available bool
+	}{
+		"the Service of the removed FE":  {objects: []client.Object{endpoints, deleting}},
+		"endpoints of a deleted Service": {objects: []client.Object{endpoints}},
+		"a Service of the user":          {objects: []client.Object{endpoints, service}, available: true},
+	} {
+		d.K8sclient = fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(tc.objects...).Build()
+		err := d.CheckFEAvailable(ctx, withoutFE, dorisv1.Component_BE)
+		if blocked, ok := condition.From(err); tc.available && err != nil || !tc.available && (!ok || blocked.Reason != condition.ReasonInvalidConfiguration) {
+			t.Errorf("%s: available %v, got %v", name, tc.available, err)
+		}
+		if err := d.CheckFEAvailable(ctx, cluster, dorisv1.Component_BE); err != nil {
+			t.Errorf("%s: the FE of the cluster is ready: %v", name, err)
+		}
+	}
 
 	readErr := errors.New("cannot read endpoints")
 	d.K8sclient = fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithInterceptorFuncs(interceptor.Funcs{
@@ -230,6 +267,17 @@ func TestCheckFEAvailable(t *testing.T) {
 	}).Build()
 	if err := d.CheckFEAvailable(ctx, cluster, dorisv1.Component_BE); !errors.Is(err, readErr) {
 		t.Fatalf("expected endpoint read failure, got %v", err)
+	}
+	d.K8sclient = fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(endpoints).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, ok := obj.(*corev1.Service); ok {
+				return readErr
+			}
+			return c.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+	if err := d.CheckFEAvailable(ctx, withoutFE, dorisv1.Component_BE); !errors.Is(err, readErr) {
+		t.Fatalf("expected Service read failure, got %v", err)
 	}
 }
 

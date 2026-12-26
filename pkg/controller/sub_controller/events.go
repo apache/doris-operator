@@ -88,6 +88,9 @@ var (
 	GracefulActionCompleted         EventReason = "GracefulActionCompleted"
 	GracefulActionFailed            EventReason = "GracefulActionFailed"
 	GracefulActionDisabled          EventReason = "GracefulActionDisabled"
+	// ComponentRemoved warns that the Operator deletes a component that is no
+	// longer in the cluster definition.
+	ComponentRemoved EventReason = "ComponentRemoved"
 	// SystemInitializationNonRoot warns that a custom systemInitialization
 	// init container runs as a non-root user.
 	SystemInitializationNonRoot EventReason = "SystemInitializationNonRoot"

@@ -114,7 +114,7 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	//initial fe status on start. in resource process step, may be use the status record the process.
 	dfc.initialFEStatus(ddc)
 
-	event, err := dfc.DefaultReconcileService(ctx, svcInternal)
+	event, err := dfc.DefaultReconcileService(ctx, ddc, svcInternal)
 	if err != nil {
 		if event != nil {
 			dfc.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)
@@ -123,7 +123,7 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 		return err
 	}
 
-	event, err = dfc.DefaultReconcileService(ctx, svc)
+	event, err = dfc.DefaultReconcileService(ctx, ddc, svc)
 	if err != nil {
 		if event != nil {
 			dfc.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)

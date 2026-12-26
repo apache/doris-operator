@@ -19,7 +19,10 @@ On its first reconciliation, the operator records a cluster-level default in
 - Existing clusters retain their previous Pod templates. Upgrading the operator
   does not migrate or restart them.
 - The recorded choice survives operator restarts and individual StatefulSet
-  deletion/recreation. Do not manually remove the policy annotation.
+  deletion/recreation. Do not manually remove the policy annotation. If it gets
+  lost, for example through `kubectl replace` or because the cluster resource is
+  created again over its former StatefulSets, the operator reads the choice from
+  the StatefulSets.
 
 A new-cluster component without a suitable PVC keeps its existing behavior and
 emits `RuntimeConfigStorageUnavailable`. Its StatefulSet is marked unavailable

@@ -59,14 +59,14 @@ func testOwner(ddc bool) client.Object {
 
 func TestPolicySurvivesWorkloadRecreation(t *testing.T) {
 	for _, ddc := range []bool{false, true} {
-		for _, scenario := range []string{"new", "status", "conditions", "legacy-owner", "foreign-owner"} {
+		for _, scenario := range []string{"new", "status", "conditions", "legacy-owner", "foreign-owner", "recreated", "replaced", "fixed-heap"} {
 			t.Run(map[bool]string{false: "dcr/", true: "ddc/"}[ddc]+scenario, func(t *testing.T) {
 				owner := testOwner(ddc)
 				st := testWorkload("8Gi")
 				objects := []client.Object{owner}
 				want := Auto
 				switch scenario {
-				case "status":
+				case "status", "replaced":
 					switch o := owner.(type) {
 					case *v1.DorisCluster:
 						o.Status.FEStatus = &v1.ComponentStatus{}
@@ -74,6 +74,8 @@ func TestPolicySurvivesWorkloadRecreation(t *testing.T) {
 						o.Status.FEStatus = dv1.FEStatus{ClusterId: "existing"}
 					}
 					want = Legacy
+				}
+				switch scenario {
 				case "conditions":
 					// The Operator records conditions when a policy check
 					// fails, before it saves the policy of a new cluster.
@@ -92,6 +94,26 @@ func TestPolicySurvivesWorkloadRecreation(t *testing.T) {
 						want = Legacy
 					}
 					st.OwnerReferences = []metav1.OwnerReference{{UID: uid}}
+					objects = append(objects, st)
+				case "recreated", "replaced", "fixed-heap":
+					// Only the FE sizes its heap. An old cluster can have a
+					// fixed size, and must not opt in with it.
+					script := prepareScript
+					want = Auto
+					switch scenario {
+					case "replaced":
+						// Another release wrote the StatefulSet.
+						script = "echo earlier\n" + script[strings.LastIndex(script, "adapt_heap "):]
+					case "fixed-heap":
+						script, want = fixedScript, Legacy
+					}
+					st.OwnerReferences = []metav1.OwnerReference{{UID: owner.GetUID()}}
+					for _, name := range []string{"cluster-be", "cluster-ms"} {
+						other := st.DeepCopy()
+						other.Name = name
+						objects = append(objects, other)
+					}
+					st.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: initName, Command: []string{"/bin/bash", "-ec", script}}}
 					objects = append(objects, st)
 				}
 				c := testClient(objects...)

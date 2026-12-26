@@ -31,7 +31,7 @@ var (
 )
 
 const (
-	// AnnotationReconcilePaused pauses DorisCluster reconciliation.
+	// AnnotationReconcilePaused pauses the reconciliation of a DorisCluster or DorisDisaggregatedCluster.
 	AnnotationReconcilePaused = "apache.org.doris/reconcile-paused"
 	// AnnotationReconcilePausedLegacy preserves compatibility with older SelectDB releases.
 	AnnotationReconcilePausedLegacy = "selectdb.com.doris/reconcile-paused"

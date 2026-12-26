@@ -19,8 +19,11 @@ package k8s
 
 import (
 	"fmt"
+	"slices"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -62,6 +65,38 @@ func validateOwnerReference(expected metav1.OwnerReference, existing client.Obje
 		}
 	}
 	return fmt.Errorf("resource %s/%s is not owned by %s (%s), refusing to adopt it", existing.GetNamespace(), existing.GetName(), expected.Name, expected.UID)
+}
+
+// LostOwner reports an object of cluster that has no owner, as "kubectl delete
+// --cascade=orphan" and restored backups leave behind. It still has the label of
+// the cluster and a name that the Operator generates. An object of the user with
+// copied labels has another name.
+func LostOwner(cluster, child client.Object) bool {
+	if len(child.GetOwnerReferences()) != 0 || !child.GetDeletionTimestamp().IsZero() {
+		return false
+	}
+	var label string
+	var names []string
+	switch cluster := cluster.(type) {
+	case *dorisv1.DorisCluster:
+		label = dorisv1.OwnerReference
+		names = append(names, resource.CNAutoscalerName(cluster))
+		for _, component := range []dorisv1.ComponentType{dorisv1.Component_FE, dorisv1.Component_BE, dorisv1.Component_CN, dorisv1.Component_Broker} {
+			names = append(names, dorisv1.GenerateComponentStatefulSetName(cluster, component),
+				dorisv1.GenerateInternalCommunicateServiceName(cluster, component), dorisv1.GenerateExternalServiceName(cluster, component))
+		}
+	case *dv1.DorisDisaggregatedCluster:
+		label = dv1.DorisDisaggregatedClusterName
+		if id := child.GetLabels()[dv1.DorisDisaggregatedComputeGroupUniqueId]; id != "" {
+			// The group may be gone from the cluster definition.
+			group := &dv1.ComputeGroup{UniqueId: id}
+			names = append(names, cluster.GetCGStatefulsetName(group), cluster.GetCGServiceName(group), cluster.GetCGExternalServiceName(group))
+		} else {
+			names = append(names, cluster.GetMSStatefulsetName(), cluster.GetMSServiceName(),
+				cluster.GetFEStatefulsetName(), cluster.GetFEServiceName(), cluster.GetFEInternalServiceName())
+		}
+	}
+	return child.GetLabels()[label] == cluster.GetName() && slices.Contains(names, child.GetName())
 }
 
 // ValidateServiceOwnership also checks compute group identity. DDC components

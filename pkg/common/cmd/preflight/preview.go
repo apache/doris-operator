@@ -26,7 +26,10 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
+	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -49,6 +52,8 @@ func (e identityProbeError) Unwrap() []error { return []error{errIdentityEvidenc
 // against live reads. Its write methods record hypothetical mutations only.
 type templateClient struct {
 	client.Client
+	// cluster adopts its objects without an owner.
+	cluster        client.Object
 	probes         probeRunner
 	live           bool
 	manifests      map[client.ObjectKey]*corev1.ConfigMap
@@ -74,7 +79,28 @@ func (c *templateClient) Get(ctx context.Context, key client.ObjectKey, obj clie
 			return nil
 		}
 	}
-	return c.Client.Get(ctx, key, obj, opts...)
+	err := c.Client.Get(ctx, key, obj, opts...)
+	if st, ok := obj.(*appsv1.StatefulSet); ok && err == nil {
+		c.adopt(st)
+	}
+	return err
+}
+
+func (c *templateClient) List(ctx context.Context, list client.ObjectList, opts ...client.ListOption) error {
+	err := c.Client.List(ctx, list, opts...)
+	if workloads, ok := list.(*appsv1.StatefulSetList); ok && err == nil {
+		for i := range workloads.Items {
+			c.adopt(&workloads.Items[i])
+		}
+	}
+	return err
+}
+
+// adopt shows a StatefulSet as the Operator has it when it renders the template.
+func (c *templateClient) adopt(st *appsv1.StatefulSet) {
+	if c.cluster != nil && k8s.LostOwner(c.cluster, st) {
+		st.OwnerReferences = []metav1.OwnerReference{resource.GetOwnerReference(c.cluster)}
+	}
 }
 
 func (c *templateClient) ReadImageIdentity(ctx context.Context, pod *corev1.Pod) (result corev1.ContainerStatus, err error) {

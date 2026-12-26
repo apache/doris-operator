@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/client-go/tools/record"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
@@ -45,7 +46,7 @@ func TestApplyServiceReturnsReadFailure(t *testing.T) {
 		patches++
 		return nil
 	}}).Build()
-	err := k8s.ApplyService(context.Background(), c, auditService(), resource.ServiceDeepEqual)
+	err := k8s.ApplyService(context.Background(), c, record.NewFakeRecorder(10), &dorisv1.DorisCluster{}, auditService(), resource.ServiceDeepEqual)
 	if !errors.Is(err, sentinel) || patches != 0 {
 		t.Fatalf("err=%v patches=%d", err, patches)
 	}

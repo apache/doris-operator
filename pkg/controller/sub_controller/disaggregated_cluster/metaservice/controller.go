@@ -143,7 +143,7 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 	dms.CheckSecretMountPath(ddc, ddc.Spec.MetaService.Secrets)
 	dms.CheckSecretExist(ctx, ddc, ddc.Spec.MetaService.Secrets)
 
-	event, err := dms.DefaultReconcileService(ctx, svc)
+	event, err := dms.DefaultReconcileService(ctx, ddc, svc)
 	if err != nil {
 		if event != nil {
 			dms.K8srecorder.Event(ddc, string(event.Type), string(event.Reason), event.Message)

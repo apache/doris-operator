@@ -26,10 +26,12 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
+	"strings"
 	"testing"
 )
 
@@ -37,6 +39,8 @@ func liveService() *corev1.Service {
 	return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "fe", Namespace: "test", Labels: map[string]string{"app": "fe"}}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeLoadBalancer, SessionAffinity: corev1.ServiceAffinityNone, LoadBalancerIP: "10.0.0.1", Selector: map[string]string{"app": "fe"}, Ports: []corev1.ServicePort{{Name: "query", Port: 9030, TargetPort: intstr.FromInt32(9030)}}}}
 }
 func TestApplyServiceCorrectsLiveDrift(t *testing.T) {
+	// The hash does not tell who changed loadBalancerIP.
+	named := map[string]string{"selector": "selector", "port": "ports", "type": "type", "sessionAffinity": "sessionAffinity", "publishNotReady": "publishNotReadyAddresses"}
 	for _, key := range []string{v1.ComponentResourceHash, dv1.DisaggregatedSpecHashValueAnnotation} {
 		for _, field := range []string{"selector", "port", "type", "loadBalancerIP", "sessionAffinity", "publishNotReady", "labels"} {
 			t.Run(key+"/"+field, func(t *testing.T) {
@@ -67,8 +71,19 @@ func TestApplyServiceCorrectsLiveDrift(t *testing.T) {
 				c := fake.NewClientBuilder().WithObjects(old).Build()
 				desired := liveService()
 				eq := func(n, o *corev1.Service) bool { return resource.ServiceDeepEqualWithAnnoKey(n, o, key) }
-				if err := k8s.ApplyService(context.Background(), c, desired, eq); err != nil {
+				recorder := record.NewFakeRecorder(10)
+				if err := k8s.ApplyService(context.Background(), c, recorder, &v1.DorisCluster{}, desired, eq); err != nil {
 					t.Fatal(err)
+				}
+				if setting := named[field]; setting == "" && len(recorder.Events) != 0 {
+					t.Errorf("event without a known manual change: %s", <-recorder.Events)
+				} else if setting != "" {
+					if len(recorder.Events) != 1 {
+						t.Fatalf("%d events about the manual change", len(recorder.Events))
+					}
+					if event := <-recorder.Events; !strings.HasPrefix(event, "Warning ServiceReverted ") || !strings.Contains(event, " fe: "+setting+".") {
+						t.Errorf("event about the manual change: %s", event)
+					}
 				}
 				got := &corev1.Service{}
 				if err := c.Get(context.Background(), client.ObjectKeyFromObject(old), got); err != nil {
@@ -88,6 +103,41 @@ func TestApplyServiceCorrectsLiveDrift(t *testing.T) {
 		}
 	}
 }
+
+// Only a manual change gets an event. A change of the cluster and the first
+// write after an upgrade also differ from the live Service.
+func TestApplyServiceFollowsTheClusterWithoutEvent(t *testing.T) {
+	for name, change := range map[string]func(live, desired *corev1.Service){
+		"changed cluster": func(live, desired *corev1.Service) {
+			resource.ServiceDeepEqual(live, live.DeepCopy())
+			desired.Spec.Type = corev1.ServiceTypeNodePort
+		},
+		"Service without a hash": func(live, _ *corev1.Service) {
+			live.Spec.Type = corev1.ServiceTypeNodePort
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			live, desired := liveService(), liveService()
+			change(live, desired)
+			wanted := desired.Spec.Type
+			c := fake.NewClientBuilder().WithObjects(live).Build()
+			recorder := record.NewFakeRecorder(10)
+			if err := k8s.ApplyService(context.Background(), c, recorder, &v1.DorisCluster{}, desired, resource.ServiceDeepEqual); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.Get(context.Background(), client.ObjectKeyFromObject(live), live); err != nil {
+				t.Fatal(err)
+			}
+			if live.Spec.Type != wanted {
+				t.Errorf("type %s, want %s", live.Spec.Type, wanted)
+			}
+			if len(recorder.Events) != 0 {
+				t.Errorf("unexpected event: %s", <-recorder.Events)
+			}
+		})
+	}
+}
+
 func TestServiceDefaultsAndAllocatedPortsAreEqual(t *testing.T) {
 	desired := liveService()
 	old := desired.DeepCopy()
@@ -129,8 +179,12 @@ func TestServiceLiveReconcileWithAPIDefaulting(t *testing.T) {
 	if err := c.Patch(ctx, service, client.RawPatch(types.MergePatchType, []byte(`{"spec":{"selector":{"app":"wrong"},"publishNotReadyAddresses":true}}`))); err != nil {
 		t.Fatal(err)
 	}
-	if err := k8s.ApplyService(ctx, c, liveService(), resource.ServiceDeepEqual); err != nil {
+	recorder := record.NewFakeRecorder(10)
+	if err := k8s.ApplyService(ctx, c, recorder, &v1.DorisCluster{}, liveService(), resource.ServiceDeepEqual); err != nil {
 		t.Fatal(err)
+	}
+	if event := <-recorder.Events; !strings.Contains(event, " fe: selector, publishNotReadyAddresses.") {
+		t.Errorf("event about the manual changes: %s", event)
 	}
 	got := &corev1.Service{}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(service), got); err != nil {
@@ -140,13 +194,13 @@ func TestServiceLiveReconcileWithAPIDefaulting(t *testing.T) {
 		t.Fatalf("incorrect repaired service: %+v", got.Spec)
 	}
 	rv := got.ResourceVersion
-	if err := k8s.ApplyService(ctx, c, liveService(), resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, c, recorder, &v1.DorisCluster{}, liveService(), resource.ServiceDeepEqual); err != nil {
 		t.Fatal(err)
 	}
 	if err := c.Get(ctx, client.ObjectKeyFromObject(service), got); err != nil {
 		t.Fatal(err)
 	}
-	if got.ResourceVersion != rv {
+	if got.ResourceVersion != rv || len(recorder.Events) != 0 {
 		t.Fatal("unchanged service was patched again")
 	}
 }
