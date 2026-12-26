@@ -139,7 +139,7 @@ func PreserveLegacySpread(desired, live *appsv1.StatefulSet, componentKey string
 	// Repair StatefulSet labels or strategy independently. Only a real Pod
 	// change should retire the previous preference.
 	preserveLegacyContainerDefaults(candidate, live)
-	if podTemplatesEqual(candidate, live) {
+	if KeepsPodTemplate(candidate, live) {
 		desired.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
 		next.PodAntiAffinity = anti
 		// A scale-only write still uses the old template. Mark it only when

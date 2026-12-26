@@ -309,8 +309,12 @@ func pinnedImage(requested, imageID string) string {
 	return repository + "@" + digest
 }
 
+// previousImage returns the image that the Pods of old run by digest. A
+// rollout that was halted before its first Pod leaves them all on an earlier
+// revision, and then the template names an image that never ran.
 func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet, main corev1.Container) (string, error) {
-	if image := pullableImage(main.Image); image != "" {
+	paused := operatorresource.RolloutPaused(old)
+	if image := pullableImage(main.Image); image != "" && !paused {
 		return image, nil
 	}
 	blocked := func(format string, args ...any) error {
@@ -327,12 +331,24 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 	if err := c.List(ctx, &pods, client.InNamespace(old.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
 		return "", err
 	}
+	updated := func(pod corev1.Pod) bool {
+		return metav1.IsControlledBy(&pod, old) &&
+			(old.Status.UpdateRevision == "" || pod.Labels[appsv1.ControllerRevisionHashLabelKey] == old.Status.UpdateRevision)
+	}
+	unstarted := paused && !slices.ContainsFunc(pods.Items, updated)
+	repository := operatorresource.ImageRepository(main.Image)
 	var digest string
 	starting := false
 	for _, pod := range pods.Items {
-		if !metav1.IsControlledBy(&pod, old) ||
-			(old.Status.UpdateRevision != "" && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != old.Status.UpdateRevision) {
+		if !metav1.IsControlledBy(&pod, old) || !unstarted && !updated(pod) {
 			continue
+		}
+		if unstarted {
+			for _, container := range pod.Spec.Containers {
+				if container.Name == main.Name {
+					repository = operatorresource.ImageRepository(container.Image)
+				}
+			}
 		}
 		starting = starting || (pod.DeletionTimestamp.IsZero() && stuckPodReason(&pod) == "")
 		for _, status := range pod.Status.ContainerStatuses {
@@ -358,7 +374,6 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 		// No Pod runs, for example at zero replicas, or none can start.
 		return "", condition.Block(condition.ReasonImageIdentityBlocked, err)
 	}
-	repository := operatorresource.ImageRepository(main.Image)
 	if repository == "" {
 		return "", blocked("no pullable image digest observed for %s", main.Image)
 	}

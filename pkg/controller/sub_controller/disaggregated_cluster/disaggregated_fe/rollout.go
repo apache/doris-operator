@@ -37,7 +37,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
-const feActionKey = "doris.disaggregated.cluster/fe-graceful-action"
+const feActionKey = resource.FrontendActionAnnotation
 
 // The UID is the durable boundary between selecting and waiting for rejoin.
 // A successful delete never needs a second write to record its outcome.
@@ -223,7 +223,8 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 		return waitFE("waiting for the FE StatefulSet controller to observe its template")
 	}
 	if !active {
-		if sts.Status.UpdatedReplicas == *sts.Spec.Replicas {
+		// A rollout that an administrator halted waits for the next change.
+		if sts.Status.UpdatedReplicas == *sts.Spec.Replicas || resource.RolloutPaused(sts) {
 			return nil
 		}
 		// No delete has been authorized yet. A template correction or

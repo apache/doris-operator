@@ -1,0 +1,212 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package resource
+
+import (
+	"encoding/json"
+	"maps"
+	"reflect"
+	"slices"
+	"strings"
+
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/hash"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+)
+
+// TemplateRecordAnnotation holds a templateRecord. It lives on the StatefulSet
+// because a change of the Pod template would replace the Pods.
+const TemplateRecordAnnotation = "doris.apache.org/template-record"
+
+// These annotations are set while the Operator itself replaces the Pods of a
+// disaggregated cluster.
+const (
+	ComputeGroupActionAnnotation = "doris.disaggregated.cluster/graceful-action"
+	FrontendActionAnnotation     = "doris.disaggregated.cluster/fe-graceful-action"
+)
+
+// templateRecord notes how the live Pod template differed from the cluster
+// when this Operator last wrote the StatefulSet. Without a valid record, an
+// earlier Operator wrote it last. That Operator patched the template, so a
+// setting that was removed from the cluster stayed. The first comparison
+// accepts such differences instead of replacing the Pods. Later comparisons
+// accept only the recorded ones, so new changes and manual edits are not missed.
+type templateRecord struct {
+	// Writer identifies the last write. After a rollback, an earlier Operator
+	// writes the StatefulSet without updating the record, which ends its
+	// validity.
+	Writer string `json:"writer"`
+	// Kept maps each accepted path to the value that the cluster asked for,
+	// or null if the cluster did not declare the setting.
+	Kept map[string]any `json:"kept,omitempty"`
+	// Paused is the update revision of a rollout that was halted by hand
+	// before this Operator took over.
+	Paused string `json:"paused,omitempty"`
+}
+
+// templateHashPrefix distinguishes the component hashes of this Operator from
+// those of earlier ones.
+const templateHashPrefix = "v2-"
+
+// templateWriter returns the component hash of the last write, which is empty
+// after the creation of some StatefulSets. An earlier Operator returns to a
+// former hash when a change of the cluster is reverted, while the change can
+// leave settings behind. Its writes are therefore identified by the Pod
+// template as well.
+func templateWriter(st *appsv1.StatefulSet) string {
+	writer := st.Annotations[v1.ComponentResourceHash] + st.Annotations[dv1.DisaggregatedSpecHashValueAnnotation]
+	if writer != "" && !strings.HasPrefix(writer, templateHashPrefix) {
+		writer += "/" + hash.HashObject(st.Spec.Template.Spec)
+	}
+	return writer
+}
+
+func readTemplateRecord(live *appsv1.StatefulSet) *templateRecord {
+	record := &templateRecord{}
+	raw := live.Annotations[TemplateRecordAnnotation]
+	if raw == "" || json.Unmarshal([]byte(raw), record) != nil || record.Writer != templateWriter(live) {
+		return nil
+	}
+	return record
+}
+
+// accepts reports whether the live template may keep a setting for which the
+// cluster asks for another value.
+func (r *templateRecord) accepts(path string, asked any) bool {
+	if r == nil {
+		return true
+	}
+	recorded, ok := r.Kept[path]
+	return ok && reflect.DeepEqual(recorded, asked)
+}
+
+// RecordTemplate updates the record on next, which is about to replace live.
+func RecordTemplate(desired, live, next *appsv1.StatefulSet) {
+	record := templateRecord{Writer: templateWriter(next)}
+	// A write that changes the Pod template also ends a halted rollout.
+	if kept, ok := keptSettings(desired, live); ok {
+		record.Kept = kept
+		if RolloutPaused(live) {
+			if rolloutUnknown(live) {
+				return
+			}
+			record.Paused = live.Status.UpdateRevision
+		}
+	}
+	data, _ := json.Marshal(record)
+	metav1.SetMetaDataAnnotation(&next.ObjectMeta, TemplateRecordAnnotation, string(data))
+}
+
+// KeepsPodTemplate reports whether the live Pod template stays as it is. A
+// write of other fields, such as replicas, must then leave it alone.
+func KeepsPodTemplate(desired, live *appsv1.StatefulSet) bool {
+	_, ok := keptSettings(desired, live)
+	return ok
+}
+
+// KeptSettings names the recorded settings in which the live Pod template
+// differs from the cluster until the next change of the template.
+func KeptSettings(live *appsv1.StatefulSet) []string {
+	record := readTemplateRecord(live)
+	if record == nil {
+		return nil
+	}
+	return slices.Sorted(maps.Keys(record.Kept))
+}
+
+// RolloutPaused reports a rollout that an administrator halted with a
+// partition or OnDelete before this Operator took over. The rollout stays
+// halted until the next change of the Pod template.
+func RolloutPaused(live *appsv1.StatefulSet) bool {
+	strategy := live.Spec.UpdateStrategy
+	if strategy.Type != appsv1.OnDeleteStatefulSetStrategyType &&
+		(strategy.RollingUpdate == nil || ptr.Deref(strategy.RollingUpdate.Partition, 0) == 0) {
+		return false
+	}
+	if live.Annotations[ComputeGroupActionAnnotation]+live.Annotations[FrontendActionAnnotation] != "" {
+		return false
+	}
+	if rolloutUnknown(live) {
+		return true
+	}
+	record, status := readTemplateRecord(live), live.Status
+	return status.UpdateRevision != "" && status.UpdatedReplicas < status.Replicas &&
+		(record == nil || record.Paused == status.UpdateRevision)
+}
+
+// rolloutUnknown reports a StatefulSet of an earlier Operator whose status
+// does not show yet whether its rollout is halted.
+func rolloutUnknown(live *appsv1.StatefulSet) bool {
+	return readTemplateRecord(live) == nil && live.Status.ObservedGeneration < live.Generation
+}
+
+// keptSettings compares the live Pod template with the desired one. It returns
+// true if no Pod has to be replaced, and the accepted differences by path with
+// the values that the cluster asks for.
+func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
+	want := normalizedPodTemplate(desired.Spec.Template, desired.Spec.Template)
+	have := normalizedPodTemplate(live.Spec.Template, desired.Spec.Template)
+	if equality.Semantic.DeepEqual(want, have) {
+		return nil, len(RemovedPodLabels(desired, live)) == 0
+	}
+	kept, record := map[string]any{}, readTemplateRecord(live)
+	var asked, found map[string]any
+	convertJSON(want, &asked)
+	convertJSON(have, &found)
+	acceptUndeclared("", asked, found, record, kept)
+	// Earlier Operators computed another limit from the same configuration.
+	const grace = "terminationGracePeriodSeconds"
+	askedPod, foundPod := asked["spec"].(map[string]any), found["spec"].(map[string]any)
+	if value := askedPod[grace]; foundPod[grace] != value && record.accepts("spec."+grace, value) {
+		foundPod[grace], kept["spec."+grace] = value, value
+	}
+	have = corev1.PodTemplateSpec{}
+	convertJSON(found, &have)
+	return kept, equality.Semantic.DeepEqual(want, have) && len(RemovedPodLabels(desired, live)) == 0
+}
+
+func convertJSON(from, to any) {
+	data, _ := json.Marshal(from)
+	_ = json.Unmarshal(data, to)
+}
+
+// acceptUndeclared drops the accepted settings that the cluster does not
+// declare from found. A patch always replaces whole lists, so only the fields
+// of nested objects can be left over.
+func acceptUndeclared(path string, asked, found map[string]any, record *templateRecord, kept map[string]any) {
+	for key, value := range found {
+		next, declared := asked[key]
+		if !declared {
+			if record.accepts(path+key, nil) {
+				delete(found, key)
+				kept[path+key] = nil
+			}
+			continue
+		}
+		a, isObject := next.(map[string]any)
+		b, wasObject := value.(map[string]any)
+		if isObject && wasObject {
+			acceptUndeclared(path+key+".", a, b, record, kept)
+		}
+	}
+}

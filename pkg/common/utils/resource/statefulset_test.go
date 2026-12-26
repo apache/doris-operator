@@ -111,6 +111,7 @@ func TestLegacyReadinessProbe(t *testing.T) {
 	const curl = "curl --fail --silent --output /dev/null "
 	const tls = "--cacert /ca --cert /cert --key /key "
 	config := map[string]interface{}{TLS_CA_CERTIFICATE_PATH_KEY: "/ca", TLS_CERTIFICATE_PATH_KEY: "/cert", TLS_PRIVATE_KEY_PATH_KEY: "/key"}
+	spaces := map[string]interface{}{TLS_CA_CERTIFICATE_PATH_KEY: "/ca ", TLS_CERTIFICATE_PATH_KEY: "/cert\t", TLS_PRIVATE_KEY_PATH_KEY: " /key "}
 	cases := []struct {
 		name   string
 		probe  *corev1.Probe
@@ -119,13 +120,16 @@ func TestLegacyReadinessProbe(t *testing.T) {
 		{"fqdn", buildFQDNReadinessExecProbe("false", nil, 8030, "/health"), dns + curl + "http://$host:8030/health"},
 		{"fqdn_tls", buildFQDNReadinessExecProbe("true", config, 8030, "/health"), dns + curl + tls + "https://$host:8030/health"},
 		{"localhost_tls", buildTLSReadinessExecProbe(config, 8030, "/health"), curl + tls + "https://localhost:8030/health"},
+		{"fqdn_tls_spaces", buildFQDNReadinessExecProbe("true", spaces, 8030, "/health"), dns + curl + "--cacert /ca  --cert /cert\t --key  /key  https://$host:8030/health"},
+		{"localhost_tls_spaces", buildTLSReadinessExecProbe(spaces, 8030, "/health"), curl + "--cacert /ca  --cert /cert\t --key  /key  https://localhost:8030/health"},
 	}
 	for _, tc := range cases {
 		for _, scenario := range []struct {
-			name             string
-			scale, duplicate bool
+			name                        string
+			scale, duplicate, partition bool
 		}{
-			{"upgrade", false, false}, {"scale", true, false}, {"upgrade_with_duplicates", false, true}, {"scale_with_duplicates", true, true},
+			{name: "upgrade"}, {name: "scale", scale: true}, {name: "upgrade_with_duplicates", duplicate: true},
+			{name: "scale_with_duplicates", scale: true, duplicate: true}, {name: "partition", partition: true},
 		} {
 			t.Run(tc.name+"/"+scenario.name, func(t *testing.T) {
 				desired := NewStatefulSet(dcr, nil, v1.Component_FE)
@@ -144,8 +148,11 @@ func TestLegacyReadinessProbe(t *testing.T) {
 					live.Spec.Replicas = GetInt32Pointer(1)
 					desired.Spec.Replicas = GetInt32Pointer(2)
 				}
-				if got := StatefulSetDeepEqual(&desired, live, false); got == scenario.scale {
-					t.Fatalf("equal = %v, scaling = %v", got, scenario.scale)
+				if scenario.partition {
+					live.Spec.UpdateStrategy.RollingUpdate.Partition = GetInt32Pointer(1)
+				}
+				if got, want := StatefulSetDeepEqual(&desired, live, false), !scenario.scale && !scenario.partition; got != want {
+					t.Fatalf("equal = %v, want %v", got, want)
 				}
 				c = &desired.Spec.Template.Spec.Containers[0]
 				if !slices.Equal(c.ReadinessProbe.Exec.Command, old.ReadinessProbe.Exec.Command) || !slices.Equal(c.Env, old.Env) {
@@ -170,7 +177,7 @@ func TestLegacyReadinessProbeWithTemplateChange(t *testing.T) {
 		{"key", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[6] = "/new-key" }},
 		{"image", func(c, l *corev1.Container) { c.Image = "changed" }},
 		{"probe_period", func(c, l *corev1.Container) { c.ReadinessProbe.PeriodSeconds++ }},
-		{"live_command", func(c, l *corev1.Container) { l.ReadinessProbe.Exec.Command[2] += " " }},
+		{"live_command", func(c, l *corev1.Container) { l.ReadinessProbe.Exec.Command[2] += " --insecure" }},
 		{"desired_command", func(c, l *corev1.Container) { c.ReadinessProbe.Exec.Command[2] += " " }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -201,6 +208,7 @@ func TestStatefulSetServiceAccountAlias(t *testing.T) {
 	if !StatefulsetDeepEqualWithKey(desired, live, "hash", false) {
 		t.Fatal("the API server's serviceAccount alias must not trigger an update")
 	}
+	RecordTemplate(desired, live, live)
 	for _, account := range []string{"other", ""} {
 		next := desired.DeepCopy()
 		next.Spec.Template.Spec.ServiceAccountName = account

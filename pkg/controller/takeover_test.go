@@ -23,12 +23,14 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/broker"
@@ -58,7 +60,9 @@ import (
 // TestTakeoverKeepsRunningPods upgrades the Operator under clusters of an
 // earlier release. Nothing in the clusters changes, so neither the upgrade nor
 // the first scale-out after it may change a Pod template, which would restart
-// every member that is already running.
+// every member that is already running. A rollout that an administrator halted
+// with a partition or OnDelete stays halted. The next change of a component
+// then brings its Pod template up to date in one step.
 //
 // Each file in testdata/takeover/<release> holds one cluster as that release
 // left it in a Kubernetes 1.26 API server, one JSON object per line: its
@@ -88,7 +92,13 @@ func TestTakeoverKeepsRunningPods(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The manager's cache sets the kind of the objects that it returns.
-	api := interceptor.NewClient(direct, interceptor.Funcs{Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+	writes := 0
+	api := interceptor.NewClient(direct, interceptor.Funcs{Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+		if _, ok := obj.(*appsv1.StatefulSet); ok {
+			writes++
+		}
+		return c.Patch(ctx, obj, patch, opts...)
+	}, Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
 		if err := c.Get(ctx, key, obj, opts...); err != nil {
 			return err
 		}
@@ -105,12 +115,25 @@ func TestTakeoverKeepsRunningPods(t *testing.T) {
 		release := filepath.Base(filepath.Dir(file))
 		name := strings.TrimSuffix(filepath.Base(file), ".json")
 		t.Run(release+"/"+name, func(t *testing.T) {
-			takeOver(t, api, restoreCluster(t, api, file, name))
+			takeOver(t, api, restoreCluster(t, api, file, name), &writes)
 		})
 	}
 }
 
-func takeOver(t *testing.T, api client.Client, cluster client.Object) {
+// takeoverReminders lists what the Operator tells about these clusters.
+var takeoverReminders = map[string][]string{
+	"dcr-init":    {"InitImageChangePending d-cn", "InitImageChangePending d-fe"},
+	"dcr-nonroot": {"WorkloadGroupPending d-be"},
+	"dcr-grace":   {"PodSettingsKept d-be"},
+	"dcr-paused":  {"RolloutPaused d-be", "RolloutPaused d-broker", "RolloutPaused d-cn", "RolloutPaused d-fe"},
+	"dcr-removed": {"PodSettingsKept d-be", "PodSettingsKept d-broker", "PodSettingsKept d-fe"},
+	"ddc":         {"InitImageChangePending d-ms", "WorkloadGroupPending d-limit"},
+	"ddc-grace":   {"PodSettingsKept d-w120", "PodSettingsKept d-w600", "ShutdownWaitUnknown d-variable"},
+	"ddc-paused":  {"RolloutPaused d-cg1", "RolloutPaused d-fe", "RolloutPaused d-ms"},
+	"ddc-removed": {"PodSettingsKept d-cg1", "PodSettingsKept d-fe", "PodSettingsKept d-ms"},
+}
+
+func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *int) {
 	ctx := context.Background()
 	recorder := record.NewFakeRecorder(1000)
 	var reconciler reconcile.Reconciler
@@ -137,22 +160,48 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object) {
 		}
 		return found
 	}
+	before := statefulSets()
+	sameTemplate := func(st *appsv1.StatefulSet) bool {
+		return equality.Semantic.DeepEqual(before[st.Name].Spec.Template, st.Spec.Template)
+	}
+	halted := func(st *appsv1.StatefulSet) bool {
+		status := before[st.Name].Status
+		return status.UpdatedReplicas < status.Replicas && sameTemplate(st)
+	}
+	// rollouts counts the changes of each Pod template.
+	rollouts := map[string]int{}
 	reconcileCluster := func() {
 		t.Helper()
 		for i := 0; i < 4; i++ {
 			// The test API server runs no StatefulSet controller.
-			for _, st := range statefulSets() {
+			last := statefulSets()
+			for _, st := range last {
 				replicas := *st.Spec.Replicas
 				st.Status.ObservedGeneration = st.Generation
 				st.Status.Replicas, st.Status.ReadyReplicas, st.Status.AvailableReplicas = replicas, replicas, replicas
-				st.Status.CurrentReplicas, st.Status.UpdatedReplicas = replicas, replicas
+				if !sameTemplate(st) {
+					st.Status.UpdateRevision = st.Name + "-next"
+				}
+				if !halted(st) {
+					st.Status.CurrentReplicas, st.Status.UpdatedReplicas = replicas, replicas
+					st.Status.CurrentRevision = st.Status.UpdateRevision
+				}
 				if err := api.Status().Update(ctx, st); err != nil {
 					t.Fatal(err)
 				}
 			}
+			*writes = 0
 			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
 				t.Fatal(err)
 			}
+			for name, st := range statefulSets() {
+				if last[name] != nil && !equality.Semantic.DeepEqual(last[name].Spec.Template, st.Spec.Template) {
+					rollouts[name]++
+				}
+			}
+		}
+		if *writes != 0 {
+			t.Errorf("the Operator still writes %d StatefulSets after four rounds", *writes)
 		}
 		if err := api.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
 			t.Fatal(err)
@@ -161,7 +210,6 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object) {
 			t.Errorf("the cluster is not reconciled: %+v", c)
 		}
 	}
-	before := statefulSets()
 	check := func(step string, added int32) {
 		t.Helper()
 		after := statefulSets()
@@ -174,6 +222,13 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object) {
 			if !equality.Semantic.DeepEqual(old.Spec.Template, st.Spec.Template) {
 				t.Errorf("%s changed the Pod template of %s, which restarts its running Pods:\n%s", step, name, diff.ObjectReflectDiff(old.Spec.Template, st.Spec.Template))
 			}
+			if halted(old) {
+				if !equality.Semantic.DeepEqual(old.Spec.UpdateStrategy, st.Spec.UpdateStrategy) {
+					t.Errorf("%s changed the update strategy of %s from %v to %v, which resumes its halted rollout", step, name, old.Spec.UpdateStrategy, st.Spec.UpdateStrategy)
+				}
+			} else if partition(st) != 0 {
+				t.Errorf("%s left partition %d on %s", step, partition(st), name)
+			}
 			if *st.Spec.Replicas != *old.Spec.Replicas+added {
 				t.Errorf("%s changed the replicas of %s from %d to %d", step, name, *old.Spec.Replicas, *st.Spec.Replicas)
 			}
@@ -185,6 +240,17 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object) {
 
 	reconcileCluster()
 	check("the upgrade", 0)
+	var reminders []string
+	for len(recorder.Events) != 0 {
+		words := strings.Fields(<-recorder.Events)
+		if reason := words[1]; words[0] == corev1.EventTypeWarning && (strings.HasSuffix(reason, "Pending") || strings.HasSuffix(reason, "Kept") || strings.HasSuffix(reason, "Paused") || strings.HasSuffix(reason, "Unknown")) {
+			reminders = append(reminders, reason+" "+words[2])
+		}
+	}
+	slices.Sort(reminders)
+	if got, want := slices.Compact(reminders), takeoverReminders[cluster.GetNamespace()]; !slices.Equal(got, want) {
+		t.Errorf("the Operator reminds of %q, want %q", got, want)
+	}
 
 	for _, obj := range scaleOut(cluster, statefulSets()) {
 		if err := api.Update(ctx, obj); err != nil {
@@ -193,6 +259,78 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object) {
 	}
 	reconcileCluster()
 	check("the first scale-out", 1)
+
+	clear(rollouts)
+	changeEnvironment(cluster)
+	if err := api.Update(ctx, cluster); err != nil {
+		t.Fatal(err)
+	}
+	reconcileCluster()
+	for name, st := range statefulSets() {
+		if rollouts[name] != 1 {
+			t.Errorf("the next change rewrote the Pod template of %s %d times, want 1", name, rollouts[name])
+		}
+		if partition(st) != 0 {
+			t.Errorf("the next change left partition %d on %s", partition(st), name)
+		}
+		pod := st.Spec.Template.Spec
+		if main := pod.Containers[0].Name; (main == "be" || main == "cn" || main == "compute") && ptr.Deref(pod.TerminationGracePeriodSeconds, 0) < 200 {
+			t.Errorf("the next change left %s only %d seconds to stop", name, ptr.Deref(pod.TerminationGracePeriodSeconds, 0))
+		}
+		if probe := pod.Containers[0].ReadinessProbe; probe != nil && probe.Exec != nil {
+			for _, argument := range probe.Exec.Command {
+				if argument != strings.TrimSpace(argument) {
+					t.Errorf("the next change left spaces around %q in the readiness probe of %s", argument, name)
+				}
+			}
+		}
+		if strings.HasSuffix(cluster.GetNamespace(), "-removed") {
+			// These clusters declared the settings for a while.
+			leftovers := pod
+			leftovers.Containers, leftovers.Volumes, leftovers.TerminationGracePeriodSeconds = nil, nil, nil
+			if inits := leftovers.InitContainers; len(inits) == 1 && inits[0].Name == resource.DefaultSystemInitContainerName {
+				leftovers.InitContainers = nil
+			}
+			if leftovers.Affinity != nil && leftovers.Affinity.PodAntiAffinity != nil {
+				leftovers.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = nil
+			}
+			want := corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, DNSPolicy: corev1.DNSClusterFirst, SchedulerName: corev1.DefaultSchedulerName,
+				SecurityContext: &corev1.PodSecurityContext{}, Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{}}}
+			if !equality.Semantic.DeepEqual(leftovers, want) {
+				t.Errorf("the next change left settings that the cluster no longer declares on %s:\n%s", name, diff.ObjectReflectDiff(want, leftovers))
+			}
+		}
+	}
+}
+
+func partition(st *appsv1.StatefulSet) int32 {
+	if update := st.Spec.UpdateStrategy.RollingUpdate; update != nil {
+		return ptr.Deref(update.Partition, 0)
+	}
+	return 0
+}
+
+// changeEnvironment makes a change to every component that replaces its Pods.
+func changeEnvironment(cluster client.Object) {
+	env := corev1.EnvVar{Name: "NEXT_CHANGE", Value: "1"}
+	switch cluster := cluster.(type) {
+	case *dorisv1.DorisCluster:
+		cluster.Spec.FeSpec.EnvVars = append(cluster.Spec.FeSpec.EnvVars, env)
+		cluster.Spec.BeSpec.EnvVars = append(cluster.Spec.BeSpec.EnvVars, env)
+		if cn := cluster.Spec.CnSpec; cn != nil {
+			cn.EnvVars = append(cn.EnvVars, env)
+		}
+		if broker := cluster.Spec.BrokerSpec; broker != nil {
+			broker.EnvVars = append(broker.EnvVars, env)
+		}
+	case *dv1.DorisDisaggregatedCluster:
+		cluster.Spec.MetaService.EnvVars = append(cluster.Spec.MetaService.EnvVars, env)
+		cluster.Spec.FeSpec.EnvVars = append(cluster.Spec.FeSpec.EnvVars, env)
+		for i := range cluster.Spec.ComputeGroups {
+			group := &cluster.Spec.ComputeGroups[i]
+			group.EnvVars = append(group.EnvVars, env)
+		}
+	}
 }
 
 // scaleOut adds one member to every component and returns the changed objects.

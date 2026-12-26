@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+
 	"github.com/FoundationDB/fdb-kubernetes-operator/api/v1beta2"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -168,7 +170,7 @@ func applyStatefulSet(ctx context.Context, k8sclient client.Client, reader clien
 	ev := equal(st, &est)
 
 	if create {
-		return CreateClientObject(ctx, k8sclient, st)
+		return CreateStatefulSet(ctx, k8sclient, st)
 	}
 
 	if ev {
@@ -181,26 +183,29 @@ func applyStatefulSet(ctx context.Context, k8sclient client.Client, reader clien
 	updated.Spec.Selector = st.Spec.Selector
 	updated.Spec.VolumeClaimTemplates = st.Spec.VolumeClaimTemplates
 	updated.Spec.Replicas = st.Spec.Replicas
-	updated.Spec.Template = *st.Spec.Template.DeepCopy()
-	// Preserve metadata supplied by other controllers and rollout tools.
-	templateMeta := est.Spec.Template.ObjectMeta.DeepCopy()
-	if templateMeta.Labels == nil {
-		templateMeta.Labels = map[string]string{}
+	keepTemplate := resource.KeepsPodTemplate(st, &est)
+	if !keepTemplate {
+		updated.Spec.Template = *st.Spec.Template.DeepCopy()
+		// Preserve metadata supplied by other controllers and rollout tools.
+		templateMeta := est.Spec.Template.ObjectMeta.DeepCopy()
+		if templateMeta.Labels == nil {
+			templateMeta.Labels = map[string]string{}
+		}
+		for _, key := range resource.RemovedPodLabels(st, &est) {
+			delete(templateMeta.Labels, key)
+		}
+		for key, value := range st.Spec.Template.Labels {
+			templateMeta.Labels[key] = value
+		}
+		if templateMeta.Annotations == nil {
+			templateMeta.Annotations = map[string]string{}
+		}
+		for key, value := range st.Spec.Template.Annotations {
+			templateMeta.Annotations[key] = value
+		}
+		updated.Spec.Template.ObjectMeta = *templateMeta
 	}
-	for _, key := range resource.RemovedPodLabels(st, &est) {
-		delete(templateMeta.Labels, key)
-	}
-	for key, value := range st.Spec.Template.Labels {
-		templateMeta.Labels[key] = value
-	}
-	if templateMeta.Annotations == nil {
-		templateMeta.Annotations = map[string]string{}
-	}
-	for key, value := range st.Spec.Template.Annotations {
-		templateMeta.Annotations[key] = value
-	}
-	updated.Spec.Template.ObjectMeta = *templateMeta
-	if st.Spec.UpdateStrategy.Type != "" {
+	if st.Spec.UpdateStrategy.Type != "" && !(keepTemplate && resource.RolloutPaused(&est)) {
 		updated.Spec.UpdateStrategy = st.Spec.UpdateStrategy
 	}
 	if st.Spec.RevisionHistoryLimit != nil {
@@ -220,28 +225,29 @@ func applyStatefulSet(ctx context.Context, k8sclient client.Client, reader clien
 	for key, value := range st.Annotations {
 		updated.Annotations[key] = value
 	}
+	resource.RecordTemplate(st, &est, updated)
 	return k8sclient.Patch(ctx, updated, client.MergeFromWithOptions(&est, client.MergeFromWithOptimisticLock{}))
+}
+
+// CreateStatefulSet creates st with a record of its Pod template.
+func CreateStatefulSet(ctx context.Context, c client.Client, st *appv1.StatefulSet) error {
+	resource.RecordTemplate(st, st, st)
+	return CreateClientObject(ctx, c, st)
 }
 
 // AdoptStatefulSetMetadata records ownership without rewriting an unchanged
 // Pod template, including when user preferences equal the previous defaults.
 func AdoptStatefulSetMetadata(ctx context.Context, c client.Client, desired, live *appv1.StatefulSet) error {
-	var updated *appv1.StatefulSet
+	updated := live.DeepCopy()
 	for _, key := range []string{resource.ManagedPodLabelKeys, resource.AffinityPolicyAnnotation} {
-		value := desired.Annotations[key]
-		if value == live.Annotations[key] {
-			continue
-		}
-		if updated == nil {
-			updated = live.DeepCopy()
-		}
-		if value == "" {
+		if value := desired.Annotations[key]; value == "" {
 			delete(updated.Annotations, key)
 		} else {
 			metav1.SetMetaDataAnnotation(&updated.ObjectMeta, key, value)
 		}
 	}
-	if updated == nil {
+	resource.RecordTemplate(desired, live, updated)
+	if maps.Equal(updated.Annotations, live.Annotations) {
 		return nil
 	}
 	return c.Patch(ctx, updated, client.MergeFromWithOptions(live, client.MergeFromWithOptimisticLock{}))
@@ -260,14 +266,6 @@ func GetStatefulSet(ctx context.Context, k8sclient client.Client, namespace, nam
 func CreateClientObject(ctx context.Context, k8sclient client.Client, object client.Object) error {
 	klog.Info("Creating resource service ", "namespace ", object.GetNamespace(), " name ", object.GetName(), " kind ", object.GetObjectKind().GroupVersionKind().Kind)
 	if err := k8sclient.Create(ctx, object); err != nil {
-		return err
-	}
-	return nil
-}
-
-func UpdateClientObject(ctx context.Context, k8sclient client.Client, object client.Object) error {
-	klog.Info("Updating resource service ", "namespace ", object.GetNamespace(), " name ", object.GetName(), " kind ", object.GetObjectKind())
-	if err := k8sclient.Update(ctx, object); err != nil {
 		return err
 	}
 	return nil

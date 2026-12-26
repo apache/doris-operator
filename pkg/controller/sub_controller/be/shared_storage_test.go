@@ -264,6 +264,9 @@ func TestSharedStorageLegacyConfigAdoption(t *testing.T) {
 	// Pre-649 Pods have the unscoped generated spread rule. The two
 	// compatibility checks must not trigger each other on scale-up.
 	old.Spec.Template.Spec.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution[0].PodAffinityTerm.LabelSelector.MatchLabels = nil
+	// Repairing a label or strategy that was edited by hand must not replace Pods either.
+	old.Labels[v1.ComponentLabelKey] = "edited"
+	old.Spec.UpdateStrategy.RollingUpdate = &apps.RollingUpdateStatefulSetStrategy{Partition: ptr.To(int32(1))}
 	if err = be.K8sclient.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}

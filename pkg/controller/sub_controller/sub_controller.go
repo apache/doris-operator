@@ -251,9 +251,7 @@ func (d *SubDefaultController) FindSecretTLSConfig(feConfMap map[string]interfac
 		return nil, ""
 	}
 
-	caCertFile := resource.GetString(feConfMap, resource.TLS_CA_CERTIFICATE_PATH_KEY)
-	clientCertFile := resource.GetString(feConfMap, resource.TLS_CERTIFICATE_PATH_KEY)
-	clientKeyFile := resource.GetString(feConfMap, resource.TLS_PRIVATE_KEY_PATH_KEY)
+	caCertFile, clientCertFile, clientKeyFile := resource.TLSPaths(feConfMap)
 	caFileName := path.Base(caCertFile)
 	clientCertFileName := path.Base(clientCertFile)
 	clientKeyFileName := path.Base(clientKeyFile)

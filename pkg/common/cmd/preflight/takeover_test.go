@@ -87,7 +87,15 @@ func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 		"dcr-default.json": nil,
 		"dcr-init.json":    {"d-fe still runs its systemInitialization command", "d-cn still runs its systemInitialization command"},
 		"dcr-nonroot.json": {"d-be keeps the template"},
+		"dcr-paused.json":  {"d-fe keeps an update that was halted", "d-be keeps an update that was halted", "d-cn keeps an update that was halted"},
+		"dcr-grace.json":   nil,
+		"dcr-removed.json": nil,
+		"dcr-shared.json":  nil,
+		"dcr-tls.json":     nil,
 		"ddc.json":         {"d-ms still runs its systemInitialization command", "d-limit keeps the template"},
+		"ddc-grace.json":   {"d-variable finds no number for grace_shutdown_wait_seconds in be.conf"},
+		"ddc-paused.json":  {"d-ms keeps an update that was halted", "d-fe keeps an update that was halted", "d-cg1 keeps an update that was halted"},
+		"ddc-removed.json": nil,
 	}
 	files, err := filepath.Glob(filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1", "*.json"))
 	if err != nil || len(files) != len(want) {

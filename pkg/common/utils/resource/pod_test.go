@@ -500,6 +500,19 @@ func TestBuildFQDNReadinessExecProbePassesTLSPathsAsArguments(t *testing.T) {
 	}
 }
 
+// Doris reads the paths without the spaces around them, and so must curl.
+func TestReadinessProbesTrimTLSPaths(t *testing.T) {
+	config := map[string]interface{}{TLS_CA_CERTIFICATE_PATH_KEY: "/tls/ca cert.pem  ", TLS_CERTIFICATE_PATH_KEY: "/tls/cert.pem\t", TLS_PRIVATE_KEY_PATH_KEY: " /tls/key.pem"}
+	want := []string{"/tls/ca cert.pem", "/tls/cert.pem", "/tls/key.pem"}
+	if got := buildFQDNReadinessExecProbe("true", config, 8030, HEALTH_API_PATH).Exec.Command[4:7]; !reflect.DeepEqual(got, want) {
+		t.Errorf("FQDN probe uses %q, want %q", got, want)
+	}
+	command := buildTLSReadinessExecProbe(config, 8030, HEALTH_API_PATH).Exec.Command
+	if got := []string{command[6], command[8], command[10]}; !reflect.DeepEqual(got, want) {
+		t.Errorf("localhost probe uses %q, want %q", got, want)
+	}
+}
+
 func TestBuildFQDNReadinessExecProbeWithoutTLSUsesArguments(t *testing.T) {
 	probe := buildFQDNReadinessExecProbe("false", nil, 8040, HEALTH_API_PATH)
 	wantArgs := []string{"doris-readiness-probe", "8040", HEALTH_API_PATH}
@@ -684,9 +697,13 @@ func TestBETerminationGracePeriodSeconds(t *testing.T) {
 	}{
 		{"defaults", "", 200},
 		{"explicit default wait", "grace_shutdown_wait_seconds = 120", 200},
-		{"wait only", "grace_shutdown_wait_seconds = 60", 140},
+		{"short wait keeps the default", "grace_shutdown_wait_seconds = 60", 200},
+		{"longer wait", "grace_shutdown_wait_seconds = 121", 201},
+		{"negative wait", "grace_shutdown_wait_seconds = -1\ngrace_shutdown_post_delay_seconds = 200", 250},
+		{"wait from an environment variable", "grace_shutdown_wait_seconds = ${DORIS_TEST_UNSET}\ngrace_shutdown_post_delay_seconds = 40", 210},
+		{"delay from an environment variable", "grace_shutdown_wait_seconds = 300\ngrace_shutdown_post_delay_seconds = ${DORIS_TEST_UNSET}", 380},
 		{"post-delay only", "grace_shutdown_post_delay_seconds = 120", 290},
-		{"both zero", "grace_shutdown_wait_seconds=0\ngrace_shutdown_post_delay_seconds=0", 50},
+		{"both zero", "grace_shutdown_wait_seconds=0\ngrace_shutdown_post_delay_seconds=0", 200},
 		{"trailing spaces", "grace_shutdown_wait_seconds = 0\ngrace_shutdown_post_delay_seconds = 180   \n", 230},
 		{"wait with whitespace", "grace_shutdown_wait_seconds = 300   \n", 380},
 		{"max int32", "grace_shutdown_wait_seconds=2147483647\ngrace_shutdown_post_delay_seconds=2147483647", 4294967344},
@@ -709,7 +726,11 @@ func TestBETerminationGracePeriodSeconds(t *testing.T) {
 
 func TestBETerminationRejectsInvalidSeconds(t *testing.T) {
 	for _, key := range []string{GRACE_SHUTDOWN_WAIT_SECONDS, GRACE_SHUTDOWN_POST_DELAY_SECONDS} {
-		for _, value := range []interface{}{"-1", "2147483648", "9223372036854775807", "bad", "", nil, 42} {
+		values := []interface{}{"2147483648", "9223372036854775807", "-2147483649", "bad", nil, 42}
+		if key == GRACE_SHUTDOWN_POST_DELAY_SECONDS {
+			values = append(values, "-1") // BE would never exit.
+		}
+		for _, value := range values {
 			var tpl corev1.PodTemplateSpec
 			err := AddBETerminationGracePeriodSeconds(&tpl, map[string]interface{}{key: value})
 			if err == nil || !strings.Contains(err.Error(), key) || tpl.Spec.TerminationGracePeriodSeconds != nil {

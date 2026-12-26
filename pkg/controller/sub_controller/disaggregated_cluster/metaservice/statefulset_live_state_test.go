@@ -49,3 +49,17 @@ func TestReconcileStatefulsetCorrectsActualReplicaDrift(t *testing.T) {
 		t.Fatalf("replica drift remains: %d", *got.Spec.Replicas)
 	}
 }
+
+// A new StatefulSet is not mistaken for one of an earlier Operator.
+func TestReconcileStatefulsetRecordsNewTemplate(t *testing.T) {
+	desired := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "component", Namespace: "audit"}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3))}}
+	c := fake.NewClientBuilder().Build()
+	controller := &DisaggregatedMSController{DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{K8sclient: c}}
+	if _, err := controller.reconcileStatefulset(context.Background(), desired, &dv1.DorisDisaggregatedCluster{}); err != nil {
+		t.Fatal(err)
+	}
+	got := &appsv1.StatefulSet{}
+	if err := c.Get(context.Background(), client.ObjectKeyFromObject(desired), got); err != nil || got.Annotations[resource.TemplateRecordAnnotation] == "" {
+		t.Fatalf("created %+v, error %v", got.ObjectMeta, err)
+	}
+}

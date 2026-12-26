@@ -199,48 +199,17 @@ func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error
 	return cn.ClassifyConfigPods(cluster, dorisv1.Component_CN, replicas)
 }
 
-// autoscaler represents start autoscaler or not.
+// applyStatefulSet keeps the live replicas if an autoscaler owns them or the
+// cluster does not declare any.
 func (cn *Controller) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, autoscaler bool) error {
-	//create or update the status. create statefulset return, must ensure the
-	var est appv1.StatefulSet
-	if err := cn.K8sclient.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
-		resource.AdoptAffinityPolicy(st)
-		return k8s.CreateClientObject(ctx, cn.K8sclient, st)
-	} else if err != nil {
-		klog.Errorf("CnController Sync create statefulset name=%s, namespace=%s error=%s", st.Name, st.Namespace, err.Error())
-		return err
-	}
-	if err := k8s.ValidateResourceOwnership(st, &est); err != nil {
-		return err
-	}
-	//if the spec is changed, update the status of cn on src.
 	excludeReplica := autoscaler || st.Spec.Replicas == nil
-	if excludeReplica {
-		st.Spec.Replicas = est.Spec.Replicas
-	}
-
-	//the statefulset equal should exclude pvc. pvc not allowed update when use statefulset manage, when use `operator` mode for management that pvc not allow updated in statetfulset spec.
-	cn.RestrictConditionsEqual(st, &est)
-	// Unlike a patch, a CN update replaces all template annotations.
-	for _, key := range []string{dorisv1.CNRestartAt, sub_controller.CoreConfigHashAnnotation} {
-		if prev, ok := est.Spec.Template.Annotations[key]; ok {
-			if _, supplied := st.Spec.Template.Annotations[key]; !supplied {
-				metav1.SetMetaDataAnnotation(&st.Spec.Template.ObjectMeta, key, prev)
-			}
+	return k8s.ApplyStatefulSetWithReader(ctx, cn.K8sclient, cn.APIReader, st, func(new, est *appv1.StatefulSet) bool {
+		if excludeReplica && est.Spec.Replicas != nil {
+			new.Spec.Replicas = est.Spec.Replicas
 		}
-	}
-	if !resource.StatefulSetDeepEqual(st, &est, excludeReplica) {
-		//if the replicas not zero, represent user have cancel autoscaler.
-		if st.Spec.Replicas != nil {
-			resource.MergeStatefulSets(st, est)
-			return k8s.UpdateClientObject(ctx, cn.K8sclient, st)
-		}
-
-		st.ResourceVersion = est.ResourceVersion
-		return k8s.UpdateClientObject(ctx, cn.K8sclient, st)
-	}
-
-	return k8s.AdoptStatefulSetMetadata(ctx, cn.K8sclient, st, &est)
+		cn.RestrictConditionsEqual(new, est)
+		return resource.StatefulSetDeepEqual(new, est, excludeReplica)
+	})
 }
 
 func (cn *Controller) deleteAutoScaler(ctx context.Context, dcr *dorisv1.DorisCluster) error {
