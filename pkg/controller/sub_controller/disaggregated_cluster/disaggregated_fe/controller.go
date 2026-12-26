@@ -95,7 +95,10 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 		ddc.Spec.FeSpec.Replicas = &electionNumber
 	}
 
-	confMap := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	confMap, err := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	if err != nil {
+		return err
+	}
 	svcInternal := dfc.newInternalService(ddc, confMap)
 	svc := dfc.newService(ddc, confMap)
 
@@ -104,7 +107,7 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 		return err
 	}
 	if resource.IsDisaggregatedFEIPMode(confMap) {
-		if err := dfc.CheckDisaggregatedFEAddressMode(ctx, ddc, dfc.feConfigMapName(ctx, ddc), confMap, st, func() ([]*mysql.Frontend, error) {
+		if err := dfc.CheckDisaggregatedFEAddressMode(ctx, ddc, dfc.feConfigMapName(ddc), confMap, st, func() ([]*mysql.Frontend, error) {
 			return dfc.readFrontends(ctx, ddc, confMap)
 		}); err != nil {
 			return err
@@ -404,7 +407,10 @@ func (dfc *DisaggregatedFEController) masterDB(ctx context.Context, cluster *v1.
 
 // dropFEBySQLClient only delete the fe nodes whose pod number is greater than the expected number (cluster.Spec.FeSpec.Replicas) by calling the drop_node interface
 func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8sclient client.Client, cluster *v1.DorisDisaggregatedCluster) error {
-	confMap := dfc.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+	confMap, err := dfc.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+	if err != nil {
+		return err
+	}
 	masterDBClient, err := dfc.masterDB(ctx, cluster, confMap)
 	if err != nil {
 		klog.Errorf("NewDorisMasterSqlDB failed, get fe node connection err:%s", err.Error())
@@ -460,17 +466,32 @@ func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8s
 }
 
 // feConfigMapName returns the ConfigMap whose fe.conf the FE uses.
-func (dfc *DisaggregatedFEController) feConfigMapName(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) string {
-	for _, cm := range ddc.Spec.FeSpec.ConfigMaps {
-		kcm, err := k8s.GetConfigMap(ctx, dfc.K8sclient, ddc.Namespace, cm.Name)
-		if err != nil {
-			continue
-		}
-		if _, ok := kcm.Data[resource.FE_RESOLVEKEY]; ok {
-			return cm.Name
-		}
+func (dfc *DisaggregatedFEController) feConfigMapName(ddc *v1.DorisDisaggregatedCluster) string {
+	if configMap := dfc.ConfigFile(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps); configMap != nil {
+		return configMap.Name
 	}
 	return ""
+}
+
+// checkVolumes returns the settings for the volumes. It holds an FE whose
+// metadata can be inside the containers, because a volume is at the default
+// directory instead of meta_dir.
+func (dfc *DisaggregatedFEController) checkVolumes(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (map[string]interface{}, bool, error) {
+	var live appv1.StatefulSet
+	key := types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.GetFEStatefulsetName()}
+	if err := dfc.K8sclient.Get(ctx, key, &live); err != nil {
+		return confMap, false, client.IgnoreNotFound(err)
+	}
+	var placed []string
+	for _, volume := range ddc.Spec.FeSpec.PersistentVolumes {
+		placed = append(placed, volume.MountPaths...)
+	}
+	if err := resource.CheckDefaultDirectory(&live, resource.FE_RESOLVEKEY, dfc.feConfigMapName(ddc), []string{dfc.GetFEMetaPath(confMap)}, placed,
+		"set meta_dir to "+dfc.GetFEMetaPath(nil)); err != nil {
+		return nil, false, condition.Block("StorageMigrationRequired", err)
+	}
+	settings, keep := dfc.VolumeSettings(&live, confMap, v1.DisaggregatedFE, &ddc.Spec.FeSpec.CommonSpec)
+	return settings, keep, nil
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
@@ -483,7 +504,17 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 		replicas = max(replicas, ddc.GetElectionNumber())
 		ddc.Spec.FeSpec.Replicas = &replicas
 	}
-	st := dfc.NewStatefulset(ddc, confMap)
+	// The template also depends on the configuration of the Meta Service.
+	if _, err := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps); err != nil {
+		return nil, err
+	}
+	volumes, keep, err := dfc.checkVolumes(ctx, ddc, confMap)
+	if err != nil {
+		return nil, err
+	}
+	st := dfc.NewStatefulset(ddc, volumes)
+	resource.MarkDefaultVolumes(st, keep)
+	dfc.RemindSkippedSettings(ddc, st.Name, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
 	init := resource.DisaggregatedSystemInitialization(&ddc.Spec.FeSpec.CommonSpec)
 	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, init, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err

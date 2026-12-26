@@ -24,6 +24,8 @@ import (
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/set"
 	apps "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -62,14 +64,25 @@ func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.D
 			return err
 		}
 		current := live.Spec.Template.Annotations[CoreConfigHashAnnotation]
-		if current == "" {
+		legacy := current == ""
+		skipped, unread := resource.SkippedMountedSettings(watched, component)
+		if legacy {
 			// Legacy workloads have only the status baseline. Do not roll
 			// every component just to add an annotation on Operator upgrade.
+			// Earlier releases took a file that they could not read as empty.
 			current = old.CoreConfigMapHashValue
-			if current == "" || current == hash {
+			if current == "" || current == hash || unread && current == set.Map2Hash(map[string]interface{}{}) {
 				status.CoreConfigMapHashValue = hash
 				return nil
 			}
+		}
+		if current != hash && len(skipped) != 0 {
+			// New Pods may not start with a broken line. Wait for its correction.
+			status.CoreConfigMapHashValue = current
+			if legacy {
+				return nil
+			}
+			hash = current
 		}
 		if current != hash {
 			// Let the StatefulSet accept a correction even when the previous

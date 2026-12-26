@@ -23,7 +23,9 @@ import (
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 )
 
 func Test_NewStatefulset(t *testing.T) {
@@ -159,6 +161,28 @@ func TestLegacyReadinessProbe(t *testing.T) {
 					t.Fatal("live probe and env were not preserved")
 				}
 			})
+		}
+	}
+}
+
+// 26.0.1 used the probe for FQDN mode if it could not read the configuration
+// file. The HTTP probe checks the same address.
+func TestLegacyReadinessProbeOfUnreadConfig(t *testing.T) {
+	const script = `host=$(hostname -f); (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && curl --fail --silent --output /dev/null http://$host:8030/api/health`
+	probe := func(port int, path string) *corev1.Probe {
+		return &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: path, Port: intstr.FromInt(port)}}}
+	}
+	for name, tc := range map[string]struct {
+		desired *corev1.Probe
+		kept    bool
+	}{
+		"same address": {probe(8030, HEALTH_API_PATH), true},
+		"other port":   {probe(8130, HEALTH_API_PATH), false},
+		"other path":   {probe(8030, "/api/ready"), false},
+	} {
+		live := newReadinessExecProbe([]string{"bash", "-c", script})
+		if kept := preserveLegacyReadinessCommand(tc.desired, live); kept != tc.kept || kept != equality.Semantic.DeepEqual(tc.desired.ProbeHandler, live.ProbeHandler) {
+			t.Errorf("%s: kept %t, want %t: %+v", name, kept, tc.kept, tc.desired.ProbeHandler)
 		}
 	}
 }

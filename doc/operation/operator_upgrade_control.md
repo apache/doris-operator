@@ -35,6 +35,7 @@ somebody edited the objects by hand, the Operator corrects it at once:
 | The replicas of a StatefulSet were changed by hand | Restores the number of replicas | |
 | A Service was edited by hand | Reverts the edit | `ServiceReverted` |
 | The ports are from a copy of `fe.conf` or `be.conf` that [Doris does not read](persistent_volume.md#several-copies-of-a-configuration-file) | Uses the ports of the right copy. This replaces each Pod once. | |
+| The ports, the file cache directory or the path of `krb5.conf` are the default ones, because the earlier release [could not read a line](persistent_volume.md#lines-that-the-operator-cannot-read) of the configuration file | Uses the values from the file. This replaces each Pod once. | |
 | The StatefulSets and Services have lost their owner, for example in a restored backup | Manages them again. The Pods stay. | `OwnerRestored` |
 | The earlier release has not applied a change of the resource yet | Applies the change | |
 
@@ -47,9 +48,9 @@ Before the upgrade, compare the StatefulSets of each cluster with its resource:
 - BE Pods that were added with `kubectl scale` stop without moving their data, and
   so do CN Pods that are not computation nodes. Add them to `replicas`, or
   [decommission them first](scale_up_down.md#manual-scale-in).
-- If a component has several copies of its configuration file, its volumes can be
-  mounted where Doris does not keep the data. The Operator does not update this
-  component until you have
+- If a component has several copies of its configuration file, or a line in it that
+  the earlier release could not read, its volumes can be mounted where Doris does
+  not keep the data. The Operator does not update this component until you have
   [moved the data](persistent_volume.md#volumes-that-followed-another-configuration-file).
   [Preflight](../non-root-k8s-preflight.md#existing-clusters) finds these
   components before the upgrade.
@@ -83,6 +84,9 @@ once and brings in everything that was kept until then.
 - Earlier releases computed another
   [grace period for BE, CN and compute groups](delete_cluster.md#check-be-settings-before-upgrading-the-operator).
   This difference alone does not replace Pods.
+- If earlier releases [could not read the configuration file](persistent_volume.md#lines-that-the-operator-cannot-read),
+  the Pods of FE, BE and CN do not declare the Arrow Flight port. They work without
+  this declaration, and the Services get the port at once.
 
 A `PodSettingsKept` Warning event names these settings:
 

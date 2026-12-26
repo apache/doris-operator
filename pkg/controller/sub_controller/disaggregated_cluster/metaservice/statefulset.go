@@ -136,6 +136,9 @@ func (dms *DisaggregatedMSController) NewMSContainer(ddc *v1.DorisDisaggregatedC
 	return c
 }
 
+// resolveFDBEndpoint returns the address in spec.metaService.fdb. It is empty
+// if the cluster leaves out fdb, which it may do: the address can also be in
+// the environment variable FDB_ENDPOINT of envVars.
 func (dms *DisaggregatedMSController) resolveFDBEndpoint(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) (string, error) {
 	msSpec := ddc.Spec.MetaService
 	if msSpec.FDB.Address != "" {
@@ -144,7 +147,7 @@ func (dms *DisaggregatedMSController) resolveFDBEndpoint(ctx context.Context, dd
 
 	ref := msSpec.FDB.ConfigMapNamespaceName
 	if ref.Namespace == "" || ref.Name == "" {
-		return "", fmt.Errorf("FDB address or ConfigMap reference is not configured")
+		return "", nil
 	}
 
 	// Referenced FDB ConfigMaps may be outside this Operator's cached
@@ -166,6 +169,10 @@ func (dms *DisaggregatedMSController) resolveFDBEndpoint(ctx context.Context, dd
 }
 
 func (dms *DisaggregatedMSController) newSpecificEnvs(fdbEndpoint string) []corev1.EnvVar {
+	// An empty variable would replace the one in envVars.
+	if fdbEndpoint == "" {
+		return nil
+	}
 	return []corev1.EnvVar{{
 		Name:  resource.FDB_ENDPOINT,
 		Value: fdbEndpoint,

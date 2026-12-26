@@ -159,7 +159,9 @@ The first observation of a legacy workload with no stored hash sets a baseline.
 The Operator watches only the ConfigMap at `/etc/doris`, the default
 `mountPath`. If Doris reads its configuration file
 [from another ConfigMap](persistent_volume.md#several-copies-of-a-configuration-file),
-the component has no automatic restart trigger.
+the component has no automatic restart trigger. A file with
+[a broken line](persistent_volume.md#lines-that-the-operator-cannot-read) restarts
+the component only after its correction.
 
 The Operator submits the latest template even while an earlier version is
 starting. A failed startup must not prevent a corrected template from being

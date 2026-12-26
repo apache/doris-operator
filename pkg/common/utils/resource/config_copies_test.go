@@ -38,7 +38,7 @@ func copies(component dorisv1.ComponentType, refs ...string) (*dorisv1.BaseSpec,
 	var configMaps []*corev1.ConfigMap
 	for _, ref := range refs {
 		name, dir, _ := strings.Cut(ref, ":")
-		data := map[string]string{getDefaultResolveKey(component): "log_dir = " + name + "\n"}
+		data := map[string]string{GetDefaultResolveKey(component): "log_dir = " + name + "\n"}
 		if name == "extras" {
 			data = map[string]string{"hdfs-site.xml": "<configuration/>"}
 		}
@@ -109,7 +109,8 @@ func TestCheckConfigCopies(t *testing.T) {
 		return dorisv1.PersistentVolume{Name: name, MountPath: dir}
 	}
 	follows := []dorisv1.PersistentVolume{disk("data", "")}
-	const logs = "/opt/apache-doris/be/log"
+	const logs, standard = "/opt/apache-doris/be/log", "/opt/apache-doris/be/storage"
+	one := []string{"used:"}
 	for _, tc := range []struct {
 		name    string
 		refs    []string
@@ -156,6 +157,24 @@ func TestCheckConfigCopies(t *testing.T) {
 				RecordTemplate(live, live, live)
 				live.Annotations[dorisv1.ComponentResourceHash] = "earlier Operator"
 			}},
+		// The earlier Operator could not read the file and used the default directory.
+		{name: "unread file", refs: one, conf: "/data/b", volumes: follows, mounted: []string{"data:" + standard},
+			want: []string{`keeps its data in /data/b (see be.conf in ConfigMap "used")`, "a volume of d-be is mounted at the default directory " + standard, "Then set the mountPath of this volume to /data/b."}},
+		{name: "unread file, two directories", refs: one, conf: "/data/a;/data/b", volumes: follows, mounted: []string{"data:" + standard},
+			want: []string{"in /data/a, /data/b (see", "set the mountPath of this volume to /data."}},
+		{name: "unread file, nothing in common", refs: one, conf: "/ssd/a;/hdd/b", volumes: follows, mounted: []string{"data:" + standard},
+			want: []string{"set storage_root_path to directories below " + standard + " and the mountPath of this volume to " + standard}},
+		{name: "unread file, one directory on the volume", refs: one, conf: standard + ";/data/b", volumes: follows, mounted: []string{"data:" + standard}, want: []string{"/data/b"}},
+		{name: "unread file, volume for logs as well", refs: one, conf: "/data/b", volumes: append(follows, disk("log", logs)), mounted: []string{"log:" + logs, "data:" + standard}, want: []string{"/data/b"}},
+		{name: "unread file, data moved", refs: one, conf: "/data/b", volumes: []dorisv1.PersistentVolume{disk("data", "/data/b/")}, mounted: []string{"data:" + standard}},
+		{name: "unread file, data moved below the volume", refs: one, conf: "/data/a;/data/b", volumes: []dorisv1.PersistentVolume{disk("data", "/data")}, mounted: []string{"data:" + standard}},
+		{name: "unread file, another directory chosen", refs: one, conf: "/data/b", volumes: []dorisv1.PersistentVolume{disk("data", "/data/c")}, mounted: []string{"data:" + standard}, want: []string{"/data/b"}},
+		{name: "default directory", refs: one, conf: standard + "/", volumes: follows, mounted: []string{"data:" + standard}},
+		{name: "the user chose the default directory", refs: one, conf: "/data/b", volumes: []dorisv1.PersistentVolume{disk("data", standard)}, mounted: []string{"data:" + standard}},
+		{name: "unread file of a computation node", refs: one, conf: "/data/b\nbe_node_role = computation", volumes: follows, mounted: []string{"data:" + standard}},
+		{name: "read by this Operator", refs: one, conf: "/data/b", volumes: follows, mounted: []string{"data:" + standard},
+			edit: func(_ *dorisv1.BaseSpec, live *appsv1.StatefulSet) { RecordTemplate(live, live, live) }},
+		{name: "unread first copy", conf: "/data/b", volumes: follows, mounted: []string{"data:" + standard}, want: []string{"volumes of d-be are mounted at " + standard, `Then remove "first" from`}},
 		// The user confirms that this image reads the other directory.
 		{name: "changed directory", conf: "/data/b", volumes: follows, mounted: []string{"data:/data/a"},
 			edit: func(spec *dorisv1.BaseSpec, _ *appsv1.StatefulSet) {
@@ -223,6 +242,7 @@ func TestCheckConfigCopiesOfFE(t *testing.T) {
 	spec.PersistentVolumes = []dorisv1.PersistentVolume{{Name: "meta"}}
 	live := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-fe"}, Spec: appsv1.StatefulSetSpec{
 		VolumeClaimTemplates: []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "meta"}}}}}
+	configMaps[0].Data["fe.conf"] = "meta_dir = ${meta_dir\n"
 	for dir, held := range map[string]bool{fe_meta_path: false, path.Dir(fe_meta_path): true, "/data/meta": true} {
 		live.Spec.Template.Spec.Containers = []corev1.Container{{Name: "fe", VolumeMounts: []corev1.VolumeMount{{Name: "meta", MountPath: dir}}}}
 		config, _, err := ResolveMountedConfigMaps(spec, configMaps, dorisv1.Component_FE)
@@ -231,6 +251,22 @@ func TestCheckConfigCopiesOfFE(t *testing.T) {
 		}
 		if err := CheckConfigCopies(spec, ConfigFiles(spec, configMaps, dorisv1.Component_FE), config, dorisv1.Component_FE, live); (err != nil) != held {
 			t.Errorf("metadata volume at %s: %v", dir, err)
+		}
+	}
+
+	// The earlier Operator could not read the only file.
+	spec, configMaps = copies(dorisv1.Component_FE, "used:")
+	configMaps[0].Data["fe.conf"] = "meta_dir = /data/meta\nLD_LIBRARY_PATH = ${LD_LIBRARY_PATH}:/lib\n"
+	live.Spec.Template.Spec.Containers = []corev1.Container{{Name: "fe", VolumeMounts: []corev1.VolumeMount{{Name: "meta", MountPath: fe_meta_path}}}}
+	for dir, want := range map[string]string{"": "Then set the mountPath of this volume to /data/meta.", "/data/meta": ""} {
+		spec.PersistentVolumes = []dorisv1.PersistentVolume{{Name: "meta", MountPath: dir}}
+		config, _, err := ResolveMountedConfigMaps(spec, configMaps, dorisv1.Component_FE)
+		if err != nil {
+			t.Fatal(err)
+		}
+		err = CheckConfigCopies(spec, ConfigFiles(spec, configMaps, dorisv1.Component_FE), config, dorisv1.Component_FE, live)
+		if (err != nil) != (want != "") || err != nil && !strings.Contains(err.Error(), want) {
+			t.Errorf("mountPath %q: got %v, want %q", dir, err, want)
 		}
 	}
 }

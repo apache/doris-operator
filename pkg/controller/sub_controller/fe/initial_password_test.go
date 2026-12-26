@@ -38,6 +38,7 @@ import (
 	kr "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 func rootTestCluster() *v1.DorisCluster {
@@ -73,7 +74,7 @@ func TestInitialRootPasswordOptIn(t *testing.T) {
 				}
 			}
 			old := fc.buildFEStatefulSet(cluster, config)
-			fc, _ = newFeController(t, &old)
+			fc, _ = newFeController(t, &old, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fe-config", Namespace: "ns"}})
 			got, err := fc.RenderStatefulSet(context.Background(), cluster, config)
 			if err != nil {
 				t.Fatal(err)
@@ -88,7 +89,7 @@ func TestInitialRootPasswordOptIn(t *testing.T) {
 func TestInitialRootPasswordMounts(t *testing.T) {
 	for _, mode := range []string{"image", "configmap", "heap and runtime"} {
 		t.Run(mode, func(t *testing.T) {
-			fc, _ := newFeController(t)
+			fc, _ := newFeController(t, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fe-config", Namespace: "ns"}})
 			cluster := rootTestCluster()
 			fe := cluster.Spec.FeSpec
 			cluster.Spec.AuthSecret = "management"
@@ -172,7 +173,6 @@ func TestInitialRootPasswordInvalidConfiguration(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			fc, _ := newFeController(t)
 			cluster := rootTestCluster()
 			config := map[string]interface{}{}
 			if tc.mutate != nil {
@@ -180,6 +180,11 @@ func TestInitialRootPasswordInvalidConfiguration(t *testing.T) {
 			} else {
 				config["initial_root_password"] = "never-echo-this"
 			}
+			var configMaps []client.Object
+			for _, ref := range resource.GetMountConfigMapInfo(cluster.Spec.FeSpec.ConfigMapInfo) {
+				configMaps = append(configMaps, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: ref.ConfigMapName, Namespace: "ns"}})
+			}
+			fc, _ := newFeController(t, configMaps...)
 			st, err := fc.RenderStatefulSet(context.Background(), cluster, config)
 			if reason, ok := condition.From(err); !ok || reason.Reason != condition.ReasonInvalidConfiguration || st != nil || strings.Contains(err.Error(), "never-echo-this") {
 				t.Fatalf("expected a safe configuration error, got %v", err)

@@ -20,6 +20,7 @@ package metaservice
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -31,6 +32,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
@@ -76,7 +78,10 @@ func (dms *DisaggregatedMSController) UpdateComponentStatus(obj client.Object) e
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
 
 	msSpec := ddc.Spec.MetaService
-	confMap := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
+	confMap, err := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
+	if err != nil {
+		return err
+	}
 	port := resource.GetPort(confMap, resource.BRPC_LISTEN_PORT)
 	msEndPoint := ddc.GetMSServiceName() + "." + ddc.Namespace + ":" + strconv.Itoa(int(port))
 	ddc.Status.MetaServiceStatus.MetaServiceEndpoint = msEndPoint
@@ -130,7 +135,10 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 		return condition.Block(condition.ReasonInvalidConfiguration, err)
 	}
 	msSpec := ddc.Spec.MetaService
-	confMap := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
+	confMap, err := dms.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, msSpec.ConfigMaps)
+	if err != nil {
+		return err
+	}
 	svc := dms.newService(ddc, confMap)
 
 	st, err := dms.RenderStatefulSet(ctx, ddc, confMap)
@@ -235,6 +243,11 @@ func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc
 		return nil, err
 	}
 	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
+	if fdbEndpoint == "" && !slices.ContainsFunc(ddc.Spec.MetaService.EnvVars, func(env corev1.EnvVar) bool { return env.Name == resource.FDB_ENDPOINT }) {
+		runtimeuser.Remind(dms.K8sclient, dms.K8srecorder, ddc, st.Name, string(sc.FDBAddressNotConfiged),
+			"has no FoundationDB address. Set spec.metaService.fdb.address, both the name and the namespace of the ConfigMap in spec.metaService.fdb.configMapNamespaceName, or FDB_ENDPOINT in spec.metaService.envVars.")
+	}
+	dms.RemindSkippedSettings(ddc, st.Name, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps)
 	init := resource.DisaggregatedSystemInitialization(&ddc.Spec.MetaService.CommonSpec)
 	if err := runtimeuser.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, init, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
 		return nil, err

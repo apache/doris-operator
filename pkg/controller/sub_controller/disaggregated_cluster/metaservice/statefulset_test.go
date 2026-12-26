@@ -19,7 +19,9 @@ package metaservice
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"strings"
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -27,6 +29,7 @@ import (
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -154,6 +157,65 @@ func TestSyncKeepsStatefulSetWhenFDBConfigMapIsInvalid(t *testing.T) {
 	gotEndpoint := live.Spec.Template.Spec.Containers[0].Env[0].Value
 	if gotEndpoint != oldEndpoint {
 		t.Fatalf("live FDB endpoint = %q, want preserved endpoint %q", gotEndpoint, oldEndpoint)
+	}
+}
+
+// fdb is optional in the CRD, because the address can be in envVars. An empty
+// variable of the Operator would replace it.
+func TestSyncWithoutFDBAddress(t *testing.T) {
+	own := corev1.EnvVar{Name: resource.FDB_ENDPOINT, Value: "fdb:own@fdb-0:4500"}
+	secret := corev1.EnvVar{Name: resource.FDB_ENDPOINT, ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+		LocalObjectReference: corev1.LocalObjectReference{Name: "fdb"}, Key: "endpoint"}}}
+	for name, tc := range map[string]struct {
+		fdb   dv1.FDB
+		env   []corev1.EnvVar
+		want  []corev1.EnvVar
+		warns bool
+	}{
+		"value in envVars":    {env: []corev1.EnvVar{own}, want: []corev1.EnvVar{own}},
+		"Secret in envVars":   {env: []corev1.EnvVar{secret}, want: []corev1.EnvVar{secret}},
+		"no address":          {warns: true},
+		"reference, no name":  {fdb: dv1.FDB{ConfigMapNamespaceName: dv1.NamespaceName{Namespace: "fdb-system"}}, warns: true},
+		"reference, no space": {fdb: dv1.FDB{ConfigMapNamespaceName: dv1.NamespaceName{Name: "fdb"}}, env: []corev1.EnvVar{own}, want: []corev1.EnvVar{own}},
+		// Kubernetes uses the last one.
+		"address and variable": {fdb: dv1.FDB{Address: "fdb:address@fdb-0:4500"}, env: []corev1.EnvVar{own}, want: []corev1.EnvVar{own, {Name: resource.FDB_ENDPOINT, Value: "fdb:address@fdb-0:4500"}}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			scheme := runtime.NewScheme()
+			if err := errors.Join(corev1.AddToScheme(scheme), appv1.AddToScheme(scheme)); err != nil {
+				t.Fatal(err)
+			}
+			recorder := record.NewFakeRecorder(20)
+			c := fake.NewClientBuilder().WithScheme(scheme).Build()
+			dms := &DisaggregatedMSController{DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{K8sclient: c, APIReader: c, K8srecorder: recorder}}
+			ddc := newFDBConfigMapTestDDC()
+			ddc.Spec.MetaService.FDB = tc.fdb
+			ddc.Spec.MetaService.CommonSpec = dv1.CommonSpec{Replicas: pointer.Int32(1), Image: "apache/doris:ms-4.1.6", EnvVars: tc.env,
+				ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: new(int64), RunAsGroup: new(int64)}}
+			if err := dms.Sync(context.Background(), ddc, nil); err != nil {
+				t.Fatal(err)
+			}
+			var st appv1.StatefulSet
+			if err := c.Get(context.Background(), types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.GetMSStatefulsetName()}, &st); err != nil {
+				t.Fatal(err)
+			}
+			var got []corev1.EnvVar
+			for _, env := range st.Spec.Template.Spec.Containers[0].Env {
+				if env.Name == resource.FDB_ENDPOINT {
+					got = append(got, env)
+				}
+			}
+			if !equality.Semantic.DeepEqual(got, tc.want) {
+				t.Errorf("the container has %+v, want %+v", got, tc.want)
+			}
+			warned := false
+			for len(recorder.Events) != 0 {
+				warned = strings.HasPrefix(<-recorder.Events, "Warning "+string(sc.FDBAddressNotConfiged)) || warned
+			}
+			if warned != tc.warns {
+				t.Errorf("warned about the missing address: %t, want %t", warned, tc.warns)
+			}
+		})
 	}
 }
 

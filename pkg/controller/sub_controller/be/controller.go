@@ -156,7 +156,7 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := be.CheckStorage(ctx, dcr, &st, plan); err != nil {
 		return nil, err
 	}
-	if err := be.CheckConfigCopies(ctx, dcr, &beSpec.BaseSpec, v1.Component_BE, config); err != nil {
+	if err := be.CheckConfigFile(ctx, dcr, &beSpec.BaseSpec, v1.Component_BE, config); err != nil {
 		return nil, err
 	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: beSpec.SystemInitMode, SkipDefaultSystemInit: beSpec.SkipDefaultSystemInit,

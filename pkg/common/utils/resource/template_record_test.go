@@ -124,6 +124,18 @@ func TestLeftoverSettingsWaitOnlyWhereNewPodsDoHarm(t *testing.T) {
 			}
 			live.Spec.Template.Spec.NodeSelector = nil
 
+			// An earlier Operator can have been unable to read the configuration file.
+			useDefaults, useConfig := live.DeepCopy(), desired.DeepCopy()
+			addConfigured(&useDefaults.Spec.Template.Spec, "/etc/krb5.conf", "/opt/apache-doris/be/log")
+			addConfigured(&useConfig.Spec.Template.Spec, "/etc/doris/krb5.conf", "/data/log")
+			if kept := KeepsPodTemplate(useConfig, useDefaults); kept != tc.kept {
+				t.Errorf("kept the krb5.conf and the temporary directory: %t, want %t", kept, tc.kept)
+			}
+			useConfig.Spec.Template.Spec.Containers[0].Env[0].Value = "changed"
+			if KeepsPodTemplate(useConfig, useDefaults) {
+				t.Error("missed a change of another variable")
+			}
+
 			// An earlier Operator can have used the ports of another configuration file.
 			useWebPort(&live.Spec.Template.Spec.Containers[0], 8140)
 			useWebPort(&desired.Spec.Template.Spec.Containers[0], 8040)
@@ -146,6 +158,47 @@ func TestLeftoverSettingsWaitOnlyWhereNewPodsDoHarm(t *testing.T) {
 			}
 		})
 	}
+}
+
+// The default fe.conf and be.conf set the Arrow Flight port. An earlier Operator
+// that could not read the file declared only the other ports, with their defaults.
+func TestMissingArrowFlightPortWaitsForNextChange(t *testing.T) {
+	render := func(config map[string]interface{}) *appsv1.StatefulSet {
+		st := recordedStatefulSet()
+		container := &st.Spec.Template.Spec.Containers[0]
+		container.Ports = getBeContainerPorts(config)
+		container.VolumeMounts = []corev1.VolumeMount{{Name: "data", MountPath: "/data1"}}
+		st.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "data"}}}
+		return st
+	}
+	live, desired := render(nil), render(map[string]interface{}{ARROW_FLIGHT_SQL_PORT: "8050"})
+	if !KeepsPodTemplate(desired, live) {
+		t.Fatal("a missing Arrow Flight port must not replace Pods")
+	}
+	if KeepsPodTemplate(render(map[string]interface{}{ARROW_FLIGHT_SQL_PORT: "8050", BE_PORT: "9160"}), live) {
+		t.Error("kept another port that is wrong")
+	}
+	RecordTemplate(desired, live, live)
+	if kept := KeptSettings(live); !slices.Equal(kept, []string{"spec.containers.ports"}) || !KeepsPodTemplate(desired, live) {
+		t.Errorf("recorded %q", kept)
+	}
+	if KeepsPodTemplate(render(map[string]interface{}{ARROW_FLIGHT_SQL_PORT: "8051"}), live) {
+		t.Error("missed the next change of the port")
+	}
+
+	// This Operator reads the file, so the port is a change by the user.
+	written := render(nil)
+	RecordTemplate(written, written, written)
+	if KeepsPodTemplate(desired, written) {
+		t.Error("missed a port that the user has added")
+	}
+}
+
+func addConfigured(pod *corev1.PodSpec, krb5, logs string) {
+	pod.Volumes = append(pod.Volumes, corev1.Volume{Name: "logs", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
+	container := &pod.Containers[0]
+	container.VolumeMounts = append(container.VolumeMounts, corev1.VolumeMount{Name: "logs", MountPath: logs})
+	container.Env = []corev1.EnvVar{{Name: "OTHER", Value: "same"}, {Name: KRB5_CONFIG, Value: krb5}}
 }
 
 func useWebPort(container *corev1.Container, port int32) {

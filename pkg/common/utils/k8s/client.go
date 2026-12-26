@@ -232,6 +232,7 @@ func applyStatefulSet(ctx context.Context, k8sclient client.Client, reader clien
 	}
 	delete(updated.Annotations, resource.ManagedPodLabelKeys)
 	delete(updated.Annotations, resource.AffinityPolicyAnnotation)
+	delete(updated.Annotations, resource.DefaultVolumesAnnotation)
 	for key, value := range st.Annotations {
 		updated.Annotations[key] = value
 	}
@@ -249,7 +250,7 @@ func CreateStatefulSet(ctx context.Context, c client.Client, st *appv1.StatefulS
 // Pod template, including when user preferences equal the previous defaults.
 func AdoptStatefulSetMetadata(ctx context.Context, c client.Client, desired, live *appv1.StatefulSet) error {
 	updated := live.DeepCopy()
-	for _, key := range []string{resource.ManagedPodLabelKeys, resource.AffinityPolicyAnnotation} {
+	for _, key := range []string{resource.ManagedPodLabelKeys, resource.AffinityPolicyAnnotation, resource.DefaultVolumesAnnotation} {
 		if value := desired.Annotations[key]; value == "" {
 			delete(updated.Annotations, key)
 		} else {

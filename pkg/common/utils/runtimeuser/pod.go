@@ -141,15 +141,20 @@ func PrepareBackend(ctx context.Context, c client.Client, owner client.Object, s
 	return prepare(ctx, c, policy.Recorder, owner, st, &policy, policy.SystemInitialization, migration)
 }
 
+// Remind records a Warning event about a workload. A preview shows it instead.
+func Remind(c client.Client, recorder record.EventRecorder, owner client.Object, workload, reason, message string) {
+	message = workload + " " + message
+	if observer, ok := c.(ReminderObserver); ok {
+		observer.ObserveReminder(message)
+	}
+	if recorder != nil {
+		recorder.Event(owner, corev1.EventTypeWarning, reason, message)
+	}
+}
+
 func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, init *dorisv1.SystemInitialization, migration *dorisv1.VolumePermissionMigration) (result error) {
 	remind := func(reason, format string, args ...any) {
-		message := st.Name + " " + fmt.Sprintf(format, args...)
-		if observer, ok := c.(ReminderObserver); ok {
-			observer.ObserveReminder(message)
-		}
-		if recorder != nil {
-			recorder.Event(owner, corev1.EventTypeWarning, reason, message)
-		}
+		Remind(c, recorder, owner, st.Name, reason, fmt.Sprintf(format, args...))
 	}
 	request, err := readMigrationRequest(migration)
 	if err != nil {

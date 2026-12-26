@@ -324,7 +324,7 @@ func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisC
 	if err := cn.CheckStorage(ctx, dcr, &cnStatefulSet, plan); err != nil {
 		return nil, err
 	}
-	if err := cn.CheckConfigCopies(ctx, dcr, &cnSpec.BaseSpec, dorisv1.Component_CN, config); err != nil {
+	if err := cn.CheckConfigFile(ctx, dcr, &cnSpec.BaseSpec, dorisv1.Component_CN, config); err != nil {
 		return nil, err
 	}
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cnSpec.SystemInitMode, SkipDefaultSystemInit: cnSpec.SkipDefaultSystemInit,

@@ -165,7 +165,8 @@ func (dfc *DisaggregatedFEController) newSpecificEnvs(ddc *v1.DorisDisaggregated
 
 	// get meta service endpoint and token
 	// msPort explain ms`s conf(doris_cloud.conf) instead of fe`s conf(fe.conf)
-	msConfMap := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps)
+	// RenderStatefulSet has already reported an error of this file.
+	msConfMap, _ := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps)
 	msPort := resource.GetPort(msConfMap, resource.BRPC_LISTEN_PORT)
 	msEndpoint := ddc.GetMSServiceName() + "." + ddc.Namespace + ":" + strconv.Itoa(int(msPort))
 	feEnvs = append(feEnvs,

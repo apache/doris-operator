@@ -200,7 +200,9 @@ dorisctl preflight -f cluster.yaml --operator-namespace doris-operator
 
 Without `--probe`, this creates nothing in the cluster. A component that the new
 Operator would not update is BLOCKED, for example because its
-[volumes followed another configuration file](operation/persistent_volume.md#volumes-that-followed-another-configuration-file).
+[volumes followed another configuration file](operation/persistent_volume.md#volumes-that-followed-another-configuration-file)
+or because it needs a setting that it
+[cannot read](operation/persistent_volume.md#lines-that-the-operator-cannot-read).
 
 For an existing cluster, Preflight previews the manifest with the
 annotations that the cluster keeps after the apply. The Operator records

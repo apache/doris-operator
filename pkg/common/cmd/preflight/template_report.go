@@ -137,6 +137,7 @@ func (r *report) renderFailure(check string, err error) {
 	var shutdown *resource.BEShutdownSettingError
 	var conflict *dv1.ServiceNameConflict
 	var copies *resource.ConfigCopyError
+	var unreadable *resource.UnreadableSettingError
 	classified, held := condition.From(err)
 	switch {
 	case errors.As(err, &copies):
@@ -149,6 +150,8 @@ func (r *report) renderFailure(check string, err error) {
 		r.add(blocked, check, "%s", conflict)
 	case errors.As(err, &shutdown):
 		r.add(blocked, check, "%s", shutdown)
+	case errors.As(err, &unreadable):
+		r.add(blocked, check, "%v", err)
 	case errors.As(err, &cleanup):
 		r.add(blocked, check, "%v", cleanup)
 	case errors.Is(err, errIdentityEvidence):

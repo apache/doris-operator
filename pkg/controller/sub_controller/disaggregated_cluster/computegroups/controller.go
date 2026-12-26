@@ -169,7 +169,10 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	if cg.Replicas == nil {
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
-	cvs := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.BE_RESOLVEKEY, cg.CommonSpec.ConfigMaps)
+	cvs, err := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.BE_RESOLVEKEY, cg.CommonSpec.ConfigMaps)
+	if err != nil {
+		return nil, err
+	}
 	st, err := dcgs.RenderStatefulSet(ctx, ddc, cg, cvs)
 	if err != nil {
 		return nil, err
@@ -982,7 +985,10 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupIds(ctx context.Co
 	// get host and port
 	// When the operator and dcr are deployed in different namespace, it will be inaccessible, so need to add the dcr svc namespace
 	host := ddc.GetFEVIPAddresss()
-	confMap := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	confMap, err := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	if err != nil {
+		return nil, err
+	}
 	queryPort := resource.GetPort(confMap, resource.QUERY_PORT)
 	cfg := mysql.NewDBConfig()
 	cfg.User = adminUserName
@@ -1073,15 +1079,43 @@ func hasGracefulAction(sts *appv1.StatefulSet) bool {
 	return sts.Annotations[gracefulActionAnnotation] != ""
 }
 
+// volumeSettings returns the settings for the volumes. It names a file cache
+// that is not on the volumes, because they stay at the default directories.
+func (dcgs *DisaggregatedComputeGroupsController) volumeSettings(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, cvs map[string]interface{}) (map[string]interface{}, bool, error) {
+	var live appv1.StatefulSet
+	key := types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.GetCGStatefulsetName(cg)}
+	if err := dcgs.K8sclient.Get(ctx, key, &live); err != nil {
+		return cvs, false, client.IgnoreNotFound(err)
+	}
+	settings, keep := dcgs.VolumeSettings(&live, cvs, dv1.DisaggregatedBE, &cg.CommonSpec)
+	if outside, mounted := dcgs.UnmountedCache(cvs, settings, &cg.CommonSpec); keep && len(outside) != 0 {
+		runtimeuser.Remind(dcgs.K8sclient, dcgs.K8srecorder, ddc, live.Name, "VolumesNotMoved", fmt.Sprintf(
+			"keeps its volumes at %s, because an earlier Operator release could not read be.conf and Kubernetes cannot change the volumes of a StatefulSet. "+
+				"The file cache in %s is not on a volume. To use the volumes, set file_cache_path to a directory on them.",
+			strings.Join(mounted, ", "), strings.Join(outside, ", ")))
+	}
+	return settings, keep, nil
+}
+
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, cvs map[string]interface{}) (*appv1.StatefulSet, error) {
 	if cg.Replicas == nil {
 		cg.Replicas = resource.GetInt32Pointer(1)
 	}
-	st, err := dcgs.newStatefulset(ddc, cg, cvs)
+	// The template also depends on the configuration of FE.
+	if _, err := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps); err != nil {
+		return nil, err
+	}
+	volumes, keep, err := dcgs.volumeSettings(ctx, ddc, cg, cvs)
+	if err != nil {
+		return nil, err
+	}
+	st, err := dcgs.newStatefulset(ddc, cg, volumes)
 	if err != nil {
 		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err))
 	}
+	resource.MarkDefaultVolumes(st, keep)
+	dcgs.RemindSkippedSettings(ddc, st.Name, resource.BE_RESOLVEKEY, cg.ConfigMaps)
 	policy := runtimeuser.BackendPolicy{SystemInitMode: cg.SystemInitMode, SkipDefaultSystemInit: cg.SkipDefaultSystemInit,
 		DefaultSystemInitResources: cg.DefaultSystemInitResources,
 		SystemInitialization:       resource.DisaggregatedSystemInitialization(&cg.CommonSpec),

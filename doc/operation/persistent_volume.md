@@ -59,9 +59,9 @@ kubectl get pvc
 | Reason | Action |
 |---|---|
 | WaitSharedPVC | Create the external claim in the cluster namespace. An existing Pending filesystem claim can proceed with WaitForFirstConsumer. |
-| InvalidConfiguration | Restore the last working configuration and move the shared files to a dedicated directory. A shared mount alone cannot prove a conflict existed before the edit. Use a separate Filesystem PVC for shared files. |
+| InvalidConfiguration | Restore the last working configuration and move the shared files to a dedicated directory. A shared mount alone cannot prove a conflict existed before the edit. Use a separate Filesystem PVC for shared files. If the message names a setting of a configuration file, correct [that line](#lines-that-the-operator-cannot-read). |
 | SharedStorageMigrationRequired | The old workload already contains overlapping mounts. Verify which files each replica actually uses and back up the data before moving shared files. |
-| StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. If the message names several ConfigMaps, the [volumes followed another configuration file](#volumes-that-followed-another-configuration-file). |
+| StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. If the message names a configuration file, the [volumes followed another configuration file](#volumes-that-followed-another-configuration-file). |
 
 The Operator holds an unsafe component without replacing its StatefulSet or
 creating, resizing or deleting its claims. Submit a corrected spec and configuration
@@ -90,11 +90,19 @@ and restore unsafe edits immediately on these workloads.
 ### Volumes that followed another configuration file
 
 A volume without a `mountPath` is mounted at the data directory from `fe.conf` or
-`be.conf`. Release 26.0.1 and earlier read this file from the first ConfigMap in
-the list that has it, even if Doris reads
-[another one](#several-copies-of-a-configuration-file). Doris then keeps its data
-inside the containers while the volumes stay empty, and every replaced Pod loses
-its data.
+`be.conf`. Release 26.0.1 and earlier can choose a directory that Doris does not
+use:
+
+- They read this file from the first ConfigMap in the list that has it, even if
+  Doris reads [another one](#several-copies-of-a-configuration-file).
+- If they [cannot read a line](#lines-that-the-operator-cannot-read) of the file,
+  they use the default directory, even if the file names another one. This also
+  affects `meta_dir` of the FE in a DorisDisaggregatedCluster.
+
+Doris then keeps its data inside the containers while the volumes stay empty, and
+every replaced Pod loses its data. If the image does not have the directory from
+the file, Doris does not start at all. The official images only have the default
+directories.
 
 The Operator does not update such a component. It reports
 `StorageMigrationRequired` with the ConfigMaps and the directories. The other
@@ -103,8 +111,12 @@ shows the same message before you upgrade the Operator, and you can follow the s
 steps with the earlier release.
 
 Move the data first. The correction replaces the Pods, and a restarted container
-loses its data too. In this example, BE keeps its data in the default directory,
-and the volumes are mounted at `/data/be`:
+loses its data too. Do not remove an unreadable line before that: the earlier
+release would move the volumes at once.
+
+In this example, BE keeps its data in the default directory, and the volumes are
+mounted at `/data/be`. After an unreadable line, it is the other way round: copy
+from the directory in the configuration file to the default directory.
 
 1. Back up important tables and stop the writes.
 2. Find the data. Compare both directories in a Pod:
@@ -114,11 +126,19 @@ and the volumes are mounted at `/data/be`:
      du -sh /opt/apache-doris/be/storage /data/be
    ```
 
-   If the data is on the volume, this image reads another file than the official
-   images. Name the directory of that file in the environment variable
-   `CONFIGMAP_MOUNT_PATH` in `envVars`, or remove the other copies from
-   `configMapInfo`. The volumes stay where they are, and you can skip the other
-   steps.
+   If the data is on the volume, do not copy anything:
+
+   - Several copies of the file: this image reads another file than the official
+     images. Name the directory of that file in the environment variable
+     `CONFIGMAP_MOUNT_PATH` in `envVars`, or remove the other copies from
+     `configMapInfo`. The volumes stay where they are, and you can skip the other
+     steps.
+   - An unreadable line: it was added to a working cluster, and the earlier release
+     moved the volumes at that moment. Go on with step 5. Anything that Doris has
+     written into the containers since then is lost.
+
+   If Doris has never started because the directory is missing, there is no data to
+   move. Go on with step 5.
 3. Stop Doris from moving tablets. Otherwise, a BE that restarts hands its tablets
    to another BE, which loses them if its data is already copied:
 
@@ -145,12 +165,22 @@ and the volumes are mounted at `/data/be`:
    For CN, use the Pods and the container `cn`. For FE, use the container `fe`, the
    file `/opt/apache-doris/fe/bin/fe.pid` and the directory `meta_dir`, which is
    `/opt/apache-doris/fe/doris-meta` by default.
-5. Right after the copies, remove the ConfigMap that Doris does not read from
-   `configMapInfo` of this component. If the message asks for it, also list the
-   volumes in `persistentVolumes` with their current names and the right
-   `mountPath`, because the names cannot change. The Operator then mounts the
-   volumes at the data directories and replaces each Pod once. Wait until all Pods
-   are ready again.
+5. Right after the copies, change the cluster as the last sentences of the message
+   say:
+
+   - Several copies of the file: remove the ConfigMap that Doris does not read from
+     `configMapInfo` of this component. If the message asks for it, also list the
+     volumes in `persistentVolumes` with their current names and the right
+     `mountPath`, because the names cannot change.
+   - An unreadable line: set the `mountPath` of the volume to the data directory.
+
+   The Operator then mounts the volumes at the data directories and replaces each
+   Pod once. Wait until all Pods are ready again.
+
+   The volume of an FE in a DorisDisaggregatedCluster stays at the default
+   directory. Set `meta_dir` to this directory instead, or remove it from
+   `fe.conf`. Then delete the FE Pods one after the other, and wait until each is
+   ready again.
 6. Set `disable_tablet_scheduler` to `false`, check the tables and start the writes
    again.
 
@@ -264,6 +294,39 @@ Release 26.0.1 and earlier always used the first ConfigMap in the list. After an
 upgrade, the Operator corrects the ports of the Services and Pods, which replaces
 each Pod once. If the data directories differ, the
 [volumes followed another configuration file](#volumes-that-followed-another-configuration-file).
+
+### Lines that the Operator cannot read
+
+The Operator reads the ports and directories of Doris from `fe.conf`, `be.conf`,
+`apache_hdfs_broker.conf` and `doris_cloud.conf`. Some lines need attention:
+
+| Line | What the Operator does |
+|---|---|
+| Refers to itself, such as `LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/opt/lib` | Reads it like a shell. `${LD_LIBRARY_PATH}` is the value from an earlier line, or empty. |
+| Is broken: `${` without `}`, settings that refer to each other in a circle, a wrong `\uXXXX`, or no name before `=` | Leaves out this setting only and names it in the Warning event `ConfigSettingsSkipped`. |
+| Is broken or refers to itself, and sets a port, a directory or another setting that the Operator needs | Does not update the components that depend on it. `Reconciled` is `False` with the reason `InvalidConfiguration` and names the setting. The Pods keep running. |
+
+The messages do not contain values. While a setting is left out, a change of the
+file does not [restart the Pods](runtime_config_persistence.md#roll-out-changes-to-startup-configuration),
+because new Pods may not start with it. The correction does.
+
+Release 26.0.1 and earlier left out the whole file because of such a line, and
+used the default ports and directories. After an upgrade, the Operator reads the
+other lines and corrects this:
+
+- If the file changes ports or the path of `krb5.conf`, it corrects the Services and
+  Pods, which replaces each Pod once. If only `arrow_flight_sql_port` is missing, it
+  adds this port to the Services. The Pods work without the declaration and get it
+  with their next change.
+- If the file changes the file cache directory of a compute node, it moves the volume
+  there, which also replaces each Pod once. The cache starts empty.
+- If the file names another data directory, the
+  [volumes followed another configuration file](#volumes-that-followed-another-configuration-file).
+  Remove the line only after you have moved the data.
+- The names of the volumes in a DorisDisaggregatedCluster can depend on the
+  directories, and Kubernetes cannot change them. Such volumes stay at the default
+  directories. The Warning event `VolumesNotMoved` tells if the file cache is not on
+  them. To use them, set `file_cache_path` to one of their directories.
 
 ### Example
 

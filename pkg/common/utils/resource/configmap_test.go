@@ -225,7 +225,7 @@ func TestIsComputationNode(t *testing.T) {
 func TestResolveMountedConfigMaps(t *testing.T) {
 	for _, role := range []dorisv1.ComponentType{"fe", "be", "cn"} {
 		t.Run(string(role), func(t *testing.T) {
-			file := getDefaultResolveKey(role)
+			file := GetDefaultResolveKey(role)
 			main, other := &corev1.ConfigMap{}, &corev1.ConfigMap{}
 			main.Name, main.Data = "core", map[string]string{file: "sys_log_level=INFO"}
 			other.Name, other.Data = "archive", map[string]string{file: "sys_log_level=ERROR"}

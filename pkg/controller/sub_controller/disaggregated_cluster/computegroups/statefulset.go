@@ -208,8 +208,8 @@ func (dcgs *DisaggregatedComputeGroupsController) newSpecificEnvs(ddc *dv1.Doris
 	var cgEnvs []corev1.EnvVar
 	stsName := ddc.GetCGStatefulsetName(cg)
 
-	//get fe config for find query port
-	confMap := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	//get fe config for find query port. RenderStatefulSet has already reported an error of this file.
+	confMap, _ := dcgs.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
 	fqp := resource.GetPort(confMap, resource.QUERY_PORT)
 	fqpStr := strconv.FormatInt(int64(fqp), 10)
 	//use fe service name as access address.

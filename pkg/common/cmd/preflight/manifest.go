@@ -254,8 +254,6 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 				api.source, api.target, api.reminders = nil, nil, nil
 				c.statefulSet, c.renderErr = item.render(ctx, &cluster, config)
 				c.finish(ctx, api, &cluster, config)
-			} else {
-				c.renderErr = fmt.Errorf("could not parse the referenced Doris component configuration")
 			}
 		}
 		components = append(components, c)
@@ -338,7 +336,7 @@ func disaggregatedComponents(ctx context.Context, api *templateClient, cluster *
 				}
 				values, err = resource.ParseDorisConfig([]byte(content), home, false)
 				if err != nil {
-					c.renderErr = fmt.Errorf("could not parse %s in ConfigMap %s", item.configFile, ref.Name)
+					c.renderErr = resource.ConfigFileError(item.configFile, ref.Name, err)
 					break
 				}
 			}

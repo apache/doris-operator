@@ -223,16 +223,26 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 	if value := askedPod[grace]; foundPod[grace] != value && record.accepts("spec."+grace, value) {
 		foundPod[grace], kept["spec."+grace] = value, value
 	}
+	acceptMissingPort(asked, found, record, kept)
 	have = corev1.PodTemplateSpec{}
 	convertJSON(found, &have)
 	return kept, equality.Semantic.DeepEqual(want, have) && len(RemovedPodLabels(desired, live)) == 0
 }
 
-// acceptConfigured accepts the ports and probes of the component container.
-// Earlier Operators took them from the configuration file that the cluster
-// lists first, which is not always the one that Doris reads.
+// acceptConfigured accepts the settings of the component container that depend
+// on its configuration file. Earlier Operators took them from the file that the
+// cluster lists first, which is not always the one that Doris reads, or took a
+// file that they could not read as empty.
 func acceptConfigured(asked, found map[string]any, record *templateRecord, kept map[string]any) {
 	next := asked["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)
+	accept := func(live map[string]any, list, name, field string) {
+		value, current := listEntry(next, list, name), listEntry(live, list, name)
+		path := "spec.containers." + list + "." + name
+		if value == nil || current == nil || reflect.DeepEqual(current[field], value[field]) || !record.accepts(path, value[field]) {
+			return
+		}
+		current[field], kept[path] = value[field], value[field]
+	}
 	for _, container := range found["spec"].(map[string]any)["containers"].([]any) {
 		live := container.(map[string]any)
 		if live["name"] != next["name"] {
@@ -245,7 +255,49 @@ func acceptConfigured(asked, found map[string]any, record *templateRecord, kept 
 			}
 			live[field], kept[path] = value, value
 		}
+		accept(live, "env", KRB5_CONFIG, "value")
+		volumes, _ := asked["spec"].(map[string]any)["volumes"].([]any)
+		for _, volume := range volumes {
+			if volume := volume.(map[string]any); volume["emptyDir"] != nil {
+				accept(live, "volumeMounts", volume["name"].(string), "mountPath")
+			}
+		}
 	}
+}
+
+// acceptMissingPort accepts that the component container does not declare the
+// Arrow Flight port. Earlier Operators left it out if they could not read the
+// configuration file, which sets it by default. The Service has the port, and
+// Kubernetes does not need the declaration in the Pod.
+func acceptMissingPort(asked, found map[string]any, record *templateRecord, kept map[string]any) {
+	const path = "spec.containers.ports"
+	next, _ := asked["spec"].(map[string]any)["containers"].([]any)
+	live, _ := found["spec"].(map[string]any)["containers"].([]any)
+	if len(next) == 0 || len(live) == 0 {
+		return
+	}
+	component := next[0].(map[string]any)
+	ports, _ := component["ports"].([]any)
+	others := slices.DeleteFunc(slices.Clone(ports), func(port any) bool {
+		return port.(map[string]any)["name"] == GetPortKey(ARROW_FLIGHT_SQL_PORT)
+	})
+	for _, container := range live {
+		if container := container.(map[string]any); container["name"] == component["name"] && len(others) < len(ports) &&
+			reflect.DeepEqual(container["ports"], others) && record.accepts(path, component["ports"]) {
+			container["ports"], kept[path] = component["ports"], component["ports"]
+		}
+	}
+}
+
+// listEntry returns the entry with a name from a list of a container, or nil.
+func listEntry(container map[string]any, list, name string) map[string]any {
+	entries, _ := container[list].([]any)
+	for _, entry := range entries {
+		if entry := entry.(map[string]any); entry["name"] == name {
+			return entry
+		}
+	}
+	return nil
 }
 
 func convertJSON(from, to any) {

@@ -268,7 +268,10 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 	if active && current.UID == action.UID && desired.Spec.Template.Spec.PriorityClassName != sts.Spec.Template.Spec.PriorityClassName {
 		return dfc.saveAction(ctx, sts, nil)
 	}
-	config := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	config, err := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
+	if err != nil {
+		return err
+	}
 	voters, err := rolloutTopology(sts, dfc.GetFEMetaPath(config))
 	if err != nil {
 		return err
