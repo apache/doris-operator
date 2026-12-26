@@ -142,9 +142,10 @@ func StatefulSetDeepEqual(new, old *appv1.StatefulSet, excludeReplicas bool) boo
 	}
 	candidate := new.DeepCopy()
 	changed := preserveLegacyContainerDefaults(candidate, old)
-	// Check both exceptions together. Scaling can reuse the live pod template,
-	// while any other managed difference keeps the desired template intact.
-	if !changed || !StatefulsetDeepEqualWithKey(candidate, old, v1.ComponentResourceHash, true) {
+	// Check both exceptions together. Writes of other fields, such as replicas
+	// or the update strategy, can reuse the live pod template, while any other
+	// difference in the template keeps the desired one intact.
+	if !changed || !KeepsPodTemplate(candidate, old) {
 		return false
 	}
 	new.Spec.Template.Spec.Containers = candidate.Spec.Template.Spec.Containers
@@ -236,7 +237,9 @@ func preserveLegacyReadinessCommand(desired, live *corev1.Probe) bool {
 		return false
 	}
 	// Never install a generated shell command. Retain only the exact live argv.
-	if !slices.Equal(live.Exec.Command, []string{"bash", "-c", script}) {
+	// The shell ignored spaces around the unquoted paths.
+	if len(live.Exec.Command) != 3 || !slices.Equal(live.Exec.Command[:2], []string{"bash", "-c"}) ||
+		!slices.Equal(strings.Fields(live.Exec.Command[2]), strings.Fields(script)) {
 		return false
 	}
 	desired.Exec.Command = slices.Clone(live.Exec.Command)
@@ -248,7 +251,7 @@ func StatefulsetDeepEqualWithKey(new, old *appv1.StatefulSet, annoKey string, ex
 		annoKey = v1.ComponentResourceHash
 	}
 	annotations := NewAnnotations(Annotations(new.Annotations))
-	annotations[annoKey] = hash.HashObject(statefulSetHashObject(new, excludeReplicas))
+	annotations[annoKey] = templateHashPrefix + hash.HashObject(statefulSetHashObject(new, excludeReplicas))
 	new.Annotations = annotations
 	if new.Name != old.Name || new.Namespace != old.Namespace {
 		return false
@@ -264,16 +267,11 @@ func StatefulsetDeepEqualWithKey(new, old *appv1.StatefulSet, annoKey string, ex
 			return false
 		}
 	}
-	if !statefulSetStrategyEqual(new.Spec.UpdateStrategy, old.Spec.UpdateStrategy) {
+	// Restoring the strategy would resume a rollout that was halted by hand.
+	if !statefulSetStrategyEqual(new.Spec.UpdateStrategy, old.Spec.UpdateStrategy) && !RolloutPaused(old) {
 		return false
 	}
-	return podTemplatesEqual(new, old) && equality.Semantic.DeepEqual(normalizedClaimTemplates(new.Spec.VolumeClaimTemplates), normalizedClaimTemplates(old.Spec.VolumeClaimTemplates))
-}
-
-func podTemplatesEqual(desired, live *appv1.StatefulSet) bool {
-	return len(RemovedPodLabels(desired, live)) == 0 && equality.Semantic.DeepEqual(
-		normalizedPodTemplate(desired.Spec.Template, desired.Spec.Template),
-		normalizedPodTemplate(live.Spec.Template, desired.Spec.Template))
+	return KeepsPodTemplate(new, old) && equality.Semantic.DeepEqual(normalizedClaimTemplates(new.Spec.VolumeClaimTemplates), normalizedClaimTemplates(old.Spec.VolumeClaimTemplates))
 }
 
 // hashStatefulsetObject contains the info for hash comparison.
@@ -312,9 +310,4 @@ func statefulSetHashObject(st *appv1.StatefulSet, excludeReplica bool) hashState
 		volumeClaimTemplates: st.Spec.VolumeClaimTemplates,
 		replicas:             replicas,
 	}
-}
-
-// MergeStatefulSets merge exist statefulset and new statefulset.
-func MergeStatefulSets(new *appv1.StatefulSet, old appv1.StatefulSet) {
-	MergeMetadata(&new.ObjectMeta, old.ObjectMeta)
 }

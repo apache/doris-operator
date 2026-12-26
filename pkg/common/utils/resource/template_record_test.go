@@ -1,0 +1,135 @@
+// Licensed to the Apache Software Foundation (ASF) under one
+// or more contributor license agreements.  See the NOTICE file
+// distributed with this work for additional information
+// regarding copyright ownership.  The ASF licenses this file
+// to you under the Apache License, Version 2.0 (the
+// "License"); you may not use this file except in compliance
+// with the License.  You may obtain a copy of the License at
+//
+//   http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing,
+// software distributed under the License is distributed on an
+// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+// KIND, either express or implied.  See the License for the
+// specific language governing permissions and limitations
+// under the License.
+
+package resource
+
+import (
+	"slices"
+	"testing"
+
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
+)
+
+func recordedStatefulSet() *appsv1.StatefulSet {
+	return &appsv1.StatefulSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "be", Generation: 2, Annotations: map[string]string{v1.ComponentResourceHash: "v2-hash"}},
+		Spec: appsv1.StatefulSetSpec{Selector: &metav1.LabelSelector{}, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{
+			Containers: []corev1.Container{{Name: "be", Image: "be:1"}}, TerminationGracePeriodSeconds: ptr.To(int64(200)),
+			Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{Weight: 20}}}}}}},
+		Status: appsv1.StatefulSetStatus{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 1, UpdateRevision: "new"},
+	}
+}
+
+func TestTemplateRecordNamesKeptSettings(t *testing.T) {
+	desired, live := recordedStatefulSet(), recordedStatefulSet()
+	pod := &live.Spec.Template.Spec
+	pod.TerminationGracePeriodSeconds = ptr.To(int64(120))
+	pod.NodeSelector = map[string]string{"kubernetes.io/arch": "arm64"}
+	pod.SecurityContext = &corev1.PodSecurityContext{FSGroup: ptr.To(int64(1000))}
+	pod.Affinity.PodAntiAffinity.RequiredDuringSchedulingIgnoredDuringExecution = []corev1.PodAffinityTerm{{TopologyKey: "kubernetes.io/hostname"}}
+	if kept := KeptSettings(live); kept != nil {
+		t.Fatalf("kept %q before the takeover", kept)
+	}
+	RecordTemplate(desired, live, live)
+	const want = `{"writer":"v2-hash","kept":{"spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution":null,"spec.nodeSelector":null,"spec.securityContext.fsGroup":null,"spec.terminationGracePeriodSeconds":200}}`
+	if got := live.Annotations[TemplateRecordAnnotation]; got != want {
+		t.Fatalf("got record %s, want %s", got, want)
+	}
+	if kept := KeptSettings(live); !slices.Equal(kept, []string{"spec.affinity.podAntiAffinity.requiredDuringSchedulingIgnoredDuringExecution", "spec.nodeSelector", "spec.securityContext.fsGroup", "spec.terminationGracePeriodSeconds"}) {
+		t.Fatalf("kept %q", kept)
+	}
+	if !KeepsPodTemplate(desired, live) {
+		t.Fatal("the recorded differences must not replace Pods")
+	}
+	// Differences inside a list are changes of the cluster, not leftovers.
+	for name, change := range map[string]func(*corev1.PodSpec){
+		"container setting": func(pod *corev1.PodSpec) { pod.Containers[0].ImagePullPolicy = corev1.PullAlways },
+		"container":         func(pod *corev1.PodSpec) { pod.Containers = append(pod.Containers, corev1.Container{Name: "sidecar"}) },
+		"declared value":    func(pod *corev1.PodSpec) { pod.DNSPolicy = corev1.DNSDefault },
+	} {
+		changed := recordedStatefulSet()
+		change(&changed.Spec.Template.Spec)
+		if KeepsPodTemplate(desired, changed) {
+			t.Errorf("%s: the takeover missed a real difference", name)
+		}
+	}
+	live.Annotations[v1.ComponentResourceHash] = "earlier Operator"
+	if kept := KeptSettings(live); kept != nil {
+		t.Fatalf("kept %q after a rollback", kept)
+	}
+}
+
+func TestRolloutPaused(t *testing.T) {
+	onDelete := func(st *appsv1.StatefulSet) { st.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType }
+	partition := func(n int32) func(*appsv1.StatefulSet) {
+		return func(st *appsv1.StatefulSet) {
+			st.Spec.UpdateStrategy.RollingUpdate = &appsv1.RollingUpdateStatefulSetStrategy{Partition: ptr.To(n)}
+		}
+	}
+	record := func(record string) func(*appsv1.StatefulSet) {
+		return func(st *appsv1.StatefulSet) { st.Annotations[TemplateRecordAnnotation] = record }
+	}
+	complete := func(st *appsv1.StatefulSet) { st.Status.UpdatedReplicas = 3 }
+	for _, tc := range []struct {
+		name  string
+		edits []func(*appsv1.StatefulSet)
+		want  bool
+	}{
+		{"partition", []func(*appsv1.StatefulSet){partition(2)}, true},
+		{"OnDelete", []func(*appsv1.StatefulSet){onDelete}, true},
+		{"default strategy", nil, false},
+		{"no partition", []func(*appsv1.StatefulSet){partition(0)}, false},
+		{"complete", []func(*appsv1.StatefulSet){partition(2), complete}, false},
+		{"no revision yet", []func(*appsv1.StatefulSet){onDelete, func(st *appsv1.StatefulSet) { st.Status.UpdateRevision = "" }}, false},
+		{"compute group rollout", []func(*appsv1.StatefulSet){onDelete, func(st *appsv1.StatefulSet) { st.Annotations[ComputeGroupActionAnnotation] = "{}" }}, false},
+		{"FE rollout", []func(*appsv1.StatefulSet){onDelete, func(st *appsv1.StatefulSet) { st.Annotations[FrontendActionAnnotation] = "{}" }}, false},
+		{"unobserved", []func(*appsv1.StatefulSet){partition(2), complete, func(st *appsv1.StatefulSet) { st.Generation++ }}, true},
+		{"unobserved without a partition", []func(*appsv1.StatefulSet){func(st *appsv1.StatefulSet) { st.Generation++ }}, false},
+		{"recorded", []func(*appsv1.StatefulSet){onDelete, record(`{"writer":"v2-hash","paused":"new"}`)}, true},
+		{"recorded and unobserved", []func(*appsv1.StatefulSet){onDelete, record(`{"writer":"v2-hash","paused":"new"}`), func(st *appsv1.StatefulSet) { st.Generation++ }}, true},
+		{"rollout of this Operator", []func(*appsv1.StatefulSet){onDelete, record(`{"writer":"v2-hash"}`)}, false},
+		{"unobserved rollout of this Operator", []func(*appsv1.StatefulSet){onDelete, record(`{"writer":"v2-hash"}`), func(st *appsv1.StatefulSet) { st.Generation++ }}, false},
+		{"next rollout", []func(*appsv1.StatefulSet){onDelete, record(`{"writer":"v2-hash","paused":"old"}`)}, false},
+		{"after a rollback", []func(*appsv1.StatefulSet){onDelete, record(`{"writer":"other"}`)}, true},
+		{"broken record", []func(*appsv1.StatefulSet){onDelete, record(`{`)}, true},
+	} {
+		st := recordedStatefulSet()
+		for _, edit := range tc.edits {
+			edit(st)
+		}
+		if got := RolloutPaused(st); got != tc.want {
+			t.Errorf("%s: paused = %t, want %t", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestUnknownBEShutdownSettings(t *testing.T) {
+	config, err := ParseDorisConfig([]byte("grace_shutdown_wait_seconds = ${DORIS_TEST_UNSET}\ngrace_shutdown_post_delay_seconds = 40\n"), "", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := UnknownBEShutdownSettings(config); !slices.Equal(got, []string{GRACE_SHUTDOWN_WAIT_SECONDS}) {
+		t.Fatalf("unknown settings %q", got)
+	}
+	if got := UnknownBEShutdownSettings(nil); got != nil {
+		t.Fatalf("unknown settings %q without a configuration", got)
+	}
+}

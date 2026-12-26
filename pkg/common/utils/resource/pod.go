@@ -19,6 +19,7 @@ package resource
 
 import (
 	"fmt"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -122,12 +123,17 @@ const (
 	fqdnReadinessScript    = fqdnDNSCheck + `curl --fail --silent --output /dev/null "http://${host}:${1}${2}"`
 )
 
+// TLSPaths returns the paths of the CA certificate, the certificate and the
+// private key in a Doris configuration. Doris ignores spaces around them.
+func TLSPaths(config map[string]interface{}) (ca, cert, key string) {
+	path := func(name string) string { return strings.TrimSpace(GetString(config, name)) }
+	return path(TLS_CA_CERTIFICATE_PATH_KEY), path(TLS_CERTIFICATE_PATH_KEY), path(TLS_PRIVATE_KEY_PATH_KEY)
+}
+
 func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}, port int32, path string) *corev1.Probe {
 	var command []string
 	if enableTLS == "true" {
-		caCert := GetString(config, TLS_CA_CERTIFICATE_PATH_KEY)
-		clientCert := GetString(config, TLS_CERTIFICATE_PATH_KEY)
-		clientKey := GetString(config, TLS_PRIVATE_KEY_PATH_KEY)
+		caCert, clientCert, clientKey := TLSPaths(config)
 		command = []string{
 			"bash", "-c",
 			fqdnTLSReadinessScript,
@@ -152,9 +158,7 @@ func buildFQDNReadinessExecProbe(enableTLS string, config map[string]interface{}
 }
 
 func buildTLSReadinessExecProbe(config map[string]interface{}, port int32, path string) *corev1.Probe {
-	caCert := GetString(config, TLS_CA_CERTIFICATE_PATH_KEY)
-	clientCert := GetString(config, TLS_CERTIFICATE_PATH_KEY)
-	clientKey := GetString(config, TLS_PRIVATE_KEY_PATH_KEY)
+	caCert, clientCert, clientKey := TLSPaths(config)
 	command := []string{
 		"curl",
 		"--fail", "--silent", "--output", "/dev/null",
@@ -1198,17 +1202,36 @@ func (e *BEShutdownSettingError) Error() string {
 	return fmt.Sprintf("be.conf: %s must be an integer between 0 and 2147483647", e.key)
 }
 
+// UnknownBEShutdownSettings names the shutdown settings without a value. BE does
+// not start with a blank one, so be.conf refers to an environment variable of
+// the BE container, which the Operator does not see.
+func UnknownBEShutdownSettings(config map[string]interface{}) []string {
+	var keys []string
+	for _, key := range []string{GRACE_SHUTDOWN_WAIT_SECONDS, GRACE_SHUTDOWN_POST_DELAY_SECONDS} {
+		if raw, ok := config[key].(string); ok && strings.TrimSpace(raw) == "" {
+			keys = append(keys, key)
+		}
+	}
+	return keys
+}
+
 // AddBETerminationGracePeriodSeconds sets the total shutdown budget for BE,
 // CN and compute group Pods. Both settings are Int32 in be.conf. Parse them
-// once and add in int64 so even the largest valid inputs fit.
+// once and add in int64 so even the largest valid inputs fit. Unknown settings
+// count with their default. Earlier Operators gave a BE with a short wait the
+// default budget, so the budget is never below it.
 func AddBETerminationGracePeriodSeconds(tpl *corev1.PodTemplateSpec, config map[string]interface{}) error {
+	unknown := UnknownBEShutdownSettings(config)
 	seconds := func(key string, fallback int64) (int64, error) {
 		value, present := config[key]
-		if !present {
+		if !present || slices.Contains(unknown, key) {
 			return fallback, nil
 		}
 		raw, _ := value.(string)
 		n, err := strconv.ParseInt(strings.TrimSpace(raw), 10, 32)
+		if n < 0 && key == GRACE_SHUTDOWN_WAIT_SECONDS {
+			n = 0 // BE does not wait either.
+		}
 		if err != nil || n < 0 {
 			return 0, &BEShutdownSettingError{key: key}
 		}
@@ -1222,7 +1245,7 @@ func AddBETerminationGracePeriodSeconds(tpl *corev1.PodTemplateSpec, config map[
 	if err != nil {
 		return err
 	}
-	tpl.Spec.TerminationGracePeriodSeconds = ptr.To(wait + delay + beShutdownMarginSeconds)
+	tpl.Spec.TerminationGracePeriodSeconds = ptr.To(max(DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS, wait+delay+beShutdownMarginSeconds))
 	return nil
 }
 

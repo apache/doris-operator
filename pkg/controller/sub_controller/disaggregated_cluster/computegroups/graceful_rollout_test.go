@@ -21,12 +21,14 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -155,5 +157,55 @@ func TestHandleDeletePodLowersReplicasWhenPodAlreadyGone(t *testing.T) {
 	}
 	if ga.CurrentPod != "" {
 		t.Fatalf("expected action to advance after missing pod, current pod is %q", ga.CurrentPod)
+	}
+}
+
+// Pods keep the limit of the Operator that created them. Their drain needs the
+// time that be.conf asks for, which the new template contains.
+func TestDrainDeadlineFollowsTheConfiguration(t *testing.T) {
+	for _, tc := range []struct{ pod, configured, want int64 }{{120, 200, 200}, {600, 200, 600}} {
+		dcgs, cluster, cg, cgStatus, desired, existing := newGracefulScaleDownTestObjects(t)
+		ctx := context.Background()
+		pod := &corev1.Pod{}
+		if err := dcgs.K8sclient.Get(ctx, client.ObjectKey{Namespace: cluster.Namespace, Name: existing.Name + "-1"}, pod); err != nil {
+			t.Fatal(err)
+		}
+		pod.Spec.TerminationGracePeriodSeconds = &tc.pod
+		if err := dcgs.K8sclient.Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
+		existing.Spec.Template.Spec.TerminationGracePeriodSeconds = &tc.pod
+		desired.Spec.Template.Spec.TerminationGracePeriodSeconds = &tc.configured
+		replicas := int32(1)
+		setGracefulAction(existing, &dv1.GracefulAction{Type: dv1.GracefulActionScaleDown, Phase: dv1.GracefulPhaseTriggerDrain, DesiredReplicas: &replicas, DrainTriggered: true,
+			CurrentPod: pod.Name, CurrentOrdinal: 1})
+		exec := execInPod
+		execInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
+			return "", "", nil
+		}
+		if _, err := dcgs.gracefulRolloutReconcile(ctx, &rest.Config{}, desired, existing, cluster, cg, cgStatus); err != nil {
+			t.Fatal(err)
+		}
+		execInPod = exec
+		action, err := getGracefulAction(desired)
+		if err != nil || action == nil || action.Phase != dv1.GracefulPhaseWaitDrain {
+			t.Fatalf("the drain did not start: %+v, %v", action, err)
+		}
+		if got := action.DeadlineAt.Sub(action.StartedAt.Time); got != time.Duration(tc.want)*time.Second {
+			t.Errorf("Pod limit %ds, configured %ds: the drain may take %s, want %ds", tc.pod, tc.configured, got, tc.want)
+		}
+	}
+}
+
+func TestHaltedComputeGroupKeepsItsStrategy(t *testing.T) {
+	_, _, _, _, desired, halted := newGracefulScaleDownTestObjects(t)
+	halted.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.OnDeleteStatefulSetStrategyType}
+	halted.Status = appv1.StatefulSetStatus{Replicas: 2, UpdatedReplicas: 1, UpdateRevision: "new", CurrentRevision: "old"}
+	if !gracefulStatefulSetControlEqual(desired, halted) {
+		t.Error("restoring the strategy would resume the halted rollout")
+	}
+	halted.Status.UpdatedReplicas = 2
+	if gracefulStatefulSetControlEqual(desired, halted) {
+		t.Error("the finished rollout must return to the strategy of the Operator")
 	}
 }

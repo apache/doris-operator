@@ -50,7 +50,9 @@ func (d *SubDefaultController) PublishSharedConfig(ctx context.Context, dc *v1.D
 		// changes. Adopt the copy on the next planned Pod template change.
 		// Include the spread-rule compatibility decision made at apply time.
 		// Otherwise the new selector and copy would force each other to roll.
+		// Only a difference in the Pod template replaces Pods.
 		candidate := st.DeepCopy()
+		candidate.Labels, candidate.Spec.UpdateStrategy = live.Labels, live.Spec.UpdateStrategy
 		resource.PreserveLegacySpread(candidate, &live, v1.ComponentLabelKey)
 		if resource.StatefulSetDeepEqual(candidate, &live, true) {
 			d.warnShared(dc, fmt.Sprintf("%s: legacy Pods still read %s directly. Use an immutable ConfigMap until the next planned rollout", st.Name, source.Name))

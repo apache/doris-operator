@@ -21,6 +21,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -60,5 +61,36 @@ func TestHPAOwnedCNTemplateUpdatePreservesActualReplicas(t *testing.T) {
 				t.Fatalf("replicas=%d image=%s", *got.Spec.Replicas, got.Spec.Template.Spec.Containers[0].Image)
 			}
 		})
+	}
+}
+
+// Correcting a manual change of the replicas is no reason to replace the Pods
+// that "kubectl rollout restart" has already replaced.
+func TestCNReplicaCorrectionKeepsExternalAnnotations(t *testing.T) {
+	ctx := context.Background()
+	cluster := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cn", Namespace: "test"}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(3)),
+		Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "cn", Image: "cn"}}}}}}
+	c := newCnController(t)
+	if err := c.applyStatefulSet(ctx, cluster.DeepCopy(), false); err != nil {
+		t.Fatal(err)
+	}
+	live := &appsv1.StatefulSet{}
+	if err := c.K8sclient.Get(ctx, client.ObjectKeyFromObject(cluster), live); err != nil {
+		t.Fatal(err)
+	}
+	metav1.SetMetaDataAnnotation(&live.Spec.Template.ObjectMeta, "kubectl.kubernetes.io/restartedAt", "2026-12-01T00:00:00Z")
+	live.Spec.Replicas = ptr.To(int32(5))
+	if err := c.K8sclient.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.applyStatefulSet(ctx, cluster.DeepCopy(), false); err != nil {
+		t.Fatal(err)
+	}
+	got := &appsv1.StatefulSet{}
+	if err := c.K8sclient.Get(ctx, client.ObjectKeyFromObject(cluster), got); err != nil {
+		t.Fatal(err)
+	}
+	if *got.Spec.Replicas != 3 || !equality.Semantic.DeepEqual(got.Spec.Template, live.Spec.Template) {
+		t.Fatalf("replicas = %d, Pod template %+v, want %+v", *got.Spec.Replicas, got.Spec.Template, live.Spec.Template)
 	}
 }

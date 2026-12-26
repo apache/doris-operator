@@ -635,3 +635,39 @@ func TestRolloutPreservesLoginFailure(t *testing.T) {
 		}
 	}
 }
+
+// An administrator can halt a rollout with OnDelete before the upgrade of the
+// Operator. Nobody asked for its remaining Pods to be replaced since.
+func TestHaltedRolloutWaitsForTheNextChange(t *testing.T) {
+	f := newRollout(t, 3, 1)
+	setStatus := func(revision string) {
+		t.Helper()
+		sts := f.live()
+		sts.Generation++
+		f.must(f.api.Update(context.Background(), sts))
+		sts.Status = appsv1.StatefulSetStatus{ObservedGeneration: sts.Generation, Replicas: 3, ReadyReplicas: 3, UpdateRevision: revision, CurrentRevision: "old"}
+		f.must(f.api.Status().Update(context.Background(), sts))
+	}
+	setStatus("halted")
+	for i := 0; i < 3; i++ {
+		f.ddc.Status.FEStatus.Phase = v1.Ready
+		f.step(0)
+		f.must(f.c.UpdateComponentStatus(f.ddc))
+		if phase := f.ddc.Status.FEStatus.Phase; phase != v1.Reconciling || f.action() != nil || f.queries != 0 {
+			t.Fatalf("the halted rollout went on: phase %s, action %+v, %d queries", phase, f.action(), f.queries)
+		}
+	}
+
+	f.desired.Spec.Template.Spec.Containers[0].Image = "fe:next"
+	f.step(0)
+	if image := f.live().Spec.Template.Spec.Containers[0].Image; image != "fe:next" {
+		t.Fatalf("the next change left the template at %s", image)
+	}
+	setStatus("next")
+	f.step(0)
+	f.must(f.c.UpdateComponentStatus(f.ddc))
+	if f.action() == nil || f.ddc.Status.FEStatus.Phase != v1.GracefulRolling {
+		t.Fatalf("the next change did not start a rollout: phase %s", f.ddc.Status.FEStatus.Phase)
+	}
+	f.step(1)
+}

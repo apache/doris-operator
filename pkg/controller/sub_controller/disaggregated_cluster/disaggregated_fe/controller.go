@@ -261,7 +261,7 @@ func (dfc *DisaggregatedFEController) UpdateComponentStatus(obj client.Object) e
 	}
 	_, active := sts.Annotations[feActionKey]
 	switch {
-	case active || (sts.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType &&
+	case active || (sts.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType && !resource.RolloutPaused(sts) &&
 		sts.Status.UpdateRevision != "" && sts.Spec.Replicas != nil && rollout.Updated < *sts.Spec.Replicas):
 		status.Phase = v1.GracefulRolling
 	case rollout.Pending == "" && voters == electionNumber:
@@ -286,7 +286,7 @@ func (dfc *DisaggregatedFEController) initialFEStatus(ddc *v1.DorisDisaggregated
 func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
 	var est appv1.StatefulSet
 	if err := dfc.reader().Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &est); apierrors.IsNotFound(err) {
-		if err = k8s.CreateClientObject(ctx, dfc.K8sclient, st); err != nil {
+		if err = k8s.CreateStatefulSet(ctx, dfc.K8sclient, st); err != nil {
 			klog.Errorf("disaggregatedFEController reconcileStatefulset create statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 			return &sc.Event{Type: sc.EventWarning, Reason: sc.FECreateResourceFailed, Message: err.Error()}, err
 		}

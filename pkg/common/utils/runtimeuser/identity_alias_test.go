@@ -24,10 +24,12 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -82,6 +84,87 @@ func TestPreviousImageUsesTheTemplateRepository(t *testing.T) {
 			t.Fatalf("previousImage = %q; a local import name refers to no registry", image)
 		}
 	})
+}
+
+// A rollout that was halted before its first Pod leaves every Pod on the
+// previous template. The next change identifies the image that they run.
+func TestChangeAfterHaltedRollout(t *testing.T) {
+	const repository = "registry.example/doris/be"
+	digest := func(c string) string { return "@sha256:" + strings.Repeat(c, 64) }
+	running, halted, next := "mirror.example/doris/be"+digest("b"), repository+":halted", repository+":next"
+	for _, tc := range []struct {
+		name, template, image string
+		updated               int32
+		mode                  *string
+		want                  []string
+	}{
+		{name: "tag", template: halted, image: next, want: []string{running, next}},
+		{name: "digest", template: repository + digest("c"), image: next, want: []string{running, next}},
+		{name: "one updated Pod", template: halted, image: next, updated: 1, want: []string{repository + digest("c"), next}},
+		{name: "another setting", template: halted, image: halted, mode: ptr.To(resource.SystemInitNodePrepared), want: []string{running, halted}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			owner, st, c := fixture(t, 0)
+			st.UID = types.UID("statefulset")
+			st.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "be"}}
+			main := &st.Spec.Template.Spec.Containers[0]
+			main.SecurityContext, main.Image = nil, tc.template
+			old := st.DeepCopy()
+			old.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType
+			old.Status.UpdateRevision = "old"
+			if err := c.Create(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			for ordinal := int32(0); ordinal < 2; ordinal++ {
+				pod := createMountedClaim(t, c, old, "data", ordinal, types.UID(fmt.Sprintf("claim-%d", ordinal)))
+				pod.Labels["app"] = "be"
+				image, imageID := "mirror.example/doris/be:old", repository+digest("b")
+				if ordinal < tc.updated {
+					pod.Labels[appsv1.ControllerRevisionHashLabelKey] = "halted"
+					image, imageID = tc.template, repository+digest("c")
+				}
+				pod.Spec.Containers = []corev1.Container{{Name: "be", Image: image}}
+				if err := c.Update(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
+				reportImage(t, c, pod, "be", "docker-pullable://"+imageID)
+			}
+			old.Status = appsv1.StatefulSetStatus{Replicas: 2, UpdatedReplicas: tc.updated, UpdateRevision: "halted", CurrentRevision: "old"}
+			if err := c.Status().Update(ctx, old); err != nil {
+				t.Fatal(err)
+			}
+			main.Image = tc.image
+			probed := map[string]bool{}
+			for i := 0; ; i++ {
+				err := PrepareBackend(ctx, c, owner, st.DeepCopy(), BackendPolicy{SystemInitMode: tc.mode}, nil)
+				if err == nil {
+					break
+				}
+				if i == 2 {
+					t.Fatalf("the change is stuck after probing %v: %v", probed, err)
+				}
+				var pods corev1.PodList
+				if err := c.List(ctx, &pods); err != nil {
+					t.Fatal(err)
+				}
+				for _, pod := range pods.Items {
+					if len(pod.Spec.Containers) == 0 || len(pod.Status.ContainerStatuses) != 0 {
+						continue
+					}
+					probed[pod.Spec.Containers[0].Image] = true
+					pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "identity", ImageID: repository + digest("a"),
+						State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Message: `{"uid":0,"gid":0}`}}}}
+					if err := c.Status().Update(ctx, &pod); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			if len(probed) != 2 || !probed[tc.want[0]] || !probed[tc.want[1]] {
+				t.Fatalf("probed %v, want %v", probed, tc.want)
+			}
+		})
+	}
 }
 
 // The migration pins the target image to the digest that the identity probe

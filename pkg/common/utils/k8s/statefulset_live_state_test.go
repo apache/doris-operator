@@ -42,6 +42,7 @@ func TestApplyStatefulSetRepairsCachedHashDrift(t *testing.T) {
 			t.Run(key+"/"+field, func(t *testing.T) {
 				old := liveSTS()
 				resource.StatefulsetDeepEqualWithKey(old, old.DeepCopy(), key, false)
+				resource.RecordTemplate(old, old, old)
 				switch field {
 				case "image":
 					old.Spec.Template.Spec.Containers[0].Image = "wrong"

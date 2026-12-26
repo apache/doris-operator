@@ -141,7 +141,7 @@ func PrepareBackend(ctx context.Context, c client.Client, owner client.Object, s
 	return prepare(ctx, c, policy.Recorder, owner, st, &policy, policy.SystemInitialization, migration)
 }
 
-func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, init *dorisv1.SystemInitialization, migration *dorisv1.VolumePermissionMigration) error {
+func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet, backend *BackendPolicy, init *dorisv1.SystemInitialization, migration *dorisv1.VolumePermissionMigration) (result error) {
 	remind := func(reason, format string, args ...any) {
 		message := st.Name + " " + fmt.Sprintf(format, args...)
 		if observer, ok := c.(ReminderObserver); ok {
@@ -177,6 +177,23 @@ func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
+	defer func() {
+		if result != nil {
+			return
+		}
+		if backend != nil {
+			if unknown := resource.UnknownBEShutdownSettings(backend.Config); len(unknown) != 0 {
+				remind("ShutdownWaitUnknown", "finds no number for %s in be.conf, for example because an environment variable supplies it, and assumes the default. If BE waits longer, write the number of seconds in be.conf.", strings.Join(unknown, " and "))
+			}
+		}
+		if resource.RolloutPaused(&old) {
+			remind("RolloutPaused", "keeps an update that was halted by hand: %d of %d Pods run the new template. The next change of the template replaces all Pods. "+
+				"To finish this update instead, set the update strategy of the StatefulSet to RollingUpdate without a partition.", old.Status.UpdatedReplicas, old.Status.Replicas)
+		}
+		if kept := resource.KeptSettings(&old); len(kept) != 0 {
+			remind("PodSettingsKept", "keeps Pod settings of an earlier Operator release that differ from the cluster: %s. The next change of the Pod template updates them.", strings.Join(kept, ", "))
+		}
+	}()
 
 	// Pod admission checks the referenced class. A StatefulSet update alone
 	// can succeed even when none of its replacement Pods can be admitted.
@@ -243,7 +260,9 @@ func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder
 	}
 	var target resolvedIdentity
 	targetOrigin := "image probe"
-	sameLegacyIdentity := sameImage && recorded == nil && requestedIdentity == identityRequest(oldConfig)
+	// If a rollout was halted before its first Pod, the old Pods run another image.
+	unstarted := resource.RolloutPaused(&old) && old.Status.UpdatedReplicas == 0
+	sameLegacyIdentity := sameImage && !unstarted && recorded == nil && requestedIdentity == identityRequest(oldConfig)
 	if sameImage && recorded != nil && old.Spec.Template.Annotations[identityRequestAnnotation] == requestedIdentity {
 		target.identity = *recorded
 		targetOrigin = "recorded runtime identity"

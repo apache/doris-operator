@@ -38,6 +38,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -65,7 +66,7 @@ const (
 
 	// gracefulActionAnnotation stores the rollout state on the StatefulSet.
 	// CR status alone is not safe here because old CRDs prune unknown status fields.
-	gracefulActionAnnotation = "doris.disaggregated.cluster/graceful-action"
+	gracefulActionAnnotation = resource.ComputeGroupActionAnnotation
 
 	// waitPodReadyTimeoutFactor bounds how long we wait for the replacement pod
 	// to show up as Ready before surfacing a timeout warning and extending the wait.
@@ -220,7 +221,7 @@ func (dcgs *DisaggregatedComputeGroupsController) gracefulRolloutReconcile(
 	}
 
 	// Run the state machine.
-	err = dcgs.runGracefulStateMachine(ctx, restConfig, cluster, cg, cgStatus, est, ga)
+	err = dcgs.runGracefulStateMachine(ctx, restConfig, cluster, cg, cgStatus, st, est, ga)
 	if err != nil {
 		ga.LastMessage = err.Error()
 		klog.Errorf("gracefulRolloutReconcile: state machine error for cg=%s pod=%s phase=%s: %v",
@@ -309,12 +310,12 @@ func (dcgs *DisaggregatedComputeGroupsController) runGracefulStateMachine(
 	cluster *dv1.DorisDisaggregatedCluster,
 	cg *dv1.ComputeGroup,
 	cgStatus *dv1.ComputeGroupStatus,
-	est *appv1.StatefulSet,
+	st, est *appv1.StatefulSet,
 	ga *dv1.GracefulAction,
 ) error {
 	switch ga.Phase {
 	case dv1.GracefulPhaseTriggerDrain:
-		return dcgs.handleTriggerDrain(ctx, restConfig, cluster, cg, cgStatus, est, ga)
+		return dcgs.handleTriggerDrain(ctx, restConfig, cluster, cg, cgStatus, st, est, ga)
 	case dv1.GracefulPhaseWaitDrain:
 		return dcgs.handleWaitDrain(ctx, cluster, cg, cgStatus, ga)
 	case dv1.GracefulPhaseDeletePod:
@@ -337,7 +338,7 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 	cluster *dv1.DorisDisaggregatedCluster,
 	cg *dv1.ComputeGroup,
 	cgStatus *dv1.ComputeGroupStatus,
-	est *appv1.StatefulSet,
+	st, est *appv1.StatefulSet,
 	ga *dv1.GracefulAction,
 ) error {
 	if ga.Type == dv1.GracefulActionRollingUpdate {
@@ -410,11 +411,10 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 		ga.InitialBackendEpoch = ""
 	}
 
-	// Set drain timeout based on terminationGracePeriodSeconds.
-	drainTimeout := int64(resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS)
-	if pod.Spec.TerminationGracePeriodSeconds != nil {
-		drainTimeout = *pod.Spec.TerminationGracePeriodSeconds
-	}
+	// Set drain timeout based on terminationGracePeriodSeconds. A Pod of an
+	// earlier Operator can have a shorter limit than its configuration needs.
+	drainTimeout := max(ptr.Deref(pod.Spec.TerminationGracePeriodSeconds, resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS),
+		ptr.Deref(st.Spec.Template.Spec.TerminationGracePeriodSeconds, 0))
 	now := metav1.Now()
 	ga.StartedAt = now
 	ga.DeadlineAt = metav1.NewTime(now.Add(time.Duration(drainTimeout) * time.Second))
@@ -1259,7 +1259,7 @@ func (dcgs *DisaggregatedComputeGroupsController) finalizeGracefulAction(ctx con
 }
 
 func gracefulStatefulSetControlEqual(new, old *appv1.StatefulSet) bool {
-	if new.Spec.UpdateStrategy.Type != old.Spec.UpdateStrategy.Type {
+	if new.Spec.UpdateStrategy.Type != old.Spec.UpdateStrategy.Type && !resource.RolloutPaused(old) {
 		return false
 	}
 	if gracefulAnnotationValue(new) != gracefulAnnotationValue(old) {
