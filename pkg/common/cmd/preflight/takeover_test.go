@@ -92,6 +92,7 @@ func readTakeover(t *testing.T, file string) (*unstructured.Unstructured, *templ
 // brings.
 func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 	want := map[string][]string{
+		"dcr-colocated.json": nil,
 		"dcr-default.json":   nil,
 		"dcr-diskless.json":  nil,
 		"dcr-dropped.json":   nil,

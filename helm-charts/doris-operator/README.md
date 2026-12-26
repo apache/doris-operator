@@ -41,21 +41,63 @@ The equivalent environment variable is `START_DISAGGREGATED_OPERATOR`. The stand
 manifests set it to `"true"`. A source deployment with `make deploy` leaves it unset,
 so only the integrated cluster controller runs unless you enable it.
 
-**Before changing workloads, CRDs or the controller**, follow the
-[ownership check and migration guide](../../doc/operation/affinity.md#migrating-cross-component-preferences).
-Helm does not upgrade existing CRDs or run the migration check. A status
-write under the new schema can discard the old preferences.
-
-Dry-run the matching release's CRD bundle on the server before migration.
-If Helm owns `.spec.versions`, check both the manager and operation. Helm 3
-and Helm 4 can record ownership differently. Follow the guide to review
-each conflict and migrate the old fields before transferring ownership.
-Verify both updated CRDs before running `helm upgrade`.
+[Update the CRDs](#update-the-crds) before you run `helm upgrade`.
 
 At startup
 the Operator checks that it can list and watch each enabled cluster resource in its
 configured scope. If an API is missing, check the installed CRDs. If access is denied,
 check the Operator ServiceAccount's role and binding.
+
+### Update the CRDs
+
+Helm installs the CRDs with the chart but leaves existing definitions in place on
+upgrades. Update them to the target release before you run `helm upgrade`. First let the
+API server check the bundle:
+
+```bash
+kubectl config current-context
+CRDS="https://raw.githubusercontent.com/apache/doris-operator/${CHART_VERSION}/config/crd/bases"
+kubectl apply --server-side --dry-run=server -f "$CRDS/crds.yaml"
+```
+
+If the check succeeds, apply the bundle:
+
+```bash
+kubectl apply --server-side -f "$CRDS/crds.yaml"
+```
+
+If the check reports a conflict on `.spec.versions`, another manager owns the definition.
+This is usually Helm, and it happens even without any Doris clusters. Look at the
+`metadata.managedFields` entry for `f:spec/f:versions` of each CRD in the conflict:
+
+```bash
+kubectl get -f "$CRDS/crds.yaml" --ignore-not-found --show-managed-fields -o yaml
+```
+
+Helm 3 can own this field through `Update` and Helm 4 through `Apply`. Setting the
+manager name to `helm` alone cannot resolve both cases. Coordinate with the current
+owner. If a cluster administrator intends to take over the conflicting fields, back up
+the definitions and review each file in the conflict separately:
+
+```bash
+crd="$CRDS/doris.selectdb.com_dorisclusters.yaml"
+kubectl apply --server-side --force-conflicts --dry-run=server -f "$crd"
+kubectl diff --server-side --force-conflicts -f "$crd"
+```
+
+A diff exit code of 1 means there are differences. Stop on errors, unexpected owners or
+unaccounted local changes. Dry runs do not lock the definitions against concurrent edits.
+Then take over the reviewed file. This command takes over **all** conflicting fields in
+it. Never run it against the entire bundle:
+
+```bash
+kubectl apply --server-side --force-conflicts -f "$crd"
+```
+
+Repeat this for every other file in the conflict, such as
+`$CRDS/disaggregated.cluster.doris.com_dorisdisaggregatedclusters.yaml`. Then check and
+apply the bundle again. In a source tree of the release, `make install` runs the check
+and applies the bundle.
 
 ### Leader lease timing
 

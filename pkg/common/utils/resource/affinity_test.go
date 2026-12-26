@@ -19,6 +19,7 @@ package resource
 
 import (
 	"reflect"
+	"slices"
 	"testing"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -131,6 +132,42 @@ func TestDefaultAffinityIsPerComponent(t *testing.T) {
 	for _, got := range []*core.Affinity{ComputeGroupAffinity("db", "one", spec), DisaggregatedAffinity("db", spec)} {
 		if !reflect.DeepEqual(got, user) || got == user {
 			t.Fatal("disabled disaggregated affinity must preserve and copy user rules")
+		}
+	}
+}
+
+// The deprecated switches add the terms of earlier releases after the user's.
+func TestColocationSwitches(t *testing.T) {
+	near := func(weight int32, component string) core.WeightedPodAffinityTerm {
+		return core.WeightedPodAffinityTerm{Weight: weight, PodAffinityTerm: core.PodAffinityTerm{TopologyKey: "kubernetes.io/hostname", LabelSelector: &metav1.LabelSelector{
+			MatchExpressions: []metav1.LabelSelectorRequirement{{Key: "app.kubernetes.io/component", Operator: metav1.LabelSelectorOpIn, Values: []string{component}}}}}}
+	}
+	cluster := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "test"}, Spec: v1.DorisClusterSpec{
+		FeSpec: &v1.FeSpec{}, BeSpec: &v1.BeSpec{EnableFeAffinity: true}, CnSpec: &v1.CnSpec{}, BrokerSpec: &v1.BrokerSpec{KickOffAffinityBe: true},
+	}}
+	own := spreadTerm("user", "rule", nil)
+	for role, added := range map[v1.ComponentType][]core.WeightedPodAffinityTerm{"fe": nil, "be": {near(15, "fe")}, "cn": nil, "broker": {near(20, "be")}} {
+		spec := getBaseSpecFromCluster(cluster, role)
+		for _, spread := range []bool{true, false} {
+			spec.EnableDefaultAffinity = ptr.To(spread)
+			for _, user := range [][]core.WeightedPodAffinityTerm{nil, {own}} {
+				spec.Affinity = nil
+				if user != nil {
+					spec.Affinity = &core.Affinity{PodAffinity: &core.PodAffinity{PreferredDuringSchedulingIgnoredDuringExecution: user}}
+				}
+				before := spec.Affinity.DeepCopy()
+				got := ptr.Deref(NewPodTemplateSpec(cluster, nil, role).Spec.Affinity, core.Affinity{})
+				var terms []core.WeightedPodAffinityTerm
+				if got.PodAffinity != nil {
+					terms = got.PodAffinity.PreferredDuringSchedulingIgnoredDuringExecution
+				}
+				if want := append(slices.Clone(user), added...); !reflect.DeepEqual(terms, want) {
+					t.Errorf("%s prefers %+v, want %+v", role, terms, want)
+				}
+				if (got.PodAntiAffinity != nil) != spread || !reflect.DeepEqual(spec.Affinity, before) {
+					t.Errorf("%s changed the default spread or the user's rules", role)
+				}
+			}
 		}
 	}
 }
