@@ -27,6 +27,7 @@ import (
 	"strings"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/magiconair/properties"
 	"github.com/spf13/viper"
 	corev1 "k8s.io/api/core/v1"
@@ -122,7 +123,8 @@ func GetDefaultPort(key string) int32 {
 	return defMap[key]
 }
 
-func getDefaultResolveKey(componentType dorisv1.ComponentType) string {
+// GetDefaultResolveKey returns the name of the configuration file of a component.
+func GetDefaultResolveKey(componentType dorisv1.ComponentType) string {
 	switch componentType {
 	case dorisv1.Component_FE:
 		return FE_RESOLVEKEY
@@ -139,7 +141,7 @@ func getDefaultResolveKey(componentType dorisv1.ComponentType) string {
 }
 
 func ResolveConfigMaps(configMaps []*corev1.ConfigMap, componentType dorisv1.ComponentType) (map[string]interface{}, error) {
-	key := getDefaultResolveKey(componentType)
+	key := GetDefaultResolveKey(componentType)
 	for _, configMap := range configMaps {
 		if configMap == nil {
 			continue
@@ -156,14 +158,23 @@ func ResolveConfigMaps(configMaps []*corev1.ConfigMap, componentType dorisv1.Com
 // this call. DCR and DDC controllers parse different components concurrently;
 // neither a global Viper nor changes to the process environment are safe here.
 // automaticEnv preserves native DCR environment overrides; DDC uses file values.
+//
+// It leaves out settings that it cannot read, which SkippedSettings names, and
+// fails if the Operator needs one of them. The error never contains values.
 func ParseDorisConfig(content []byte, dorisHome string, automaticEnv bool) (map[string]interface{}, error) {
+	content, skipped, _ := readableConfig(content, dorisHome)
+	for _, setting := range skipped {
+		if operatorSettings[strings.ToLower(setting.key)] {
+			return nil, &UnreadableSettingError{Setting: setting.name, Skipped: skippedNames(skipped)}
+		}
+	}
 	// Read keys without expanding values so a file-defined DORIS_HOME can keep
 	// its existing properties expansion semantics. The prepended fallback is
 	// only used when the file does not define that exact property itself.
 	loader := properties.Loader{Encoding: properties.UTF8, DisableExpansion: true}
 	raw, err := loader.LoadBytes(content)
 	if err != nil {
-		return nil, err
+		return nil, errUnreadableConfig
 	}
 	hasHome := false
 	for _, key := range raw.Keys() {
@@ -180,7 +191,7 @@ func ParseDorisConfig(content []byte, dorisHome string, automaticEnv bool) (map[
 		parser.AutomaticEnv()
 	}
 	if err := parser.ReadConfig(bytes.NewReader(content)); err != nil {
-		return nil, err
+		return nil, errUnreadableConfig
 	}
 	settings := parser.AllSettings()
 	// The BE entrypoint exports only uppercase environment variable names.
@@ -198,7 +209,24 @@ func ParseDorisConfig(content []byte, dorisHome string, automaticEnv bool) (map[
 			settings["doris_home"] = dorisHome
 		}
 	}
+	// Their presence still counts, for example that of JVM options.
+	for _, setting := range skipped {
+		if setting.key != "" {
+			settings[strings.ToLower(setting.key)] = setting.value
+		}
+	}
 	return settings, nil
+}
+
+// errUnreadableConfig replaces errors of the parser, which can contain values.
+var errUnreadableConfig = errors.New("the file cannot be read")
+
+// ConfigFileError says which configuration file has the problem.
+func ConfigFileError(file, configMap string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("%s in ConfigMap %q: %w", file, configMap, err))
 }
 
 func GetMountConfigMapInfo(c dorisv1.ConfigMapInfo) (finalConfigMaps []dorisv1.MountConfigMapInfo) {
@@ -241,7 +269,7 @@ func ConfigFiles(spec *dorisv1.BaseSpec, configMaps []*corev1.ConfigMap, compone
 		if configMap == nil {
 			continue
 		}
-		if _, ok := configMap.Data[getDefaultResolveKey(component)]; !ok {
+		if _, ok := configMap.Data[GetDefaultResolveKey(component)]; !ok {
 			continue
 		}
 		file := ConfigFile{ConfigMap: configMap, Dir: path.Clean(cmp.Or(ref.MountPath, config_env_path)), order: 2}
@@ -306,7 +334,12 @@ func ResolveMountedConfigMaps(spec *dorisv1.BaseSpec, configMaps []*corev1.Confi
 		watched = nil
 	}
 	config, err := ResolveConfigMaps([]*corev1.ConfigMap{used.ConfigMap}, component)
-	return config, watched, err
+	return config, watched, ConfigFileError(GetDefaultResolveKey(component), used.ConfigMap.Name, err)
+}
+
+// SkippedMountedSettings is SkippedSettings for the file of a DorisCluster component.
+func SkippedMountedSettings(configMap *corev1.ConfigMap, component dorisv1.ComponentType) (names []string, unread bool) {
+	return SkippedSettings(configMap.Data[GetDefaultResolveKey(component)], getDefaultDorisHome(component))
 }
 
 func GetDorisCoreConfigMapNames(dcr *dorisv1.DorisCluster) map[dorisv1.ComponentType]string {

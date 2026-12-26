@@ -27,9 +27,11 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	apps "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -71,11 +73,13 @@ func (d *SubDefaultController) CheckStorage(ctx context.Context, dc *v1.DorisClu
 	return nil
 }
 
-// CheckConfigCopies holds a component that has several copies of its
-// configuration file until the volumes are where Doris keeps the data.
-func (d *SubDefaultController) CheckConfigCopies(ctx context.Context, dc *v1.DorisCluster, spec *v1.BaseSpec, component v1.ComponentType, config map[string]interface{}) error {
+// CheckConfigFile names the settings of the configuration file that the
+// Operator cannot read, and holds a component whose earlier Operator followed
+// another copy of the file, or none, until the volumes are where Doris keeps
+// the data.
+func (d *SubDefaultController) CheckConfigFile(ctx context.Context, dc *v1.DorisCluster, spec *v1.BaseSpec, component v1.ComponentType, config map[string]interface{}) error {
 	refs := resource.GetMountConfigMapInfo(spec.ConfigMapInfo)
-	if len(refs) < 2 {
+	if len(refs) == 0 {
 		return nil
 	}
 	configMaps, err := k8s.GetConfigMaps(ctx, d.K8sclient, dc.Namespace, refs)
@@ -83,11 +87,17 @@ func (d *SubDefaultController) CheckConfigCopies(ctx context.Context, dc *v1.Dor
 		return err
 	}
 	files := resource.ConfigFiles(spec, configMaps, component)
-	if len(files) < 2 {
+	used := resource.UsedConfigFile(files)
+	if used == nil {
 		return nil
 	}
+	name := v1.GenerateComponentStatefulSetName(dc, component)
+	if skipped, _ := resource.SkippedMountedSettings(used.ConfigMap, component); len(skipped) != 0 {
+		restarts := dc.Spec.EnableRestartWhenConfigChange && component != v1.Component_Broker && used.ConfigMap.Name == resource.CoreConfigMapName(spec.ConfigMapInfo)
+		remindSkippedSettings(d.K8sclient, d.K8srecorder, dc, name, resource.GetDefaultResolveKey(component), used.ConfigMap.Name, skipped, restarts)
+	}
 	var live apps.StatefulSet
-	key := client.ObjectKey{Namespace: dc.Namespace, Name: v1.GenerateComponentStatefulSetName(dc, component)}
+	key := client.ObjectKey{Namespace: dc.Namespace, Name: name}
 	if err := d.K8sclient.Get(ctx, key, &live); err != nil {
 		return client.IgnoreNotFound(err)
 	}
@@ -95,6 +105,16 @@ func (d *SubDefaultController) CheckConfigCopies(ctx context.Context, dc *v1.Dor
 		return err
 	}
 	return condition.Block("StorageMigrationRequired", resource.CheckConfigCopies(spec, files, config, component, &live))
+}
+
+// remindSkippedSettings names the settings that a workload is rendered without.
+func remindSkippedSettings(c client.Client, recorder record.EventRecorder, owner client.Object, workload, file, configMap string, skipped []string, restarts bool) {
+	message := fmt.Sprintf("is managed without the settings that the Operator cannot read from %s in ConfigMap %q: %s. Check them for %s.",
+		file, configMap, strings.Join(skipped, ", "), resource.UnreadableHint)
+	if restarts {
+		message += " Until you correct them, a change of this file does not restart the Pods."
+	}
+	runtimeuser.Remind(c, recorder, owner, workload, "ConfigSettingsSkipped", message)
 }
 
 func (d *SubDefaultController) warnShared(dc *v1.DorisCluster, msg string) {

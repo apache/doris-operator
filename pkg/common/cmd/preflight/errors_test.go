@@ -56,6 +56,72 @@ func TestAPIReasonNamesTimeoutsCancellationAndMissingCRDs(t *testing.T) {
 	}
 }
 
+// The settings of a component also decide the templates of the others, so a line
+// that cannot be read is shown where it matters, and never with its value.
+func TestPreflightNamesUnreadableSettings(t *testing.T) {
+	const cluster = `apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: d, namespace: doris}
+spec:
+  feSpec: {image: doris:fe, replicas: 1, containerSecurityContext: {runAsUser: 0, runAsGroup: 0}, configMapInfo: {configMapName: conf}}
+  beSpec: {image: doris:be, replicas: 1}
+`
+	const disaggregated = `apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata: {name: d, namespace: doris}
+spec:
+  metaService: {image: doris:ms, fdb: {address: "fdb:id@192.0.2.9:4500"}}
+  feSpec: {image: doris:fe, containerSecurityContext: {runAsUser: 0, runAsGroup: 0}, configMaps: [{name: conf, mountPath: /etc/doris}]}
+  computeGroups: [{uniqueId: cg1, image: doris:be}]
+`
+	for _, tc := range []struct{ cluster, content, blocked, reminder string }{
+		{cluster, "query_port = ${secret\n", `fe.conf in ConfigMap "conf": the Operator needs query_port and cannot read it. Check query_port for `, ""},
+		{disaggregated, "query_port = ${secret\n", `fe.conf in ConfigMap "conf": the Operator needs query_port and cannot read it. Check query_port for `, ""},
+		{cluster, "unused = ${secret\n", "", `d-fe is managed without the settings that the Operator cannot read from fe.conf in ConfigMap "conf": unused. Check them for `},
+		{disaggregated, "unused = ${secret\n", "", `d-fe is managed without the settings that the Operator cannot read from fe.conf in ConfigMap "conf": unused. Check them for `},
+		{cluster, "PATH = ${PATH}:/lib\n", "", ""},
+		{disaggregated, "PATH = ${PATH}:/lib\n", "", ""},
+	} {
+		m, err := decodeManifest(strings.NewReader(tc.cluster))
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := testTemplateClient(t)
+		conf := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "conf", Namespace: "doris"}, Data: map[string]string{"fe.conf": tc.content}}
+		if err := api.Client.Create(context.Background(), conf); err != nil {
+			t.Fatal(err)
+		}
+		components, _, err := buildComponents(context.Background(), api, m.object)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for _, c := range components {
+			var results report
+			if c.renderErr != nil {
+				results.renderFailure(c.name, c.renderErr)
+			}
+			for _, reminder := range c.reminders {
+				results.add(advice, c.name, "%s", reminder)
+			}
+			for _, f := range results {
+				if strings.Contains(f.Message, "secret") {
+					t.Errorf("%q: the result shows the value: %s", tc.content, f.Message)
+				}
+				if c.name == "spec.feSpec" {
+					found = true
+					if want := tc.blocked + tc.reminder; want == "" || !strings.HasPrefix(f.Message, want) || (f.Status == blocked) != (tc.blocked != "") {
+						t.Errorf("%q: got %+v, want %q", tc.content, f, want)
+					}
+				}
+			}
+		}
+		if want := tc.blocked+tc.reminder != ""; found != want {
+			t.Errorf("%q in a %s: reported %t, want %t", tc.content, m.object.GetKind(), found, want)
+		}
+	}
+}
+
 func TestIdentityProbeFailureKeepsItsCause(t *testing.T) {
 	probe := identityProbeError{fmt.Errorf("test/doris-preflight-1: %s (%s)", "read probe Pod (timed out)", "ContainerCreating")}
 	var live report

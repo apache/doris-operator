@@ -135,7 +135,10 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown
 		for ordinal := action.FromReplicas - 1; ordinal >= action.Replicas; ordinal-- {
 			action.Targets = append(action.Targets, decommissionTarget{Ordinal: ordinal, Phase: decommissionPrepared})
 		}
-		feConf := dcgs.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+		feConf, err := dcgs.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+		if err != nil {
+			return true, err
+		}
 		if configured, ok := feConf["cloud_unique_id"]; ok {
 			action.CloudUniqueID = fmt.Sprint(configured)
 		}
@@ -247,7 +250,10 @@ func (dcgs *DisaggregatedComputeGroupsController) saveDecommissionAction(ctx con
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) decommissionSnapshot(ctx context.Context, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup, action *decommissionAction, sqlClient *mysql.DB, backends []*mysql.Backend) (*decommissionSnapshot, error) {
-	conf := dcgs.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.MS_RESOLVEKEY, cluster.Spec.MetaService.ConfigMaps)
+	conf, err := dcgs.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.MS_RESOLVEKEY, cluster.Spec.MetaService.ConfigMaps)
+	if err != nil {
+		return nil, err
+	}
 	endpoint := fmt.Sprintf("%s.%s:%d", cluster.GetMSServiceName(), cluster.Namespace, resource.GetPort(conf, resource.BRPC_LISTEN_PORT))
 	token := resource.DefaultMsToken
 	if value, ok := conf[resource.DefaultMsTokenKey]; ok {
@@ -323,7 +329,10 @@ func (dcgs *DisaggregatedComputeGroupsController) decommissionSnapshot(ctx conte
 	if len(frontends) == 0 {
 		return nil, errors.New("no FE observations are available")
 	}
-	feConf := dcgs.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+	feConf, err := dcgs.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+	if err != nil {
+		return nil, err
+	}
 	interval := 10 * time.Second
 	if value, ok := feConf["cloud_cluster_check_interval_second"]; ok {
 		seconds, err := strconv.Atoi(fmt.Sprint(value))

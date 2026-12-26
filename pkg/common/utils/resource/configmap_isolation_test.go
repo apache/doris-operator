@@ -39,7 +39,7 @@ func TestResolveConfigMapsConcurrentIsolation(t *testing.T) {
 		go func(component dorisv1.ComponentType) {
 			defer wg.Done()
 			<-start
-			cm := &corev1.ConfigMap{Data: map[string]string{getDefaultResolveKey(component): "component_marker=" + string(component) + "\nlog_dir=${DORIS_HOME}/log\n"}}
+			cm := &corev1.ConfigMap{Data: map[string]string{GetDefaultResolveKey(component): "component_marker=" + string(component) + "\nlog_dir=${DORIS_HOME}/log\n"}}
 			for i := 0; i < 200; i++ {
 				settings, err := ResolveConfigMaps([]*corev1.ConfigMap{cm}, component)
 				if err != nil || settings["component_marker"] != string(component) || settings["log_dir"] != getDefaultDorisHome(component)+"/log" {
@@ -97,12 +97,12 @@ query_port=9031
 	}
 }
 
-func TestResolveConfigMapsRejectsInvalidProperties(t *testing.T) {
+func TestResolveConfigMapsSkipsOnlyInvalidProperties(t *testing.T) {
 	for _, value := range []string{`bad=${bad}`, `bad=${unfinished`, `bad=\uZZZZ`} {
 		t.Run(value, func(t *testing.T) {
-			settings, err := ResolveConfigMaps([]*corev1.ConfigMap{{Data: map[string]string{"be.conf": value}}}, dorisv1.Component_BE)
-			if err == nil || settings != nil {
-				t.Errorf("invalid properties accepted: settings=%v error=%v", settings, err)
+			settings, err := ResolveConfigMaps([]*corev1.ConfigMap{{Data: map[string]string{"be.conf": "be_port=9160\n" + value}}}, dorisv1.Component_BE)
+			if err != nil || settings["be_port"] != "9160" {
+				t.Errorf("lost the port next to an invalid property: settings=%v error=%v", settings, err)
 			}
 		})
 	}

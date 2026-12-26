@@ -107,7 +107,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	fc.CheckSecretExist(ctx, cluster, v1.Component_FE)
 
 	// A rejected storage edit must not change the ports of the working FE.
-	if err := fc.CheckConfigCopies(ctx, cluster, &feSpec.BaseSpec, v1.Component_FE, config); err != nil {
+	if err := fc.CheckConfigFile(ctx, cluster, &feSpec.BaseSpec, v1.Component_FE, config); err != nil {
 		return err
 	}
 	var st *appv1.StatefulSet
@@ -185,7 +185,7 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	if err := fc.CheckStorage(ctx, cluster, &st, plan); err != nil {
 		return nil, err
 	}
-	if err := fc.CheckConfigCopies(ctx, cluster, &cluster.Spec.FeSpec.BaseSpec, v1.Component_FE, config); err != nil {
+	if err := fc.CheckConfigFile(ctx, cluster, &cluster.Spec.FeSpec.BaseSpec, v1.Component_FE, config); err != nil {
 		return nil, err
 	}
 	class := cluster.Spec.FeSpec.InitialRootPasswordSecretProviderClass

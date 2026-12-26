@@ -135,30 +135,35 @@ func TestTakeoverKeepsRunningPods(t *testing.T) {
 
 // takeoverReminders lists what the Operator tells about these clusters.
 var takeoverReminders = map[string][]string{
-	"dcr-init":     {"InitImageChangePending d-cn", "InitImageChangePending d-fe"},
-	"dcr-nonroot":  {"WorkloadGroupPending d-be"},
-	"dcr-copies":   {"PodSettingsKept d-be"},
-	"dcr-diskless": {"PodSettingsKept d-be", "PodSettingsKept d-fe"},
-	"dcr-grace":    {"PodSettingsKept d-be"},
-	"dcr-paused":   {"RolloutPaused d-be", "RolloutPaused d-broker", "RolloutPaused d-cn", "RolloutPaused d-fe"},
-	"ddc":          {"InitImageChangePending d-ms", "WorkloadGroupPending d-limit"},
-	"ddc-diskless": {"PodSettingsKept d-fe"},
-	"ddc-grace":    {"PodSettingsKept d-w120", "PodSettingsKept d-w600", "ShutdownWaitUnknown d-variable"},
-	"ddc-paused":   {"RolloutPaused d-cg1", "RolloutPaused d-fe", "RolloutPaused d-ms"},
+	"dcr-init":       {"InitImageChangePending d-cn", "InitImageChangePending d-fe"},
+	"dcr-nonroot":    {"WorkloadGroupPending d-be"},
+	"dcr-copies":     {"PodSettingsKept d-be"},
+	"dcr-diskless":   {"PodSettingsKept d-be", "PodSettingsKept d-fe"},
+	"dcr-grace":      {"PodSettingsKept d-be"},
+	"dcr-paused":     {"RolloutPaused d-be", "RolloutPaused d-broker", "RolloutPaused d-cn", "RolloutPaused d-fe"},
+	"dcr-unreadable": {"ConfigSettingsSkipped d-broker", "PodSettingsKept d-cn", "PodSettingsKept d-fe"},
+	"ddc":            {"InitImageChangePending d-ms", "WorkloadGroupPending d-limit"},
+	"ddc-diskless":   {"PodSettingsKept d-fe"},
+	"ddc-grace":      {"PodSettingsKept d-w120", "PodSettingsKept d-w600", "ShutdownWaitUnknown d-variable"},
+	"ddc-paused":     {"RolloutPaused d-cg1", "RolloutPaused d-fe", "RolloutPaused d-ms"},
+	"ddc-unreadable": {"PodSettingsKept d-fe", "VolumesNotMoved d-template"},
 }
 
 // takeoverRollouts lists the StatefulSets that still run settings which were
-// removed from the cluster, or that follow a copy of the configuration file
-// which Doris does not read. The upgrade replaces their Pods once. A restart of
-// an FE, BE or CN without a persistent volume would lose its data, so the
-// -diskless clusters and the BE of dcr-copies keep the settings of these
+// removed from the cluster, that follow a copy of the configuration file which
+// Doris does not read, or whose changed ports the earlier release could not
+// read. The upgrade replaces their Pods once. A restart of an FE, BE or CN
+// without a persistent volume would lose its data, so the -diskless clusters,
+// the BE of dcr-copies and the CN of dcr-unreadable keep the settings of these
 // components until the next change.
 var takeoverRollouts = map[string][]string{
-	"dcr-copies":   {"d-cn", "d-fe"},
-	"dcr-diskless": {"d-broker"},
-	"dcr-removed":  {"d-be", "d-broker", "d-fe"},
-	"ddc-diskless": {"d-cg1", "d-ms"},
-	"ddc-removed":  {"d-cg1", "d-fe", "d-ms"},
+	"dcr-copies":     {"d-cn", "d-fe"},
+	"dcr-diskless":   {"d-broker"},
+	"dcr-removed":    {"d-be", "d-broker", "d-fe"},
+	"dcr-unreadable": {"d-be"},
+	"ddc-diskless":   {"d-cg1", "d-ms"},
+	"ddc-removed":    {"d-cg1", "d-fe", "d-ms"},
+	"ddc-unreadable": {"d-ports"},
 }
 
 func takeoverReconciler(api client.Client, recorder record.EventRecorder, cluster client.Object) reconcile.Reconciler {
@@ -453,7 +458,10 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 	var reminders []string
 	for len(recorder.Events) != 0 {
 		words := strings.Fields(<-recorder.Events)
-		if reason := words[1]; words[0] == corev1.EventTypeWarning && (strings.HasSuffix(reason, "Pending") || strings.HasSuffix(reason, "Kept") || strings.HasSuffix(reason, "Paused") || strings.HasSuffix(reason, "Unknown")) {
+		reason := words[1]
+		reminds := slices.ContainsFunc([]string{"Pending", "Kept", "Paused", "Unknown", "Skipped", "Moved", "Configed"},
+			func(suffix string) bool { return strings.HasSuffix(reason, suffix) })
+		if words[0] == corev1.EventTypeWarning && reminds {
 			reminders = append(reminders, reason+" "+words[2])
 		}
 	}
@@ -525,17 +533,29 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 		if err := api.Get(ctx, client.ObjectKey{Name: "fe-conf", Namespace: cluster.GetNamespace()}, conf); err != nil {
 			t.Fatal(err)
 		}
-		conf.Data["fe.conf"] += "broken = ${broken}\n"
-		if err := api.Update(ctx, conf); err != nil {
-			t.Fatal(err)
-		}
-		last := statefulSets()
-		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err == nil {
-			t.Error("the Operator accepted a broken fe.conf")
-		}
-		for name, st := range statefulSets() {
-			if !equality.Semantic.DeepEqual(last[name].Spec.Template, st.Spec.Template) {
-				t.Errorf("a broken fe.conf changed the Pod template of %s:\n%s", name, diff.ObjectReflectDiff(last[name].Spec.Template, st.Spec.Template))
+		content, last := conf.Data["fe.conf"], statefulSets()
+		for _, step := range []struct {
+			line string
+			want metav1.ConditionStatus
+		}{{"broken = ${broken\n", metav1.ConditionTrue}, {"query_port = ${broken\n", metav1.ConditionFalse}, {"", metav1.ConditionTrue}} {
+			conf.Data["fe.conf"] = content + step.line
+			if err := api.Update(ctx, conf); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
+				t.Fatal(err)
+			}
+			for name, st := range statefulSets() {
+				if !equality.Semantic.DeepEqual(last[name].Spec.Template, st.Spec.Template) {
+					t.Errorf("%q changed the Pod template of %s:\n%s", step.line, name, diff.ObjectReflectDiff(last[name].Spec.Template, st.Spec.Template))
+				}
+			}
+			if err := api.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+				t.Fatal(err)
+			}
+			c := meta.FindStatusCondition(*clusterConditions(cluster), condition.Reconciled)
+			if c == nil || c.Status != step.want || step.want == metav1.ConditionFalse && !strings.Contains(c.Message, `fe.conf in ConfigMap "fe-conf": the Operator needs query_port`) {
+				t.Errorf("%q: the cluster has the condition %+v, want %s", step.line, c, step.want)
 			}
 		}
 	}

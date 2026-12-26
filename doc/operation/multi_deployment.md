@@ -24,6 +24,9 @@ Prepare [FoundationDB](../../helm-charts/doris-foundationdb/README.md) for
 the Meta Service. Under `spec.metaService.fdb`, supply the
 [ConfigMap name and namespace](../examples/disaggregated/cluster/ddc-fdb-conf.yaml)
 or the [FoundationDB connection string](../examples/disaggregated/cluster/ddc-fdb-address.yaml).
+You can also leave out `fdb` and set the environment variable `FDB_ENDPOINT` to the
+connection string in `spec.metaService.envVars`, for example from a Secret. If both
+are set, the Meta Service uses `fdb`.
 Give each compute group a unique ID and check its
 [Service names](network.md#compute-group-services-in-a-disaggregated-cluster).
 Follow the [deployment guide](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/separating-storage-compute/install-doris-cluster/)

@@ -21,8 +21,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"path"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -82,11 +84,19 @@ type DisaggregatedSubDefaultController struct {
 	ControllerName string
 }
 
-func (d *DisaggregatedSubDefaultController) GetConfigValuesFromConfigMaps(namespace string, resolveKey string, cms []v1.ConfigMap) map[string]interface{} {
-	if len(cms) == 0 {
-		return nil
+// GetConfigValuesFromConfigMaps parses the configuration file with the name
+// resolveKey. Its error tells which setting has to be corrected.
+func (d *DisaggregatedSubDefaultController) GetConfigValuesFromConfigMaps(namespace string, resolveKey string, cms []v1.ConfigMap) (map[string]interface{}, error) {
+	configMap := d.ConfigFile(namespace, resolveKey, cms)
+	if configMap == nil {
+		return nil, nil
 	}
+	settings, err := resource.ParseDorisConfig([]byte(configMap.Data[resolveKey]), disaggregatedHome(resolveKey), false)
+	return settings, resource.ConfigFileError(resolveKey, configMap.Name, err)
+}
 
+// ConfigFile returns the first ConfigMap that has the configuration file, or nil.
+func (d *DisaggregatedSubDefaultController) ConfigFile(namespace string, resolveKey string, cms []v1.ConfigMap) *corev1.ConfigMap {
 	for _, cm := range cms {
 		kcm, err := k8s.GetConfigMap(context.Background(), d.K8sclient, namespace, cm.Name)
 		if err != nil {
@@ -94,34 +104,65 @@ func (d *DisaggregatedSubDefaultController) GetConfigValuesFromConfigMaps(namesp
 			continue
 		}
 
-		if _, ok := kcm.Data[resolveKey]; !ok {
-			continue
+		if _, ok := kcm.Data[resolveKey]; ok {
+			return kcm
 		}
-
-		v := kcm.Data[resolveKey]
-		return d.resolveStartConfig([]byte(v), resolveKey)
 	}
 
 	return nil
 }
 
-func (d *DisaggregatedSubDefaultController) resolveStartConfig(vb []byte, resolveKey string) map[string]interface{} {
-	var home string
+func disaggregatedHome(resolveKey string) string {
 	switch resolveKey {
 	case resource.MS_RESOLVEKEY:
-		home = resource.DEFAULT_ROOT_PATH + "/ms"
+		return resource.DEFAULT_ROOT_PATH + "/ms"
 	case resource.FE_RESOLVEKEY:
-		home = resource.DEFAULT_ROOT_PATH + "/fe"
+		return resource.DEFAULT_ROOT_PATH + "/fe"
 	case resource.BE_RESOLVEKEY:
-		home = resource.DEFAULT_ROOT_PATH + "/be"
+		return resource.DEFAULT_ROOT_PATH + "/be"
 	}
+	return ""
+}
 
-	settings, err := resource.ParseDorisConfig(vb, home, false)
-	if err != nil {
-		klog.Errorf("resolveStartConfig %s failed: %v", resolveKey, err)
-		return nil
+// RemindSkippedSettings names the settings of the configuration file of a
+// component that the Operator cannot read.
+func (d *DisaggregatedSubDefaultController) RemindSkippedSettings(ddc *v1.DorisDisaggregatedCluster, workload, resolveKey string, cms []v1.ConfigMap) {
+	configMap := d.ConfigFile(ddc.Namespace, resolveKey, cms)
+	if configMap == nil {
+		return
 	}
-	return settings
+	if skipped, _ := resource.SkippedSettings(configMap.Data[resolveKey], disaggregatedHome(resolveKey)); len(skipped) != 0 {
+		remindSkippedSettings(d.K8sclient, d.K8srecorder, ddc, workload, resolveKey, configMap.Name, skipped, false)
+	}
+}
+
+// VolumeSettings returns the settings from which the volumes of an FE or a
+// compute group are built, and whether live keeps its volumes at the default
+// directories. An earlier Operator put them there if it could not read the
+// configuration file. The names of the claims can depend on the directories,
+// and a StatefulSet cannot change its claims, so these volumes stay.
+func (d *DisaggregatedSubDefaultController) VolumeSettings(live *appv1.StatefulSet, config map[string]interface{}, componentType v1.DisaggregatedComponentType, commonSpec *v1.CommonSpec) (map[string]interface{}, bool) {
+	standard := maps.Clone(config)
+	for _, key := range []string{FEMetaPathKey, FileCachePathKey, newLogPathKey} {
+		delete(standard, key)
+	}
+	_, _, configured := d.BuildVolumesVolumeMountsAndPVCs(config, componentType, commonSpec)
+	_, _, defaults := d.BuildVolumesVolumeMountsAndPVCs(standard, componentType, commonSpec)
+	if resource.KeepsDefaultVolumes(live, configured, defaults) {
+		return standard, true
+	}
+	return config, false
+}
+
+// UnmountedCache returns the directories of the file cache that are not on a
+// volume, and the directories of the volumes that settings give.
+func (d *DisaggregatedSubDefaultController) UnmountedCache(config, settings map[string]interface{}, commonSpec *v1.CommonSpec) (outside, mounted []string) {
+	_, mounts, _ := d.BuildVolumesVolumeMountsAndPVCs(settings, v1.DisaggregatedBE, commonSpec)
+	for _, mount := range mounts {
+		mounted = append(mounted, mount.MountPath)
+	}
+	caches, _ := d.getCacheMaxSizeAndPaths(config)
+	return slices.DeleteFunc(caches, func(dir string) bool { return resource.InsideAny(dir, mounted) }), mounted
 }
 
 // for config default values.

@@ -21,10 +21,13 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/set"
@@ -75,8 +78,15 @@ func prepareBEConfig(d *SubDefaultController, cluster *dorisv1.DorisCluster, old
 
 func TestUnchangedConfigDoesNotRestartDuringConcurrentDdcParsing(t *testing.T) {
 	t.Setenv("DORIS_HOME", "/operator-home")
-	d, _, cluster, _ := configRestartFixture(t)
+	d, c, cluster, _ := configRestartFixture(t)
 	oldStatus := *cluster.Status.BEStatus.DeepCopy()
+	files := map[string]string{}
+	for _, key := range []string{resource.FE_RESOLVEKEY, resource.BE_RESOLVEKEY, resource.MS_RESOLVEKEY} {
+		files[key] = "component_marker=" + key + "\nlog_dir=${DORIS_HOME}/log\n"
+	}
+	if err := c.Create(context.Background(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ddc-config", Namespace: "test"}, Data: files}); err != nil {
+		t.Fatal(err)
+	}
 	var wg sync.WaitGroup
 	errors := make(chan error, 4)
 	start := make(chan struct{})
@@ -106,12 +116,12 @@ func TestUnchangedConfigDoesNotRestartDuringConcurrentDdcParsing(t *testing.T) {
 		go func(key string) {
 			defer wg.Done()
 			<-start
-			ddc := &DisaggregatedSubDefaultController{}
+			ddc := &DisaggregatedSubDefaultController{K8sclient: c}
 			var firstError error
 			for i := 0; i < 300; i++ {
-				settings := ddc.resolveStartConfig([]byte("component_marker="+key+"\nlog_dir=${DORIS_HOME}/log\n"), key)
-				if settings["component_marker"] != key && firstError == nil {
-					firstError = fmt.Errorf("DDC %s read another component's configuration: %v", key, settings)
+				settings, err := ddc.GetConfigValuesFromConfigMaps("test", key, []dv1.ConfigMap{{Name: "ddc-config"}})
+				if (err != nil || settings["component_marker"] != key) && firstError == nil {
+					firstError = fmt.Errorf("DDC %s read another component's configuration: %v, %v", key, settings, err)
 				}
 			}
 			if firstError != nil {
@@ -178,15 +188,82 @@ func TestAddedConfigFileTriggersRestart(t *testing.T) {
 	}
 }
 
+// New Pods may not start with a broken line, so only its correction restarts
+// them. A line that refers to itself works in Doris and is a usual change.
 func TestInvalidConfigDoesNotTriggerRestart(t *testing.T) {
-	d, c, cluster, cm := configRestartFixture(t)
-	oldStatus := *cluster.Status.BEStatus.DeepCopy()
-	cm.Data["be.conf"] = "bad=${bad}"
-	if err := c.Update(context.Background(), cm); err != nil {
-		t.Fatal(err)
+	for _, recorded := range []bool{false, true} {
+		d, c, cluster, cm := configRestartFixture(t)
+		ctx := context.Background()
+		original := cluster.Status.BEStatus.CoreConfigMapHashValue
+		if recorded {
+			var live appsv1.StatefulSet
+			if err := c.Get(ctx, client.ObjectKey{Name: "test-be", Namespace: cluster.Namespace}, &live); err != nil {
+				t.Fatal(err)
+			}
+			live.Spec.Template.Annotations = map[string]string{CoreConfigHashAnnotation: original}
+			if err := c.Update(ctx, &live); err != nil {
+				t.Fatal(err)
+			}
+		}
+		good := cm.Data["be.conf"]
+		for _, step := range []struct {
+			line            string
+			invalid, change bool
+		}{
+			{line: "bad=${unfinished\n"},
+			{line: "bad=${unfinished\nmax_tablet_version_num=3000\n"},
+			{line: "heartbeat_service_port=${unfinished\n", invalid: true},
+			{line: ""},
+			{line: "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/lib\n", change: true},
+		} {
+			cm.Data["be.conf"] = good + step.line
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			st, err := prepareBEConfig(d, cluster, *cluster.Status.BEStatus.DeepCopy())
+			if (err != nil) != step.invalid {
+				t.Fatalf("%q: %v", step.line, err)
+			}
+			if hash := cluster.Status.BEStatus.CoreConfigMapHashValue; (hash != original) != step.change {
+				t.Errorf("%q changed the status from %s to %s", step.line, original, hash)
+			}
+			if err != nil {
+				continue
+			}
+			hash := st.Spec.Template.Annotations[CoreConfigHashAnnotation]
+			if restarts := hash != "" && hash != original; restarts != step.change {
+				t.Errorf("%q restarts the Pods: %t, want %t", step.line, restarts, step.change)
+			}
+			if recorded && hash == "" {
+				t.Errorf("%q removed the hash from the Pod template, which restarts the Pods", step.line)
+			}
+		}
 	}
-	if _, err := prepareBEConfig(d, cluster, oldStatus); err == nil || cluster.Status.BEStatus.CoreConfigMapHashValue != oldStatus.CoreConfigMapHashValue {
-		t.Fatal("invalid configuration advanced status")
+}
+
+// Earlier releases stored the hash of an empty file if they could not read it.
+func TestUnreadConfigDoesNotRestartOnUpgrade(t *testing.T) {
+	const self, broken = "LD_LIBRARY_PATH=${LD_LIBRARY_PATH}:/lib\n", "bad=${unfinished\n"
+	for line, restarts := range map[string]bool{self: false, broken: false, self + broken: false, "": true} {
+		d, c, cluster, cm := configRestartFixture(t)
+		ctx := context.Background()
+		cluster.Status.BEStatus.CoreConfigMapHashValue = set.Map2Hash(map[string]interface{}{})
+		good := cm.Data["be.conf"]
+		for step, content := range []string{good + line, good + line + "max_tablet_version_num=3000\n"} {
+			cm.Data["be.conf"] = content
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			st, err := prepareBEConfig(d, cluster, *cluster.Status.BEStatus.DeepCopy())
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The second step is a change by the user.
+			want := restarts || step == 1 && line == self
+			if got := st.Spec.Template.Annotations[CoreConfigHashAnnotation] != ""; got != want {
+				t.Errorf("%q, step %d restarts the Pods: %t, want %t", line, step, got, want)
+			}
+		}
 	}
 }
 
@@ -238,22 +315,38 @@ func TestConfigRolloutAcceptsCorrectionsWhileUnready(t *testing.T) {
 func TestDdcConfigParsingPreservesLocalExpansionAndEnvironmentPolicy(t *testing.T) {
 	t.Setenv("DORIS_HOME", "/operator-home")
 	t.Setenv("QUERY_PORT", "9040")
-	d := &DisaggregatedSubDefaultController{}
+	parse := func(content, key string) (map[string]interface{}, error) {
+		_, c, _, _ := configRestartFixture(t)
+		configMap := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "conf", Namespace: "test"}, Data: map[string]string{key: content}}
+		if err := c.Create(context.Background(), configMap); err != nil {
+			t.Fatal(err)
+		}
+		d := &DisaggregatedSubDefaultController{K8sclient: c}
+		return d.GetConfigValuesFromConfigMaps("test", key, []dv1.ConfigMap{{Name: "missing"}, {Name: "conf"}})
+	}
 	for _, tt := range []struct{ key, home string }{{resource.FE_RESOLVEKEY, "/opt/apache-doris/fe"}, {resource.BE_RESOLVEKEY, "/opt/apache-doris/be"}, {resource.MS_RESOLVEKEY, "/opt/apache-doris/ms"}} {
-		values := d.resolveStartConfig([]byte("query_port=9030\nlog_dir=${DORIS_HOME}/log\n"), tt.key)
-		if values["query_port"] != "9030" || values["log_dir"] != tt.home+"/log" {
-			t.Errorf("%s values=%v", tt.key, values)
+		values, err := parse("query_port=9030\nlog_dir=${DORIS_HOME}/log\n", tt.key)
+		if err != nil || values["query_port"] != "9030" || values["log_dir"] != tt.home+"/log" {
+			t.Errorf("%s values=%v, error=%v", tt.key, values, err)
 		}
 		if _, ok := values["doris_home"]; ok {
 			t.Error("default home leaked into parsed configuration")
 		}
 	}
-	values := d.resolveStartConfig([]byte("DORIS_HOME=/custom\nlog_dir=${DORIS_HOME}/log\n"), resource.FE_RESOLVEKEY)
-	if values["doris_home"] != "/custom" || values["log_dir"] != "/custom/log" {
-		t.Errorf("explicit home changed: %v", values)
+	values, err := parse("DORIS_HOME=/custom\nlog_dir=${DORIS_HOME}/log\n", resource.FE_RESOLVEKEY)
+	if err != nil || values["doris_home"] != "/custom" || values["log_dir"] != "/custom/log" {
+		t.Errorf("explicit home changed: %v, %v", values, err)
 	}
-	if values := d.resolveStartConfig([]byte("bad=${bad}"), resource.MS_RESOLVEKEY); values != nil {
-		t.Errorf("invalid DDC configuration accepted: %v", values)
+	// Default ports instead of the ones in the file cut the connections.
+	for _, line := range []string{"bad=${bad}\n", "bad=${unfinished\n"} {
+		if values, err := parse("brpc_listen_port=5100\n"+line, resource.MS_RESOLVEKEY); err != nil || values["brpc_listen_port"] != "5100" {
+			t.Errorf("%q hides the port: %v, %v", line, values, err)
+		}
+	}
+	_, err = parse("password=secret\nbrpc_listen_port=${secret\n", resource.MS_RESOLVEKEY)
+	if e, ok := condition.From(err); !ok || e.Reason != condition.ReasonInvalidConfiguration || strings.Contains(err.Error(), "secret") ||
+		!strings.Contains(err.Error(), `doris_cloud.conf in ConfigMap "conf": the Operator needs brpc_listen_port`) {
+		t.Errorf("unexpected error for a port that cannot be read: %v", err)
 	}
 	if got := os.Getenv("DORIS_HOME"); got != "/operator-home" {
 		t.Errorf("process home changed to %q", got)

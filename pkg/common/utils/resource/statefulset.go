@@ -213,10 +213,17 @@ func preserveLegacyConfigEnv(container, previous *corev1.Container) bool {
 }
 
 func preserveLegacyReadinessCommand(desired, live *corev1.Probe) bool {
-	if desired == nil || live == nil || desired.Exec == nil || live.Exec == nil {
+	if desired == nil || live == nil || desired.Exec == nil && desired.HTTPGet == nil || live.Exec == nil {
 		return false
 	}
-	cmd := desired.Exec.Command
+	var cmd []string
+	if get := desired.HTTPGet; get != nil {
+		// A configuration file that an earlier Operator could not read selected
+		// the FQDN probe. It checks the same address.
+		cmd = buildFQDNReadinessExecProbe("", nil, get.Port.IntVal, get.Path).Exec.Command
+	} else {
+		cmd = desired.Exec.Command
+	}
 	const dns = `host=$(hostname -f); (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && `
 	const curl = "curl --fail --silent --output /dev/null "
 	var script string
@@ -237,7 +244,7 @@ func preserveLegacyReadinessCommand(desired, live *corev1.Probe) bool {
 		!slices.Equal(strings.Fields(live.Exec.Command[2]), strings.Fields(script)) {
 		return false
 	}
-	desired.Exec.Command = slices.Clone(live.Exec.Command)
+	desired.ProbeHandler = *live.ProbeHandler.DeepCopy()
 	return true
 }
 
