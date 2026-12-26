@@ -169,8 +169,7 @@ endif
 # Check the entire bundle for ownership conflicts before writing any CRD.
 .PHONY: install
 install: manifests ## Install or upgrade the DorisCluster and DorisDisaggregatedCluster CRDs.
-	kubectl apply --server-side --dry-run=server -o name -k config/crd || { echo "Check CRD ownership before migrating. See doc/operation/affinity.md" >&2; exit 1; }
-	python3 tools/affinity-migrate.py
+	kubectl apply --server-side --dry-run=server -o name -k config/crd || { echo "Check who owns the CRDs. See helm-charts/doris-operator/README.md" >&2; exit 1; }
 	kubectl apply --server-side -k config/crd
 
 .PHONY: uninstall

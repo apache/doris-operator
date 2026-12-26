@@ -47,90 +47,11 @@ func legacyClusterSchema(t *testing.T, source string) []byte {
 		}
 		delete(spec.Properties, "enableDefaultAffinity")
 	}
-	if crd.Name == dorisClusterResource {
-		fields["beSpec"].Properties["enableFeAffinity"] = ext.JSONSchemaProps{Type: "boolean"}
-		fields["brokerSpec"].Properties["kickOffAffinityBe"] = ext.JSONSchemaProps{Type: "boolean"}
-	}
 	data, err := json.Marshal(crd)
 	if err != nil {
 		t.Fatal(err)
 	}
 	return data
-}
-
-func TestAffinityMigrationBeforeCRDUpgrade(t *testing.T) {
-	run := setupInstaller(t)
-	dir := t.TempDir()
-	legacy := filepath.Join(dir, "old-crd.json")
-	if err := os.WriteFile(legacy, legacyClusterSchema(t, "crd/bases/doris.selectdb.com_dorisclusters.yaml"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	installLegacy := func() { run("kubectl", "apply", "--server-side", "-f", legacy) }
-	installLegacy()
-	waitForCRDs(t, dorisClusterResource)
-	// The old schema allows a CR without a spec. It must not block the
-	// upgrade or prevent the scanner from finding other affected clusters.
-	empty := filepath.Join(dir, "empty.yaml")
-	if err := os.WriteFile(empty, []byte("apiVersion: doris.selectdb.com/v1\nkind: DorisCluster\nmetadata: {name: empty}\n"), 0600); err != nil {
-		t.Fatal(err)
-	}
-	run("kubectl", "create", "-f", empty)
-	run("python3", "tools/affinity-migrate.py")
-	run("kubectl", "create", "namespace", "east")
-	sample := filepath.Join(dir, "sample.yaml")
-	if err := os.WriteFile(sample, []byte(`apiVersion: doris.selectdb.com/v1
-kind: DorisCluster
-metadata: {name: db, namespace: east}
-spec:
-  beSpec:
-    image: doris:be
-    replicas: 2
-    enableFeAffinity: true
-    affinity:
-      podAffinity:
-        preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 7
-            podAffinityTerm:
-              topologyKey: kubernetes.io/hostname
-              labelSelector: {matchLabels: {team: sales}}
-  brokerSpec:
-    image: doris:broker
-    kickOffAffinityBe: false
-`), 0600); err != nil {
-		t.Fatal(err)
-	}
-	run("kubectl", "create", "-f", sample)
-	spec := func() string {
-		return run("kubectl", "get", dorisClusterResource, "db", "-n", "east", "-o", "jsonpath={.spec}")
-	}
-	original := spec()
-	cmd := exec.Command("make", "-o", "manifests", "install")
-	cmd.Dir = ".."
-	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "east/db") || !strings.Contains(string(out), "kickOffAffinityBe") {
-		t.Fatalf("upgrade should stop before applying the schema: %v %s", err, out)
-	}
-	plans := filepath.Join(dir, "backup")
-	run("python3", "tools/affinity-migrate.py", "--plan", plans)
-	plan := filepath.Join(plans, "east", "db")
-	info, err := os.Stat(filepath.Join(plan, "original.json"))
-	if err != nil || info.Mode().Perm() != 0600 || spec() != original {
-		t.Fatal("expected private backup and unchanged CR")
-	}
-	patch := func(file string) {
-		run("kubectl", "-n", "east", "patch", dorisClusterResource, "db", "--type=json", "--patch-file", filepath.Join(plan, file))
-	}
-	patch("migrate.json")
-	run("make", "-o", "manifests", "install")
-	run("kubectl", "-n", "east", "patch", dorisClusterResource, "db", "--type=merge", "--subresource=status", "-p", `{"status":{"conditions":[{"type":"Reconciled","status":"True","reason":"Reconciled","lastTransitionTime":"2026-12-21T00:00:00Z","message":"test status write"}]}}`)
-	converted := spec()
-	if strings.Contains(converted, "enableFeAffinity") || strings.Contains(converted, "kickOffAffinityBe") || !strings.Contains(converted, "db-fe") || !strings.Contains(converted, "sales") {
-		t.Fatalf("unexpected placement after migration: %s", converted)
-	}
-	installLegacy()
-	patch("rollback.json")
-	if spec() != original {
-		t.Fatal("rollback changed the original spec")
-	}
 }
 
 // A CRD installed by Helm has a different field manager than a kubectl
@@ -164,6 +85,19 @@ func TestHelmOwnedCRDUpgrade(t *testing.T) {
 		t.Fatal(err)
 	}
 	run("helm", "install", "operator", chart, "--kubeconfig", os.Getenv("KUBECONFIG"), "--namespace", "default")
+	// A cluster of an earlier release that uses the deprecated switches.
+	waitForCRDs(t, dorisClusterResource)
+	cluster := filepath.Join(t.TempDir(), "cluster.yaml")
+	if err := os.WriteFile(cluster, []byte(`apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: existing}
+spec:
+  beSpec: {image: doris:be, enableFeAffinity: true}
+  brokerSpec: {image: doris:broker, kickOffAffinityBe: false}
+`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	run("kubectl", "apply", "-f", cluster)
 	cmd := exec.Command("make", "-o", "manifests", "install")
 	cmd.Dir = ".."
 	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), `conflict with "helm"`) || !strings.Contains(string(out), ".spec.versions") {
@@ -185,7 +119,6 @@ func TestHelmOwnedCRDUpgrade(t *testing.T) {
 			t.Fatalf("preflight changed %s: generation %s", file, got)
 		}
 	}
-	run("python3", "tools/affinity-migrate.py")
 	for _, file := range schemas {
 		run("kubectl", "apply", "--server-side", "--force-conflicts", "-f", file)
 	}
@@ -195,5 +128,9 @@ func TestHelmOwnedCRDUpgrade(t *testing.T) {
 		if got := run("kubectl", "get", "crd", name, "-o", "jsonpath={.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.feSpec.properties.enableDefaultAffinity.default}"); got != "true" {
 			t.Fatalf("missing affinity default on %s", name)
 		}
+	}
+	// The upgrade keeps both switches and still accepts the old manifest.
+	if out := run("kubectl", "apply", "-f", cluster); !strings.Contains(out, "unchanged") {
+		t.Fatalf("the upgrade changed the existing cluster: %s", out)
 	}
 }

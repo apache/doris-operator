@@ -86,7 +86,32 @@ func clusterAffinity(cluster *v1.DorisCluster, component v1.ComponentType, spec 
 	// The existing StatefulSet selector includes the cluster in its owner
 	// label. Unlike app.doris.cluster, it cannot be overridden on a valid Pod.
 	scope := map[string]string{v1.OwnerReference: v1.GenerateComponentStatefulSetName(cluster, component)}
-	return withSpread(spec.Affinity, spec.EnableDefaultAffinity, spreadTerm(v1.ComponentLabelKey, string(component), scope))
+	affinity := withSpread(spec.Affinity, spec.EnableDefaultAffinity, spreadTerm(v1.ComponentLabelKey, string(component), scope))
+	switch {
+	case component == v1.Component_BE && cluster.Spec.BeSpec.EnableFeAffinity:
+		return withColocation(affinity, 15, v1.Component_FE)
+	case component == v1.Component_Broker && cluster.Spec.BrokerSpec.KickOffAffinityBe:
+		return withColocation(affinity, 20, v1.Component_BE)
+	}
+	return affinity
+}
+
+// withColocation adds the preference of a deprecated switch to affinity, which
+// the caller owns. It must equal what earlier releases wrote, or the upgrade
+// replaces running Pods. So it comes after the user's terms and matches the
+// target component of every cluster in the namespace.
+func withColocation(affinity *corev1.Affinity, weight int32, target v1.ComponentType) *corev1.Affinity {
+	if affinity == nil {
+		affinity = &corev1.Affinity{}
+	}
+	if affinity.PodAffinity == nil {
+		affinity.PodAffinity = &corev1.PodAffinity{}
+	}
+	term := spreadTerm(v1.ComponentLabelKey, string(target), nil)
+	term.Weight = weight
+	near := affinity.PodAffinity
+	near.PreferredDuringSchedulingIgnoredDuringExecution = append(near.PreferredDuringSchedulingIgnoredDuringExecution, term)
+	return affinity
 }
 
 func ComputeGroupAffinity(cluster, group string, spec *dv1.CommonSpec) *corev1.Affinity {

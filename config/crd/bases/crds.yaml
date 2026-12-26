@@ -1349,6 +1349,13 @@ spec:
                       EnableDefaultAffinity adds the Operator's weight-20 host anti-affinity
                       preference. Set false to use only the component's own affinity rules.
                     type: boolean
+                  enableFeAffinity:
+                    description: |-
+                      EnableFeAffinity adds a weight-15 preference for hosts that run an FE Pod of any
+                      cluster in the namespace.
+
+                      Deprecated: Use affinity. The next release removes this field.
+                    type: boolean
                   enableWorkloadGroup:
                     description: |-
                       EnableWorkloadGroup enables Workload Group CPU control. Default value is 'false'.
@@ -7114,6 +7121,13 @@ spec:
                       - name
                       type: object
                     type: array
+                  kickOffAffinityBe:
+                    description: |-
+                      KickOffAffinityBe adds a weight-20 preference for hosts that run a BE Pod of any
+                      cluster in the namespace.
+
+                      Deprecated: Use affinity. The next release removes this field.
+                    type: boolean
                   limits:
                     additionalProperties:
                       anyOf:

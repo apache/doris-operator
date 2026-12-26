@@ -656,6 +656,13 @@ Doris workloadgroup reference document: <a href="https://doris.apache.org/docs/4
 <td><code>defaultSystemInitResources</code><br/>Kubernetes core/v1.ResourceRequirements</td>
 <td>Optional resources for the built-in <code>default-init</code> container when enabled.</td>
 </tr>
+<tr>
+<td><code>enableFeAffinity</code><br/><em>bool</em></td>
+<td>
+<p>Adds a weight-15 preference for hosts that run an FE Pod of any cluster in the namespace.</p>
+<p>Deprecated: Use <code>affinity</code>. The next release removes this field.</p>
+</td>
+</tr>
 </tbody>
 </table>
 <h3 id="doris.selectdb.com/v1.BrokerSpec">BrokerSpec
@@ -687,6 +694,13 @@ BaseSpec
 <p>
 (Members of <code>BaseSpec</code> are embedded into this type.)
 </p>
+</td>
+</tr>
+<tr>
+<td><code>kickOffAffinityBe</code><br/><em>bool</em></td>
+<td>
+<p>Adds a weight-20 preference for hosts that run a BE Pod of any cluster in the namespace.</p>
+<p>Deprecated: Use <code>affinity</code>. The next release removes this field.</p>
 </td>
 </tr>
 </tbody>

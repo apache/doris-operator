@@ -213,6 +213,12 @@ type BeSpec struct {
 	// It must be false or omitted when SystemInitMode is set.
 	SkipDefaultSystemInit bool `json:"skipDefaultSystemInit,omitempty"`
 
+	// EnableFeAffinity adds a weight-15 preference for hosts that run an FE Pod of any
+	// cluster in the namespace.
+	//
+	// Deprecated: Use affinity. The next release removes this field.
+	EnableFeAffinity bool `json:"enableFeAffinity,omitempty"`
+
 	// AutoResolveLimitCPU indicates whether to automatically set the CPU limit to doris BE config.
 	// Default value is 'false'. This means that the Doris BE is unaware of the CPU configuration of resources.
 	// Enabling this configuration means injecting an ENV named BE_CPU_LIMIT with the value requests.cpu into the pod. This configuration will also appear in the 'be.conf' file inside the BE container.
@@ -286,6 +292,12 @@ type CnSpec struct {
 // BrokerSpec configures Broker Pods.
 type BrokerSpec struct {
 	BaseSpec `json:",inline"`
+
+	// KickOffAffinityBe adds a weight-20 preference for hosts that run a BE Pod of any
+	// cluster in the namespace.
+	//
+	// Deprecated: Use affinity. The next release removes this field.
+	KickOffAffinityBe bool `json:"kickOffAffinityBe,omitempty"`
 }
 
 // ReadinessProbePolicy defines the timing policy for readiness probe.
