@@ -126,11 +126,16 @@ from the directory in the configuration file to the default directory.
      du -sh /opt/apache-doris/be/storage /data/be
    ```
 
-   If the data is on the volume, this image reads another file than the official
-   images. Name the directory of that file in the environment variable
-   `CONFIGMAP_MOUNT_PATH` in `envVars`, or remove the other copies from
-   `configMapInfo`. The volumes stay where they are, and you can skip the other
-   steps.
+   If the data is on the volume, do not copy anything:
+
+   - Several copies of the file: this image reads another file than the official
+     images. Name the directory of that file in the environment variable
+     `CONFIGMAP_MOUNT_PATH` in `envVars`, or remove the other copies from
+     `configMapInfo`. The volumes stay where they are, and you can skip the other
+     steps.
+   - An unreadable line: it was added to a working cluster, and the earlier release
+     moved the volumes at that moment. Go on with step 5. Anything that Doris has
+     written into the containers since then is lost.
 
    If Doris has never started because the directory is missing, there is no data to
    move. Go on with step 5.
