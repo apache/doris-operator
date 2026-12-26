@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"strings"
 
 	"github.com/FoundationDB/fdb-kubernetes-operator/api/v1beta2"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
@@ -33,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -45,7 +47,9 @@ type StatefulSetEqual func(st1 *appv1.StatefulSet, st2 *appv1.StatefulSet) bool
 
 type PreApplyStatefulset func(nst *appv1.StatefulSet, est *appv1.StatefulSet)
 
-func ApplyService(ctx context.Context, k8sclient client.Client, svc *corev1.Service, equal ServiceEqual) error {
+// ApplyService creates svc or makes the existing Service equal to it. An event
+// of owner names the manual changes that this reverts.
+func ApplyService(ctx context.Context, k8sclient client.Client, recorder record.EventRecorder, owner client.Object, svc *corev1.Service, equal ServiceEqual) error {
 	// As stated in the RetryOnConflict's documentation, the returned error shouldn't be wrapped.
 	var esvc corev1.Service
 	//avoid clusterIps Invalid value failed.
@@ -98,7 +102,13 @@ func ApplyService(ctx context.Context, k8sclient client.Client, svc *corev1.Serv
 	if len(svc.OwnerReferences) != 0 {
 		updated.OwnerReferences = svc.OwnerReferences
 	}
-	return k8sclient.Patch(ctx, updated, client.MergeFromWithOptions(&esvc, client.MergeFromWithOptimisticLock{}))
+	if err := k8sclient.Patch(ctx, updated, client.MergeFromWithOptions(&esvc, client.MergeFromWithOptimisticLock{})); err != nil {
+		return err
+	}
+	if edited := resource.EditedServiceSettings(svc, &esvc); len(edited) != 0 {
+		recorder.Eventf(owner, corev1.EventTypeWarning, "ServiceReverted", "Reverted manual changes of Service %s: %s. Change the cluster definition or create a Service of your own instead.", svc.Name, strings.Join(edited, ", "))
+	}
+	return nil
 }
 
 func ListServicesInNamespace(ctx context.Context, k8sclient client.Client, namespace string, selector map[string]string) ([]corev1.Service, error) {

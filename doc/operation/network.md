@@ -5,6 +5,10 @@ change. For a `DorisCluster`, set `spec.feSpec.service.type` and
 `spec.beSpec.service.type` independently. Each supports `ClusterIP`,
 `LoadBalancer` and `NodePort`.
 
+Do not edit these Services by hand. The Operator reverts the change and records a
+`ServiceReverted` Warning event. If the cluster resource has no field for what you
+need, create a Service of your own with the same selector.
+
 ## Access within the Kubernetes cluster
 
 ### ClusterIP mode

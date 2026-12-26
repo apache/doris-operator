@@ -80,7 +80,7 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	}
 
 	internalService := resource.BuildInternalService(dcr, v1.Component_Broker, config)
-	if err := k8s.ApplyService(ctx, bk.K8sclient, &internalService, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, bk.K8sclient, bk.K8srecorder, dcr, &internalService, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("broker controller sync apply internalService name=%s, namespace=%s, clusterName=%s failed.message=%s.",
 			internalService.Name, internalService.Namespace, dcr.Name, err.Error())
 		return err
@@ -149,11 +149,6 @@ func (bk *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
 }
 
 func (bk *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) (bool, error) {
-	//if the doris is not have broker.
-	if dcr.Status.BrokerStatus == nil {
-		return true, nil
-	}
-
 	if dcr.Spec.BrokerSpec == nil {
 		return bk.ClearCommonResources(ctx, dcr, v1.Component_Broker)
 	}

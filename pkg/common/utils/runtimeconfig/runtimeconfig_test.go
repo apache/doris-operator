@@ -20,6 +20,7 @@ package runtimeconfig
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -117,6 +118,44 @@ func TestPolicyDefaultsAndMigration(t *testing.T) {
 	obj.Annotations[MigrationAnnotation] = string(raw)
 	if err := validateMigration(obj, []appsv1.StatefulSet{*st}); err == nil {
 		t.Fatal("accepted stale migration")
+	}
+}
+
+// "kubectl delete --cascade=orphan" and a new cluster over the same workloads
+// lose the policy annotation, and so does "kubectl replace". The workloads show
+// whether the cluster stored its runtime configuration.
+func TestPolicyWithoutAnnotation(t *testing.T) {
+	for _, test := range []struct {
+		name, recorded string
+		spec           *v1.RuntimeConfigPersistenceSpec
+		want, err      string
+	}{
+		{name: "default", want: Auto},
+		{name: "enabled", spec: &v1.RuntimeConfigPersistenceSpec{Enabled: true}, want: Enabled},
+		{name: "disabled", spec: &v1.RuntimeConfigPersistenceSpec{}, err: "cannot be disabled after activation"},
+		// A recorded policy counts alone, as before.
+		{name: "recorded", recorded: Auto, spec: &v1.RuntimeConfigPersistenceSpec{Enabled: true}, want: Auto, err: "migration required"},
+	} {
+		for _, status := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/status=%t", test.name, status), func(t *testing.T) {
+				obj, fe, broker := owner(), workload("fe"), workload("broker")
+				fe.Annotations = map[string]string{StorageAnnotation: "log"}
+				obj.Spec.RuntimeConfigPersistence = test.spec
+				if test.recorded != "" {
+					obj.Annotations = map[string]string{PolicyAnnotation: test.recorded}
+				}
+				if status {
+					obj.Status.FEStatus = &v1.ComponentStatus{}
+				}
+				err := EnsurePolicy(context.Background(), fakeClient(obj, fe, broker), obj)
+				if test.err == "" && err != nil || test.err != "" && (err == nil || !strings.Contains(err.Error(), test.err)) {
+					t.Fatalf("got error %v, want %q", err, test.err)
+				}
+				if obj.Annotations[PolicyAnnotation] != test.want {
+					t.Fatalf("policy=%v, want %q", obj.Annotations, test.want)
+				}
+			})
+		}
 	}
 }
 

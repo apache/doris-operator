@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/FoundationDB/fdb-kubernetes-operator/api/v1beta2"
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -30,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/pointer"
 	client "sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -75,7 +77,7 @@ func Test_ApplyService(t *testing.T) {
 	}
 
 	for _, svc := range tsvcs {
-		err := ApplyService(context.Background(), fakeClient, svc, resource.ServiceDeepEqual)
+		err := ApplyService(context.Background(), fakeClient, record.NewFakeRecorder(10), &dorisv1.DorisCluster{}, svc, resource.ServiceDeepEqual)
 		if err != nil {
 			t.Errorf("apply service %s failed, err %s", svc.Name, err.Error())
 		}

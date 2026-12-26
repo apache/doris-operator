@@ -41,10 +41,15 @@ const (
 //go:embed prepare.sh
 var prepareCommon string
 
+// automaticHeap ends the script of an FE without heapMemory. EnsurePolicy
+// recognizes such an FE by this line, because the rest of the script can differ
+// between releases.
+const automaticHeap = `adapt_heap JAVA_OPTS_FOR_JDK_17 '-XX:InitialRAMPercentage=80 -XX:MaxRAMPercentage=80' "$FE_HEAP_PRESERVE_JDK17"
+`
+
 // Keep the default command byte-for-byte stable. An edit to an embedded
 // init command would roll every auto-sized FE during an Operator upgrade.
-var prepareScript = prepareCommon + `adapt_heap JAVA_OPTS_FOR_JDK_17 '-XX:InitialRAMPercentage=80 -XX:MaxRAMPercentage=80' "$FE_HEAP_PRESERVE_JDK17"
-`
+var prepareScript = prepareCommon + automaticHeap
 
 // Recheck the mounted file in case it changed since the controller read it.
 var fixedScript = `if [[ -f "$FE_HEAP_SOURCE/fe.conf" ]] && grep -Eq '^[[:space:]]*JAVA_OPTS(_FOR_JDK_17)?[[:space:]]*=' "$FE_HEAP_SOURCE/fe.conf"; then

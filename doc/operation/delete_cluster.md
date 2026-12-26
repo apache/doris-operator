@@ -45,3 +45,19 @@ Existing Pods keep their previous grace period until replaced.
 
 Do not force-delete the Pods (`--grace-period=0 --force`) to save time.
 While the StatefulSet exists, it recreates them at once, and a forced stop skips the graceful shutdown.
+
+## Delete only the cluster resource
+
+With `--cascade=orphan`, kubectl deletes the cluster resource and keeps everything that runs:
+
+```shell
+kubectl -n {namespace} delete doriscluster {name} --cascade=orphan
+```
+
+The Pods, Services and PersistentVolumeClaims stay, and Doris keeps serving. The Operator does not manage them any more.
+To manage them again, create a cluster resource of the same kind with the same name in this namespace.
+The Operator then becomes the owner of the existing objects, without replacing Pods, and records an `OwnerRestored` event.
+From then on the new resource applies: a component or compute group that it does not contain is deleted.
+
+Release 26.0.1 deletes the FE in spite of `--cascade=orphan`, and also the meta service of a storage-compute decoupled cluster.
+Upgrade the Operator first, or stop it with `kubectl scale --replicas=0` while you delete the resource.

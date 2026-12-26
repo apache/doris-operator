@@ -43,6 +43,11 @@ type PodAutoscalerParams struct {
 	ScalerPolicy    *dorisv1.AutoScalingPolicy
 }
 
+// CNAutoscalerName returns the name of the autoscaler for autoScalingPolicy.
+func CNAutoscalerName(dcr *dorisv1.DorisCluster) string {
+	return dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_CN) + "-autoscaler"
+}
+
 func BuildHorizontalPodAutoscaler(pap *PodAutoscalerParams) client.Object {
 	switch pap.AutoscalerType {
 	case dorisv1.AutoScalerV1:

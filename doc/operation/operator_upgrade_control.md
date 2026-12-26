@@ -1,7 +1,9 @@
-# Controlling DorisCluster reconciliation during an operator upgrade
+# Controlling reconciliation during an Operator upgrade
 
-The operator supports pausing reconciliation for an individual `DorisCluster`.
-Deletion cleanup is not paused, and removing the annotation triggers reconciliation again.
+The Operator can pause reconciliation for one `DorisCluster` or
+`DorisDisaggregatedCluster`. It then leaves the StatefulSets, Services and other
+objects of that cluster as they are. Deletion cleanup is not paused, and removing
+the annotation triggers reconciliation again.
 
 ```shell
 kubectl -n <namespace> annotate doriscluster <name> \
@@ -11,34 +13,77 @@ kubectl -n <namespace> annotate doriscluster <name> \
   apache.org.doris/reconcile-paused-
 ```
 
-The legacy `selectdb.com.doris/reconcile-paused` annotation is also accepted.
-This allows existing clusters to be resumed one at a time after an operator
-upgrade while newly created, unannotated clusters continue to reconcile.
+For a storage-compute decoupled cluster, use `dorisdisaggregatedcluster` instead
+of `doriscluster`. The legacy `selectdb.com.doris/reconcile-paused` annotation is
+also accepted.
 
-## What an upgrade of the Operator leaves in place
+Only the value `true` pauses a cluster. A `ReconcilePaused` event confirms the
+pause. Another value, such as `True`, does not pause the cluster and causes an
+`InvalidPauseAnnotation` Warning event.
 
-Upgrading only the Operator does not replace the Pods of clusters that an
-earlier release created. The Operator keeps the Pod template of each
-StatefulSet until you change it, for example with another image. That change
-replaces each Pod once and includes everything that was kept until then.
+## What an upgrade of the Operator changes
 
-There are two exceptions. The Operator applies changes of the cluster resource
-that the earlier release left pending. It also reverts environment variables and
-resources that were edited in a StatefulSet by hand.
+After an upgrade, the cluster resource decides what runs. A cluster that matches
+its resource keeps its Pods. If an earlier release left something behind, or if
+somebody edited the objects by hand, the Operator corrects it at once:
 
-A `PodSettingsKept` Warning event names the settings that differ from the
-cluster resource in the meantime:
+| Difference from the cluster resource | Correction | Event |
+| --- | --- | --- |
+| A component is still running although its section, such as `feSpec` or `cnSpec`, was removed | Deletes the StatefulSet and the Services. The PVCs stay. | `ComponentRemoved` |
+| A StatefulSet still has a setting that was removed, such as a `nodeSelector` or `tolerations` | Removes the setting. This replaces each Pod once. | |
+| The Pod template of a StatefulSet was edited by hand | Reverts the edit. This replaces each Pod once. | |
+| The replicas of a StatefulSet were changed by hand | Restores the number of replicas | |
+| A Service was edited by hand | Reverts the edit | `ServiceReverted` |
+| The StatefulSets and Services have lost their owner, for example in a restored backup | Manages them again. The Pods stay. | `OwnerRestored` |
+| The earlier release has not applied a change of the resource yet | Applies the change | |
+
+Before the upgrade, compare the StatefulSets of each cluster with its resource:
+
+- If `feSpec` is missing, the upgrade deletes the FE. An FE without a persistent
+  volume loses the metadata of the whole cluster. Add the section back if the FE
+  should stay. While there is no FE, the other components stay as they are, and the
+  `Reconciled` condition reports `InvalidConfiguration`.
+- BE Pods that were added with `kubectl scale` stop without moving their data, and
+  so do CN Pods that are not computation nodes. Add them to `replicas`, or
+  [decommission them first](scale_up_down.md#manual-scale-in).
+
+### Upgrade one cluster at a time
+
+To decide when each cluster changes, pause all clusters before the upgrade.
+Release 26.0.1 ignores the annotation and manages them until you upgrade it.
+
+```shell
+kubectl annotate dorisclusters,dorisdisaggregatedclusters --all --all-namespaces \
+  apache.org.doris/reconcile-paused=true --overwrite
+```
+
+Upgrade the Operator, and then remove the annotation from one cluster after the
+other. New clusters without the annotation reconcile in the meantime.
+
+### What stays until the next change
+
+The Operator keeps some differences until you change the Pod template through the
+cluster resource, for example with another image. That change replaces each Pod
+once and brings in everything that was kept until then.
+
+- An FE, BE or CN without a persistent volume can have metadata or data inside its
+  Pods, and new Pods would lose it. A setting that is not in the resource, such as
+  a `nodeSelector`, therefore stays for now. An edited environment variable or
+  resource request is still reverted at once. Pause such a cluster before the
+  upgrade and compare its StatefulSets with the cluster resource.
+- The settings of a StatefulSet also stay while its update is
+  [halted by hand](#updates-that-were-halted-by-hand).
+- Earlier releases computed another
+  [grace period for BE, CN and compute groups](delete_cluster.md#check-be-settings-before-upgrading-the-operator).
+  This difference alone does not replace Pods.
+
+A `PodSettingsKept` Warning event names these settings:
 
 ```shell
 kubectl -n <namespace> get events --field-selector reason=PodSettingsKept
 ```
 
-- Earlier releases left settings in the StatefulSet that were removed from the
-  cluster resource, such as a `nodeSelector` or `tolerations`.
-- Earlier releases computed another
-  [grace period for BE, CN and compute groups](delete_cluster.md#check-be-settings-before-upgrading-the-operator).
-
-The Operator remembers these differences in the StatefulSet annotation
+The Operator remembers them in the StatefulSet annotation
 `doris.apache.org/template-record`. Do not edit the Pod template of a StatefulSet
 by hand. The Operator reverts such changes, which replaces the Pods again.
 

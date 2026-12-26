@@ -28,8 +28,13 @@ import (
 	"strings"
 	"testing"
 
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/feheap"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -72,30 +77,38 @@ func readTakeover(t *testing.T, file string) (*unstructured.Unstructured, *templ
 		obj.SetNamespace(namespace)
 		if st, ok := obj.(*appsv1.StatefulSet); ok {
 			st.UID = "live-" + st.UID
-			st.OwnerReferences[0].UID = "cluster"
+			for i := range st.OwnerReferences {
+				st.OwnerReferences[i].UID = "cluster"
+			}
 		}
 		objects = append(objects, obj)
 	}
 	return cluster, &templateClient{Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()}
 }
 
-// The Operator keeps the Pod templates of these clusters. The pre-check must
-// not block them, whether the Operator is already upgraded or not, and names
-// what the next image change brings.
+// The Operator keeps the Pod templates of these clusters, except for settings
+// that were removed from the cluster. The pre-check must not block them, whether
+// the Operator is already upgraded or not, and names what the next image change
+// brings.
 func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 	want := map[string][]string{
-		"dcr-default.json": nil,
-		"dcr-init.json":    {"d-fe still runs its systemInitialization command", "d-cn still runs its systemInitialization command"},
-		"dcr-nonroot.json": {"d-be keeps the template"},
-		"dcr-paused.json":  {"d-fe keeps an update that was halted", "d-be keeps an update that was halted", "d-cn keeps an update that was halted"},
-		"dcr-grace.json":   nil,
-		"dcr-removed.json": nil,
-		"dcr-shared.json":  nil,
-		"dcr-tls.json":     nil,
-		"ddc.json":         {"d-ms still runs its systemInitialization command", "d-limit keeps the template"},
-		"ddc-grace.json":   {"d-variable finds no number for grace_shutdown_wait_seconds in be.conf"},
-		"ddc-paused.json":  {"d-ms keeps an update that was halted", "d-fe keeps an update that was halted", "d-cg1 keeps an update that was halted"},
-		"ddc-removed.json": nil,
+		"dcr-default.json":   nil,
+		"dcr-diskless.json":  nil,
+		"dcr-dropped.json":   nil,
+		"dcr-ownerless.json": nil,
+		"ddc-diskless.json":  nil,
+		"ddc-ownerless.json": nil,
+		"dcr-init.json":      {"d-fe still runs its systemInitialization command", "d-cn still runs its systemInitialization command"},
+		"dcr-nonroot.json":   {"d-be keeps the template"},
+		"dcr-paused.json":    {"d-fe keeps an update that was halted", "d-be keeps an update that was halted", "d-cn keeps an update that was halted"},
+		"dcr-grace.json":     nil,
+		"dcr-removed.json":   nil,
+		"dcr-shared.json":    nil,
+		"dcr-tls.json":       nil,
+		"ddc.json":           {"d-ms still runs its systemInitialization command", "d-limit keeps the template"},
+		"ddc-grace.json":     {"d-variable finds no number for grace_shutdown_wait_seconds in be.conf"},
+		"ddc-paused.json":    {"d-ms keeps an update that was halted", "d-fe keeps an update that was halted", "d-cg1 keeps an update that was halted"},
+		"ddc-removed.json":   nil,
 	}
 	files, err := filepath.Glob(filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1", "*.json"))
 	if err != nil || len(files) != len(want) {
@@ -103,6 +116,9 @@ func TestPreflightAcceptsClustersOfEarlierReleases(t *testing.T) {
 	}
 	ctx := context.Background()
 	for _, file := range files {
+		if filepath.Base(file) == "dcr-dropped.json" {
+			continue // Preflight needs a feSpec.
+		}
 		for _, oldOperator := range []bool{true, false} {
 			cluster, api := readTakeover(t, file)
 			components, _, err := buildComponents(ctx, api, cluster)
@@ -159,5 +175,25 @@ func TestPreflightNamesWhatAnImageChangeBrings(t *testing.T) {
 	}
 	if slices.ContainsFunc(results, func(f finding) bool { return f.Status == blocked }) {
 		t.Errorf("the image change is blocked: %+v", results)
+	}
+}
+
+// The Operator adopts the StatefulSets first, so it finds an old cluster and
+// keeps its FE heap and runtime configuration. The pre-check has to agree.
+func TestPreflightPoliciesOfOwnerlessClusters(t *testing.T) {
+	for name, cluster := range map[string]client.Object{"dcr-ownerless.json": &v1.DorisCluster{}, "ddc-ownerless.json": &dv1.DorisDisaggregatedCluster{}} {
+		object, api := readTakeover(t, filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1", name))
+		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(object.Object, cluster); err != nil {
+			t.Fatal(err)
+		}
+		api.cluster = cluster
+		if err := prepareClusterPolicies(context.Background(), api, cluster); err != nil {
+			t.Fatal(err)
+		}
+		for _, policy := range []string{feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation} {
+			if got := cluster.GetAnnotations()[policy]; got != "legacy" {
+				t.Errorf("%s: %s=%q", name, policy, got)
+			}
+		}
 	}
 }

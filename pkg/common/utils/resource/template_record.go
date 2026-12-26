@@ -20,6 +20,7 @@ package resource
 import (
 	"encoding/json"
 	"maps"
+	"path"
 	"reflect"
 	"slices"
 	"strings"
@@ -47,10 +48,11 @@ const (
 
 // templateRecord notes how the live Pod template differed from the cluster
 // when this Operator last wrote the StatefulSet. Without a valid record, an
-// earlier Operator wrote it last. That Operator patched the template, so a
-// setting that was removed from the cluster stayed. The first comparison
-// accepts such differences instead of replacing the Pods. Later comparisons
-// accept only the recorded ones, so new changes and manual edits are not missed.
+// earlier Operator wrote it last. That Operator computed another shutdown limit,
+// and it patched the template, so a setting that was removed from the cluster
+// stayed. The first comparison accepts the limit, and the settings if their
+// removal has to wait, instead of replacing the Pods. Later comparisons accept
+// only the recorded ones, so new changes and manual edits are not missed.
 type templateRecord struct {
 	// Writer identifies the last write. After a rollback, an earlier Operator
 	// writes the StatefulSet without updating the record, which ends its
@@ -160,6 +162,23 @@ func rolloutUnknown(live *appsv1.StatefulSet) bool {
 	return readTemplateRecord(live) == nil && live.Status.ObservedGeneration < live.Generation
 }
 
+// losesData reports an FE, BE or CN that can have metadata or data inside its
+// Pods, because it has no persistent volume or only one for the logs. A CN
+// stores tablets unless its be.conf makes it a computation node.
+func losesData(live *appsv1.StatefulSet) bool {
+	stateful := []string{string(v1.Component_FE), string(v1.Component_BE), string(v1.Component_CN)}
+	for _, container := range live.Spec.Template.Spec.Containers {
+		if !slices.Contains(stateful, container.Name) {
+			continue
+		}
+		return !slices.ContainsFunc(container.VolumeMounts, func(mount corev1.VolumeMount) bool {
+			return path.Base(mount.MountPath) != "log" && slices.ContainsFunc(live.Spec.VolumeClaimTemplates,
+				func(claim corev1.PersistentVolumeClaim) bool { return claim.Name == mount.Name })
+		})
+	}
+	return false
+}
+
 // keptSettings compares the live Pod template with the desired one. It returns
 // true if no Pod has to be replaced, and the accepted differences by path with
 // the values that the cluster asks for.
@@ -173,7 +192,12 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 	var asked, found map[string]any
 	convertJSON(want, &asked)
 	convertJSON(have, &found)
-	acceptUndeclared("", asked, found, record, kept)
+	// The cluster definition decides, so a setting that it does not declare
+	// goes at once. It only waits for the next change of the template where new
+	// Pods would do harm.
+	if RolloutPaused(live) || losesData(live) {
+		acceptUndeclared("", asked, found, record, kept)
+	}
 	// Earlier Operators computed another limit from the same configuration.
 	const grace = "terminationGracePeriodSeconds"
 	askedPod, foundPod := asked["spec"].(map[string]any), found["spec"].(map[string]any)

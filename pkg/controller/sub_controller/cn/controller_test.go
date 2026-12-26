@@ -24,6 +24,7 @@ import (
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -42,6 +43,9 @@ func newCnController(t *testing.T, objects ...client.Object) *Controller {
 	}
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatalf("add corev1 to scheme failed, err=%s", err.Error())
+	}
+	if err := autoscalingv2.AddToScheme(scheme); err != nil {
+		t.Fatalf("add autoscalingv2 to scheme failed, err=%s", err.Error())
 	}
 	return New(fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build(), record.NewFakeRecorder(10))
 }
@@ -78,7 +82,7 @@ func Test_ClearResources(t *testing.T) {
 	}
 }
 
-// A cluster that never had cn returns early on the nil status, before reaching the spec.
+// A cluster that never had cn has neither a spec nor a status for it.
 func Test_ClearResources_NoCnStatus(t *testing.T) {
 	cc := newCnController(t)
 	cluster := &v1.DorisCluster{
@@ -109,6 +113,7 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
 		Spec: v1.DorisClusterSpec{
 			EnableRestartWhenConfigChange: true,
+			FeSpec:                        &v1.FeSpec{},
 			CnSpec: &v1.CnSpec{
 				BaseSpec: v1.BaseSpec{
 					Replicas:                 &replicas,
@@ -245,7 +250,7 @@ func Test_Sync_WarnsWhenCNIsNotAComputationNode(t *testing.T) {
 	for conf, warn := range map[string]bool{"": true, "be_port = 9060\n": true, "be_node_role = computation\n": false} {
 		cluster := &v1.DorisCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default"},
-			Spec: v1.DorisClusterSpec{CnSpec: &v1.CnSpec{BaseSpec: v1.BaseSpec{
+			Spec: v1.DorisClusterSpec{FeSpec: &v1.FeSpec{}, CnSpec: &v1.CnSpec{BaseSpec: v1.BaseSpec{
 				Replicas:                 ptr.To(int32(1)),
 				Image:                    "apache/doris:be-test",
 				ContainerSecurityContext: &corev1.SecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))},

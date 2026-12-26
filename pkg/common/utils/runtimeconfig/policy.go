@@ -24,6 +24,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"slices"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
@@ -77,9 +78,6 @@ func EnsurePolicy(ctx context.Context, c client.Client, obj client.Object) error
 	if (explicit == nil || (*explicit && current == Enabled)) && current != "" {
 		return nil
 	}
-	if explicit != nil && !*explicit && (current == Enabled || current == Auto) {
-		return fmt.Errorf("runtime configuration persistence cannot be disabled after activation; migrate overrides first")
-	}
 	var workloads appsv1.StatefulSetList
 	if err := c.List(ctx, &workloads, client.InNamespace(obj.GetNamespace())); err != nil {
 		return err
@@ -90,16 +88,22 @@ func EnsurePolicy(ctx context.Context, c client.Client, obj client.Object) error
 			owned = append(owned, st)
 		}
 	}
+	// "kubectl replace" loses the annotation, and so does a cluster that is
+	// created again over its former workloads. They show the policy that it had.
+	stored := current == "" && slices.ContainsFunc(owned, func(st appsv1.StatefulSet) bool { return st.Annotations[StorageAnnotation] != "" })
+	if explicit != nil && !*explicit && (current == Enabled || current == Auto || stored) {
+		return fmt.Errorf("runtime configuration persistence cannot be disabled after activation; migrate overrides first")
+	}
 	desired := current
 	if desired == "" {
 		desired = Auto
-		if hasStatus || len(owned) != 0 {
+		if (hasStatus || len(owned) != 0) && !stored {
 			desired = Legacy
 		}
 	}
 	if explicit != nil {
 		if *explicit {
-			if desired != Enabled && (len(owned) != 0 || desired == Legacy) {
+			if desired != Enabled && !stored && (len(owned) != 0 || desired == Legacy) {
 				if err := validateMigration(obj, owned); err != nil {
 					return err
 				}

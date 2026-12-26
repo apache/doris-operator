@@ -106,7 +106,7 @@ func TestComputeGroupServiceMigration(t *testing.T) {
 			cl := fake.NewClientBuilder().WithObjects(objects...).Build()
 			c.K8sclient = cl
 			sync := func() error {
-				return c.reconcileServices(ctx, c.newInternalService(d, g, nil), c.newExternalService(d, g, nil))
+				return c.reconcileServices(ctx, d, c.newInternalService(d, g, nil), c.newExternalService(d, g, nil))
 			}
 			err := sync()
 			var got corev1.Service

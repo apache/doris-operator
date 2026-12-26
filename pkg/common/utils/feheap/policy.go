@@ -22,11 +22,15 @@ import (
 	"context"
 	"fmt"
 	"reflect"
+	"slices"
+	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	appsv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -67,19 +71,26 @@ func EnsurePolicy(ctx context.Context, c client.Client, owner client.Object) err
 	policy := Auto
 	if hasStatus {
 		policy = Legacy
-	} else {
-		var workloads appsv1.StatefulSetList
-		if err := c.List(ctx, &workloads, client.InNamespace(owner.GetNamespace())); err != nil {
-			return err
+	}
+	var workloads appsv1.StatefulSetList
+	if err := c.List(ctx, &workloads, client.InNamespace(owner.GetNamespace())); err != nil {
+		return err
+	}
+	for _, st := range workloads.Items {
+		// Older operators did not set Controller=true.
+		if !slices.ContainsFunc(st.OwnerReferences, func(ref metav1.OwnerReference) bool { return owner.GetUID() != "" && ref.UID == owner.GetUID() }) {
+			continue
 		}
-		for _, st := range workloads.Items {
-			for _, ref := range st.OwnerReferences {
-				// Older operators did not set Controller=true.
-				if owner.GetUID() != "" && ref.UID == owner.GetUID() {
-					policy = Legacy
-				}
-			}
+		// "kubectl replace" loses the annotation, and so does a cluster that is
+		// created again over its former workloads. An FE with an automatic heap
+		// shows the policy. A fixed heap is possible with both policies.
+		if slices.ContainsFunc(st.Spec.Template.Spec.InitContainers, func(c corev1.Container) bool {
+			return c.Name == initName && slices.ContainsFunc(c.Command, func(arg string) bool { return strings.HasSuffix(arg, automaticHeap) })
+		}) {
+			policy = Auto
+			break
 		}
+		policy = Legacy
 	}
 	before := owner.DeepCopyObject().(client.Object)
 	annotations := owner.GetAnnotations()

@@ -26,6 +26,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/tools/record"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -58,8 +59,9 @@ func newTestReconciler(t *testing.T, dcr *dorisv1.DorisCluster, recorder *record
 		t.Fatal(err)
 	}
 	return &DorisClusterReconciler{
-		Client: fake.NewClientBuilder().WithScheme(scheme).WithObjects(dcr).Build(),
-		Scs:    map[string]sub_controller.SubController{"recording": recorder},
+		Client:   fake.NewClientBuilder().WithScheme(scheme).WithObjects(dcr).Build(),
+		Recorder: record.NewFakeRecorder(10),
+		Scs:      map[string]sub_controller.SubController{"recording": recorder},
 	}
 }
 

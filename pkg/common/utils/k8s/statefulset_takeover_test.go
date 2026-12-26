@@ -27,6 +27,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -129,6 +130,40 @@ func leftovers(st *appsv1.StatefulSet) {
 	pod.TerminationGracePeriodSeconds = ptr.To(int64(120))
 }
 
+// persistent keeps the metadata of the FE when its Pods are replaced.
+func persistent(st *appsv1.StatefulSet) {
+	st.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{{ObjectMeta: metav1.ObjectMeta{Name: "meta"}}}
+	st.Spec.Template.Spec.Containers[0].VolumeMounts = []corev1.VolumeMount{{Name: "meta", MountPath: "/opt/apache-doris/fe/doris-meta"}}
+}
+
+func TestTakeoverDropsLeftovers(t *testing.T) {
+	want := liveSTS()
+	persistent(want)
+	grace(200)(want)
+	f := takeOver(t, func(live *appsv1.StatefulSet) {
+		persistent(live)
+		leftovers(live)
+	})
+	f.wantTemplate("the upgrade", f.apply(persistent), want.Spec.Template)
+	f.edit(func(live *appsv1.StatefulSet) {
+		live.Annotations[v1.ComponentResourceHash] = "earlier again"
+		leftovers(live)
+	})
+	f.wantTemplate("the upgrade after a rollback", f.apply(persistent), want.Spec.Template)
+
+	// The limit of an earlier Operator alone does not replace the Pods.
+	f = takeOver(t, func(live *appsv1.StatefulSet) {
+		persistent(live)
+		grace(120)(live)
+	})
+	before := f.live().Spec.Template
+	f.wantTemplate("the shorter limit", f.apply(persistent), before)
+	image("doris:next")(want)
+	f.wantTemplate("the next change", f.apply(persistent, image("doris:next")), want.Spec.Template)
+}
+
+// The FE of the following tests has no persistent volume. New Pods would lose
+// its metadata, so the leftovers wait for the next change of the cluster.
 func TestTakeoverKeepsLeftoversUntilTheNextChange(t *testing.T) {
 	for name, next := range map[string]func(*appsv1.StatefulSet){"image": image("doris:next"), "longer wait": grace(380), "setting": nodeSelector("new")} {
 		t.Run(name, func(t *testing.T) {
@@ -223,8 +258,8 @@ func TestCreatedStatefulSetIsNotTakenOver(t *testing.T) {
 	f.wantTemplate("a removed setting", f.apply(), want.Spec.Template)
 }
 
-// Before its first change, a template of an earlier Operator keeps manual
-// additions as well. Changes of the cluster still apply.
+// Before its first change, such a template keeps manual additions as well.
+// Changes of the cluster still apply.
 func TestTakeoverAppliesChangesOfTheCluster(t *testing.T) {
 	label := func(st *appsv1.StatefulSet) {
 		st.Spec.Template.Labels["team"] = "data"

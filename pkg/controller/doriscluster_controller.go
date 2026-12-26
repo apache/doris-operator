@@ -139,14 +139,23 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	dcr := edcr.DeepCopy()
 
+	if keepsWorkloads(dcr) {
+		return ctrl.Result{}, nil
+	}
+
 	if !dcr.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, r.resourceClean(ctx, dcr)
 	}
 
-	if dcr.Annotations[dorisv1.AnnotationReconcilePaused] == "true" ||
-		dcr.Annotations[dorisv1.AnnotationReconcilePausedLegacy] == "true" {
+	if reconcilePaused(r.Recorder, dcr) {
 		klog.Infof("DorisClusterReconciler skip paused DorisCluster namespace=%s name=%s", dcr.Namespace, dcr.Name)
 		return ctrl.Result{}, nil
+	}
+
+	if again, err := adoptOwnerless(ctx, r.Client, r.Recorder, dcr); err != nil {
+		return r.stop(ctx, dcr, []componentResult{{err: err}})
+	} else if again {
+		return ctrl.Result{RequeueAfter: heldWaitRequeue}, nil
 	}
 
 	if err := sub_controller.CheckManagementSource(ctx, r.Client, r.Recorder, dcr); err != nil {

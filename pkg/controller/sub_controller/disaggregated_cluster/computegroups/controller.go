@@ -26,6 +26,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -64,6 +65,9 @@ type DisaggregatedComputeGroupsController struct {
 	// because live() copies the controller.
 	dropped *sync.Map
 }
+
+// The tests of removed compute groups have no Doris and replace these.
+var connectDoris, connectDorisMaster = mysql.NewDorisSqlDB, mysql.NewDorisMasterSqlDB
 
 func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	return &DisaggregatedComputeGroupsController{
@@ -181,7 +185,7 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	dcgs.CheckSecretMountPath(ddc, cg.Secrets)
 	dcgs.CheckSecretExist(ctx, ddc, cg.Secrets)
 
-	if err := dcgs.reconcileServices(ctx, internalSvc, externalSvc); err != nil {
+	if err := dcgs.reconcileServices(ctx, ddc, internalSvc, externalSvc); err != nil {
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.ServiceApplyedFailed, Message: err.Error()}, err
 	}
 
@@ -193,17 +197,17 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 
 // A pre-split compute group has a single non-headless Service. Its ClusterIP
 // is immutable. Only replace a positively identified legacy Service.
-func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.Context, internal, external *corev1.Service) error {
+func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, internal, external *corev1.Service) error {
 	var old corev1.Service
 	err := dcgs.K8sclient.Get(ctx, client.ObjectKeyFromObject(internal), &old)
 	if err != nil && !apierrors.IsNotFound(err) {
 		return err
 	}
 	if apierrors.IsNotFound(err) || old.Spec.ClusterIP == corev1.ClusterIPNone {
-		if _, err := dcgs.DefaultReconcileService(ctx, internal); err != nil {
+		if _, err := dcgs.DefaultReconcileService(ctx, ddc, internal); err != nil {
 			return err
 		}
-		_, err = dcgs.DefaultReconcileService(ctx, external)
+		_, err = dcgs.DefaultReconcileService(ctx, ddc, external)
 		return err
 	}
 
@@ -219,7 +223,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.
 	// NodePort must be released before it can be assigned to the new Service.
 	transfer := sharesNodePort(&old, external)
 	if !transfer {
-		if _, err := dcgs.DefaultReconcileService(ctx, external); err != nil {
+		if _, err := dcgs.DefaultReconcileService(ctx, ddc, external); err != nil {
 			return err
 		}
 	}
@@ -247,7 +251,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.
 		return err
 	}
 	if transfer {
-		_, err = dcgs.DefaultReconcileService(ctx, external)
+		_, err = dcgs.DefaultReconcileService(ctx, ddc, external)
 	}
 	return err
 }
@@ -530,7 +534,9 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 
 	var eCGs []dv1.ComputeGroupStatus
 	var delComputeGroupIds []string
+	idKnown := map[string]bool{}
 	for i, cgs := range ddc.Status.ComputeGroupStatuses {
+		idKnown[cgs.UniqueId] = cgs.ComputeGroupId != ""
 		exist := false
 		for _, cg := range ddc.Spec.ComputeGroups {
 			if cgs.UniqueId == cg.UniqueId {
@@ -588,8 +594,27 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 	delSvcNames := dcgs.findUnusedSvcs(svcs, ddc)
 	delStsNames, delUniqueIds := dcgs.findUnusedStssAndUniqueIds(stss, ddc)
 
+	// A cluster that was created again has no status of the groups that the
+	// former cluster left behind. Doris knows their ids.
+	if ddc.DeletionTimestamp.IsZero() && slices.ContainsFunc(delUniqueIds, func(id string) bool { return !idKnown[id] }) {
+		ids, err := dcgs.computeGroupIds(ctx, ddc)
+		if err != nil {
+			err = fmt.Errorf("read the ids of the removed compute groups from Doris: %w", err)
+			dcgs.K8srecorder.Event(ddc, string(sc.EventWarning), string(sc.CGSqlExecFailed), err.Error())
+			return false, err
+		}
+		for i, name := range delStsNames {
+			if id := ids[name]; id != "" && !idKnown[delUniqueIds[i]] {
+				delComputeGroupIds = append(delComputeGroupIds, id)
+			}
+		}
+	}
+
 	if err = dcgs.clearCGInDorisMeta(ctx, delComputeGroupIds, ddc); err != nil {
 		return false, err
+	}
+	if len(delUniqueIds) != 0 && ddc.DeletionTimestamp.IsZero() {
+		dcgs.K8srecorder.Eventf(ddc, string(sc.EventWarning), string(sc.ComponentRemoved), "Deleting the StatefulSets and Services of these compute groups, because they are not in the cluster definition: %s", strings.Join(slices.Sorted(slices.Values(delUniqueIds)), ", "))
 	}
 	if err = dcgs.clearSvcs(ctx, delSvcNames, ddc); err != nil {
 		return false, err
@@ -936,10 +961,22 @@ func (dcgs *DisaggregatedComputeGroupsController) UpdateComponentStatus(obj clie
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1.DorisDisaggregatedCluster) error {
-	// get user and password
-	adminUserName, password, err := dcgs.GetManagementAdminUserAndPWD(context.Background(), ddc)
+	ids, err := dcgs.computeGroupIds(context.Background(), ddc)
 	if err != nil {
 		return err
+	}
+	for i, cgs := range ddc.Status.ComputeGroupStatuses {
+		ddc.Status.ComputeGroupStatuses[i].ComputeGroupId = ids[cgs.StatefulsetName]
+	}
+	return nil
+}
+
+// computeGroupIds asks Doris for the compute group id of each StatefulSet.
+func (dcgs *DisaggregatedComputeGroupsController) computeGroupIds(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) (map[string]string, error) {
+	// get user and password
+	adminUserName, password, err := dcgs.GetManagementAdminUserAndPWD(ctx, ddc)
+	if err != nil {
+		return nil, err
 	}
 
 	// get host and port
@@ -954,46 +991,45 @@ func (dcgs *DisaggregatedComputeGroupsController) recordComputeGroupIds(ddc *dv1
 	cfg.Port = strconv.FormatInt(int64(queryPort), 10)
 
 	tlsConfig, secretName := dcgs.DisaggregatedSubDefaultController.FindSecretTLSConfig(confMap, ddc)
-	secret, _ := k8s.GetSecret(context.Background(), dcgs.K8sclient, ddc.Namespace, secretName)
+	secret, _ := k8s.GetSecret(ctx, dcgs.K8sclient, ddc.Namespace, secretName)
 
-	db, err := mysql.NewDorisSqlDB(cfg, tlsConfig, secret)
+	db, err := connectDoris(cfg, tlsConfig, secret)
 	if err != nil {
-		klog.Errorf("DisaggregatedComputeGroupsController recordComputeGroupIds new doris client failed,err=%s", err.Error())
-		return err
+		klog.Errorf("DisaggregatedComputeGroupsController computeGroupIds new doris client failed,err=%s", err.Error())
+		return nil, err
 	}
 	defer db.Close()
 
 	backends, err := db.ShowBackends()
 	if err != nil {
-		klog.Errorf("DisaggregatedComputeGroupsController recordComputeGroupIds show backends failed, err=%s", err.Error())
-		return err
+		klog.Errorf("DisaggregatedComputeGroupsController computeGroupIds show backends failed, err=%s", err.Error())
+		return nil, err
 	}
 
-	m := map[string]string{} //statefulsetname:computegroupid
+	return groupIdsByStatefulSet(backends)
+}
+
+var podNamePattern = regexp.MustCompile("^(.*)-[0-9]+$")
+
+// groupIdsByStatefulSet returns the compute group ids in the tags of backends by
+// the name of the StatefulSet. A backend that is not a Pod has none.
+func groupIdsByStatefulSet(backends []*mysql.Backend) (map[string]string, error) {
+	ids := map[string]string{}
 	for _, backend := range backends {
 		tags := map[string]string{}
-		err = json.Unmarshal([]byte(backend.Tag), &tags)
-		if err != nil {
-			klog.Errorf("DisaggregatedComputeGroupsController recordComputeGroupIds backend tag stirng to map failed, tag: %s, err: %s", backend.Tag, err.Error())
-			return err
+		if err := json.Unmarshal([]byte(backend.Tag), &tags); err != nil {
+			return nil, fmt.Errorf("read the tag %q of backend %s: %w", backend.Tag, backend.Host, err)
 		}
-		if _, ok := tags[mysql.COMPUTE_GROUP_ID]; !ok {
-			errMsg := fmt.Sprintf("DisaggregatedComputeGroupsController recordComputeGroupIds backend tag get compute_group_name failed, tag: %s, err: no compute_group_id field found ", backend.Tag)
-			klog.Errorf(errMsg)
-			return errors.New(errMsg)
+		id, ok := tags[mysql.COMPUTE_GROUP_ID]
+		if !ok {
+			return nil, fmt.Errorf("the tag %q of backend %s has no %s", backend.Tag, backend.Host, mysql.COMPUTE_GROUP_ID)
 		}
-
-		podName := strings.Split(backend.Host, ".")[0]
-		re, _ := regexp.Compile("(.*)-[0-9]+$")
-		matchs := re.FindStringSubmatch(podName)
-		stsName := matchs[len(matchs)-1]
-		m[stsName] = tags[mysql.COMPUTE_GROUP_ID]
+		podName, _, _ := strings.Cut(backend.Host, ".")
+		if match := podNamePattern.FindStringSubmatch(podName); match != nil {
+			ids[match[1]] = id
+		}
 	}
-
-	for i, cgs := range ddc.Status.ComputeGroupStatuses {
-		ddc.Status.ComputeGroupStatuses[i].ComputeGroupId = m[cgs.StatefulsetName]
-	}
-	return nil
+	return ids, nil
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisDisaggregatedCluster, group *dv1.ComputeGroup, cgs *dv1.ComputeGroupStatus) error {

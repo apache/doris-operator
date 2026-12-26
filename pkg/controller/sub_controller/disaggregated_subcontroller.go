@@ -192,8 +192,8 @@ func (d *DisaggregatedSubDefaultController) BuildDefaultConfigMapVolumesVolumeMo
 }
 
 // the common logic to apply service, will used by fe,be,ms.
-func (d *DisaggregatedSubDefaultController) DefaultReconcileService(ctx context.Context, svc *corev1.Service) (*Event, error) {
-	if err := k8s.ApplyService(ctx, d.K8sclient, svc, func(nsvc, osvc *corev1.Service) bool {
+func (d *DisaggregatedSubDefaultController) DefaultReconcileService(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, svc *corev1.Service) (*Event, error) {
+	if err := k8s.ApplyService(ctx, d.K8sclient, d.K8srecorder, ddc, svc, func(nsvc, osvc *corev1.Service) bool {
 		return resource.ServiceDeepEqualWithAnnoKey(nsvc, osvc, v1.DisaggregatedSpecHashValueAnnotation)
 	}); err != nil {
 		klog.Errorf("disaggregatedSubDefaultController reconcileService apply service namespace=%s name=%s failed, err=%s", svc.Namespace, svc.Name, err.Error())

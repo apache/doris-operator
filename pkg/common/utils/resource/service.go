@@ -398,6 +398,36 @@ func ServiceDeepEqualWithAnnoKey(nsvc, osvc *corev1.Service, annoKey string) boo
 	return true
 }
 
+// EditedServiceSettings names the settings of a Service that someone changed by
+// hand: they differ although the cluster asks for the same as at the last write.
+// The hash does not contain loadBalancerIP, so a manual change of it looks like
+// one of the cluster and is not named.
+func EditedServiceSettings(desired, live *corev1.Service) []string {
+	written := func(svc *corev1.Service) string {
+		return svc.Annotations[v1.ComponentResourceHash] + svc.Annotations[dv1.DisaggregatedSpecHashValueAnnotation]
+	}
+	if written(live) != written(desired) {
+		return nil
+	}
+	want, have := NormalizedServiceSpec(desired, live), NormalizedServiceSpec(live, nil)
+	var edited []string
+	for _, setting := range []struct {
+		name string
+		same bool
+	}{
+		{"type", want.Type == have.Type},
+		{"ports", equality.Semantic.DeepEqual(want.Ports, have.Ports)},
+		{"selector", maps.Equal(want.Selector, have.Selector)},
+		{"sessionAffinity", want.SessionAffinity == have.SessionAffinity},
+		{"publishNotReadyAddresses", want.PublishNotReadyAddresses == have.PublishNotReadyAddresses},
+	} {
+		if !setting.same {
+			edited = append(edited, setting.name)
+		}
+	}
+	return edited
+}
+
 // NormalizedServiceSpec defaults only fields constructed by the operator and
 // retains API/cloud allocated values when the CR leaves them unspecified.
 func NormalizedServiceSpec(svc, existing *corev1.Service) corev1.ServiceSpec {

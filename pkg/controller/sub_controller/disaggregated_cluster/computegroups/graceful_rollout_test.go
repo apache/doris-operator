@@ -24,6 +24,7 @@ import (
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -163,6 +164,12 @@ func TestHandleDeletePodLowersReplicasWhenPodAlreadyGone(t *testing.T) {
 // Pods keep the limit of the Operator that created them. Their drain needs the
 // time that be.conf asks for, which the new template contains.
 func TestDrainDeadlineFollowsTheConfiguration(t *testing.T) {
+	// A proxy on the machine can accept a connection to any host name and then
+	// never answer.
+	t.Cleanup(func() { connectDorisMaster = mysql.NewDorisMasterSqlDB })
+	connectDorisMaster = func(mysql.DBConfig, *mysql.TLSConfig, *corev1.Secret) (*mysql.DB, error) {
+		return nil, errors.New("no FE answers")
+	}
 	for _, tc := range []struct{ pod, configured, want int64 }{{120, 200, 200}, {600, 200, 600}} {
 		dcgs, cluster, cg, cgStatus, desired, existing := newGracefulScaleDownTestObjects(t)
 		ctx := context.Background()

@@ -90,12 +90,12 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	svc := resource.BuildExternalService(dcr, v1.Component_BE, config)
 	//create or update be external and domain search service, update the status of fe on src.
 	internalService := resource.BuildInternalService(dcr, v1.Component_BE, config)
-	if err := k8s.ApplyService(ctx, be.K8sclient, &internalService, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, be.K8sclient, be.K8srecorder, dcr, &internalService, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("be controller sync apply internalService name=%s, namespace=%s, clusterName=%s failed.message=%s.",
 			internalService.Name, internalService.Namespace, dcr.Name, err.Error())
 		return err
 	}
-	if err := k8s.ApplyService(ctx, be.K8sclient, &svc, resource.ServiceDeepEqual); err != nil {
+	if err := k8s.ApplyService(ctx, be.K8sclient, be.K8srecorder, dcr, &svc, resource.ServiceDeepEqual); err != nil {
 		klog.Errorf("be controller sync apply external service name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			svc.Name, svc.Namespace, dcr.Name, err.Error())
 		return err
@@ -139,11 +139,6 @@ func (be *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
 }
 
 func (be *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) (bool, error) {
-	//if the doris is not have be.
-	if dcr.Status.BEStatus == nil {
-		return true, nil
-	}
-
 	if dcr.Spec.BeSpec == nil {
 		return be.ClearCommonResources(ctx, dcr, v1.Component_BE)
 	}

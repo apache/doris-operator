@@ -249,6 +249,20 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 	if err != nil {
 		return ctrl.Result{}, err
 	}
+	if keepsWorkloads(&ddc) {
+		return ctrl.Result{}, nil
+	}
+	if ddc.DeletionTimestamp.IsZero() {
+		if reconcilePaused(dc.Recorder, &ddc) {
+			klog.Infof("disaggregatedClusterReconciler skip paused DorisDisaggregatedCluster namespace=%s name=%s", ddc.Namespace, ddc.Name)
+			return ctrl.Result{}, nil
+		}
+		if again, err := adoptOwnerless(ctx, dc.Client, dc.Recorder, &ddc); err != nil {
+			return dc.stop(ctx, &ddc, []componentResult{{err: err}})
+		} else if again {
+			return ctrl.Result{RequeueAfter: heldWaitRequeue}, nil
+		}
+	}
 	if err := sc.CheckManagementSource(ctx, dc.Client, dc.Recorder, &ddc); err != nil {
 		return dc.stop(ctx, &ddc, []componentResult{{err: err}})
 	}

@@ -21,6 +21,7 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -40,6 +41,7 @@ import (
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/metaservice"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/fe"
 	appsv1 "k8s.io/api/apps/v1"
+	autoscalingv2 "k8s.io/api/autoscaling/v2"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -60,16 +62,19 @@ import (
 // TestTakeoverKeepsRunningPods upgrades the Operator under clusters of an
 // earlier release. Nothing in the clusters changes, so neither the upgrade nor
 // the first scale-out after it may change a Pod template, which would restart
-// every member that is already running. A rollout that an administrator halted
-// with a partition or OnDelete stays halted. The next change of a component
-// then brings its Pod template up to date in one step.
+// every member that is already running. The exception is a StatefulSet that
+// still runs settings which were removed from the cluster: the upgrade drops
+// them in one rollout. A rollout that an administrator halted with a partition
+// or OnDelete stays halted. The next change of a component then brings its Pod
+// template up to date in one step.
 //
 // Each file in testdata/takeover/<release> holds one cluster as that release
 // left it in a Kubernetes 1.26 API server, one JSON object per line: its
-// ConfigMaps, the custom resource with the changes the Operator made to it, and
-// its StatefulSets. The files are exported from the API server without the
-// fields that it assigns, such as the uid. Do not write them by hand. The
-// templates contain the namespace, so the file name is the namespace.
+// ConfigMaps, the custom resource with the changes the Operator made to it, its
+// StatefulSets and, in some files, its Services and autoscaler. The files are
+// exported from the API server without the fields that it assigns, such as the
+// uid. Do not write them by hand. The templates contain the namespace, so the
+// file name is the namespace.
 func TestTakeoverKeepsRunningPods(t *testing.T) {
 	scheme := runtime.NewScheme()
 	for _, add := range []func(*runtime.Scheme) error{clientgoscheme.AddToScheme, dorisv1.AddToScheme, dv1.AddToScheme} {
@@ -115,39 +120,128 @@ func TestTakeoverKeepsRunningPods(t *testing.T) {
 		release := filepath.Base(filepath.Dir(file))
 		name := strings.TrimSuffix(filepath.Base(file), ".json")
 		t.Run(release+"/"+name, func(t *testing.T) {
-			takeOver(t, api, restoreCluster(t, api, file, name), &writes)
+			cluster := restoreCluster(t, api, file, name)
+			if name == "dcr-dropped" {
+				takeOverDroppedComponents(t, api, cluster.(*dorisv1.DorisCluster))
+				return
+			}
+			takeOver(t, api, cluster, &writes)
 		})
 	}
 }
 
 // takeoverReminders lists what the Operator tells about these clusters.
 var takeoverReminders = map[string][]string{
-	"dcr-init":    {"InitImageChangePending d-cn", "InitImageChangePending d-fe"},
-	"dcr-nonroot": {"WorkloadGroupPending d-be"},
-	"dcr-grace":   {"PodSettingsKept d-be"},
-	"dcr-paused":  {"RolloutPaused d-be", "RolloutPaused d-broker", "RolloutPaused d-cn", "RolloutPaused d-fe"},
-	"dcr-removed": {"PodSettingsKept d-be", "PodSettingsKept d-broker", "PodSettingsKept d-fe"},
-	"ddc":         {"InitImageChangePending d-ms", "WorkloadGroupPending d-limit"},
-	"ddc-grace":   {"PodSettingsKept d-w120", "PodSettingsKept d-w600", "ShutdownWaitUnknown d-variable"},
-	"ddc-paused":  {"RolloutPaused d-cg1", "RolloutPaused d-fe", "RolloutPaused d-ms"},
-	"ddc-removed": {"PodSettingsKept d-cg1", "PodSettingsKept d-fe", "PodSettingsKept d-ms"},
+	"dcr-init":     {"InitImageChangePending d-cn", "InitImageChangePending d-fe"},
+	"dcr-nonroot":  {"WorkloadGroupPending d-be"},
+	"dcr-diskless": {"PodSettingsKept d-be", "PodSettingsKept d-fe"},
+	"dcr-grace":    {"PodSettingsKept d-be"},
+	"dcr-paused":   {"RolloutPaused d-be", "RolloutPaused d-broker", "RolloutPaused d-cn", "RolloutPaused d-fe"},
+	"ddc":          {"InitImageChangePending d-ms", "WorkloadGroupPending d-limit"},
+	"ddc-diskless": {"PodSettingsKept d-fe"},
+	"ddc-grace":    {"PodSettingsKept d-w120", "PodSettingsKept d-w600", "ShutdownWaitUnknown d-variable"},
+	"ddc-paused":   {"RolloutPaused d-cg1", "RolloutPaused d-fe", "RolloutPaused d-ms"},
+}
+
+// takeoverRollouts lists the StatefulSets that still run settings which were
+// removed from the cluster. The upgrade replaces their Pods once. A restart of
+// an FE, BE or CN without a persistent volume would lose its data, so the -diskless
+// clusters keep the settings of these components until the next change.
+var takeoverRollouts = map[string][]string{
+	"dcr-diskless": {"d-broker"},
+	"dcr-removed":  {"d-be", "d-broker", "d-fe"},
+	"ddc-diskless": {"d-cg1", "d-ms"},
+	"ddc-removed":  {"d-cg1", "d-fe", "d-ms"},
+}
+
+func takeoverReconciler(api client.Client, recorder record.EventRecorder, cluster client.Object) reconcile.Reconciler {
+	if _, ok := cluster.(*dorisv1.DorisCluster); ok {
+		return &DorisClusterReconciler{Client: api, Recorder: recorder, Scs: map[string]sc.SubController{
+			feControllerName: fe.New(api, recorder), beControllerName: be.New(api, recorder),
+			cnControllerName: cn.New(api, recorder), brokerControllerName: broker.New(api, recorder)}}
+	}
+	base := sc.DisaggregatedSubDefaultController{K8sclient: api, APIReader: api, K8srecorder: recorder}
+	return &DisaggregatedClusterReconciler{Client: api, Recorder: recorder, Scs: map[string]sc.DisaggregatedSubController{
+		"ms": &metaservice.DisaggregatedMSController{DisaggregatedSubDefaultController: base},
+		"fe": &disaggregated_fe.DisaggregatedFEController{DisaggregatedSubDefaultController: base},
+		"be": &computegroups.DisaggregatedComputeGroupsController{DisaggregatedSubDefaultController: base}}}
+}
+
+// takeOverDroppedComponents upgrades a cluster whose feSpec and cnSpec were
+// removed while an earlier release, which ignored that, managed it. The cluster
+// definition decides: the upgrade deletes both components and says so.
+func takeOverDroppedComponents(t *testing.T, api client.Client, cluster *dorisv1.DorisCluster) {
+	ctx := context.Background()
+	recorder := record.NewFakeRecorder(1000)
+	reconciler := takeoverReconciler(api, recorder, cluster)
+	inNamespace := client.InNamespace(cluster.Namespace)
+	templates := map[string]corev1.PodTemplateSpec{}
+	var statefulSets appsv1.StatefulSetList
+	if err := api.List(ctx, &statefulSets, inNamespace); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range statefulSets.Items {
+		templates[st.Name] = st.Spec.Template
+	}
+	for i := 0; i < 3; i++ {
+		if _, err := reconciler.Reconcile(ctx, ctrl.Request{NamespacedName: client.ObjectKeyFromObject(cluster)}); err != nil {
+			t.Fatal(err)
+		}
+		// The endpoints controller does not run here.
+		if err := api.Delete(ctx, &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: "d-fe-service", Namespace: cluster.Namespace}}); client.IgnoreNotFound(err) != nil {
+			t.Fatal(err)
+		}
+	}
+	var left []string
+	if err := api.List(ctx, &statefulSets, inNamespace); err != nil {
+		t.Fatal(err)
+	}
+	for _, st := range statefulSets.Items {
+		left = append(left, st.Name)
+		if !equality.Semantic.DeepEqual(templates[st.Name], st.Spec.Template) {
+			t.Errorf("the upgrade changed the Pod template of %s", st.Name)
+		}
+	}
+	var services corev1.ServiceList
+	var scalers autoscalingv2.HorizontalPodAutoscalerList
+	if err := errors.Join(api.List(ctx, &services, inNamespace), api.List(ctx, &scalers, inNamespace)); err != nil {
+		t.Fatal(err)
+	}
+	for _, service := range services.Items {
+		left = append(left, service.Name)
+	}
+	for _, scaler := range scalers.Items {
+		left = append(left, scaler.Name)
+	}
+	if want := []string{"d-be", "d-broker", "d-be-internal", "d-be-service", "d-broker-internal"}; !slices.Equal(left, want) {
+		t.Errorf("the upgrade left %q, want %q", left, want)
+	}
+	removed := map[string]int{}
+	for len(recorder.Events) != 0 {
+		event := <-recorder.Events
+		for name, section := range map[string]string{"d-fe": "feSpec", "d-cn": "cnSpec"} {
+			if strings.HasPrefix(event, "Warning ComponentRemoved") && strings.Contains(event, name) && strings.Contains(event, section) {
+				removed[name]++
+			}
+		}
+	}
+	if removed["d-fe"] != 1 || removed["d-cn"] != 1 {
+		t.Errorf("events about the removed components: %v, want one for each", removed)
+	}
+	if err := api.Get(ctx, client.ObjectKeyFromObject(cluster), cluster); err != nil {
+		t.Fatal(err)
+	}
+	// The BE and the broker cannot run without an FE.
+	c := meta.FindStatusCondition(cluster.Status.Conditions, condition.Reconciled)
+	if c == nil || c.Status != metav1.ConditionFalse || c.Reason != condition.ReasonInvalidConfiguration || !strings.Contains(c.Message, "feSpec") || !strings.Contains(c.Message, "feAddress") {
+		t.Errorf("the status does not explain the missing FE: %+v", c)
+	}
 }
 
 func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *int) {
 	ctx := context.Background()
 	recorder := record.NewFakeRecorder(1000)
-	var reconciler reconcile.Reconciler
-	if _, ok := cluster.(*dorisv1.DorisCluster); ok {
-		reconciler = &DorisClusterReconciler{Client: api, Recorder: recorder, Scs: map[string]sc.SubController{
-			feControllerName: fe.New(api, recorder), beControllerName: be.New(api, recorder),
-			cnControllerName: cn.New(api, recorder), brokerControllerName: broker.New(api, recorder)}}
-	} else {
-		base := sc.DisaggregatedSubDefaultController{K8sclient: api, APIReader: api, K8srecorder: recorder}
-		reconciler = &DisaggregatedClusterReconciler{Client: api, Recorder: recorder, Scs: map[string]sc.DisaggregatedSubController{
-			"ms": &metaservice.DisaggregatedMSController{DisaggregatedSubDefaultController: base},
-			"fe": &disaggregated_fe.DisaggregatedFEController{DisaggregatedSubDefaultController: base},
-			"be": &computegroups.DisaggregatedComputeGroupsController{DisaggregatedSubDefaultController: base}}}
-	}
+	reconciler := takeoverReconciler(api, recorder, cluster)
 	statefulSets := func() map[string]*appsv1.StatefulSet {
 		t.Helper()
 		var list appsv1.StatefulSetList
@@ -239,7 +333,22 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 	}
 
 	reconcileCluster()
+	after := statefulSets()
+	var updated []string
+	for name, times := range rollouts {
+		if times != 1 {
+			t.Errorf("the upgrade rewrote the Pod template of %s %d times, want 1", name, times)
+		}
+		updated = append(updated, name)
+		checkLeftovers(t, after[name])
+		before[name].Spec.Template = after[name].Spec.Template
+	}
+	slices.Sort(updated)
+	if want := takeoverRollouts[cluster.GetNamespace()]; !slices.Equal(updated, want) {
+		t.Errorf("the upgrade changed the Pod templates of %q, want %q", updated, want)
+	}
 	check("the upgrade", 0)
+	checkOwners(t, api, cluster)
 	var reminders []string
 	for len(recorder.Events) != 0 {
 		words := strings.Fields(<-recorder.Events)
@@ -284,21 +393,46 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 				}
 			}
 		}
-		if strings.HasSuffix(cluster.GetNamespace(), "-removed") {
-			// These clusters declared the settings for a while.
-			leftovers := pod
-			leftovers.Containers, leftovers.Volumes, leftovers.TerminationGracePeriodSeconds = nil, nil, nil
-			if inits := leftovers.InitContainers; len(inits) == 1 && inits[0].Name == resource.DefaultSystemInitContainerName {
-				leftovers.InitContainers = nil
+		if namespace := cluster.GetNamespace(); strings.HasSuffix(namespace, "-removed") || strings.HasSuffix(namespace, "-diskless") {
+			checkLeftovers(t, st)
+		}
+	}
+}
+
+// checkLeftovers fails if st still has settings that the cluster declared for a
+// while.
+func checkLeftovers(t *testing.T, st *appsv1.StatefulSet) {
+	t.Helper()
+	leftovers := *st.Spec.Template.Spec.DeepCopy()
+	leftovers.Containers, leftovers.Volumes, leftovers.TerminationGracePeriodSeconds = nil, nil, nil
+	if inits := leftovers.InitContainers; len(inits) == 1 && inits[0].Name == resource.DefaultSystemInitContainerName {
+		leftovers.InitContainers = nil
+	}
+	if leftovers.Affinity != nil && leftovers.Affinity.PodAntiAffinity != nil {
+		leftovers.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = nil
+	}
+	want := corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, DNSPolicy: corev1.DNSClusterFirst, SchedulerName: corev1.DefaultSchedulerName,
+		SecurityContext: &corev1.PodSecurityContext{}, Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{}}}
+	if !equality.Semantic.DeepEqual(leftovers, want) {
+		t.Errorf("%s still has settings that the cluster no longer declares:\n%s", st.Name, diff.ObjectReflectDiff(want, leftovers))
+	}
+}
+
+// checkOwners fails if an object of the cluster has another owner or none.
+func checkOwners(t *testing.T, api client.Client, cluster client.Object) {
+	t.Helper()
+	for _, list := range []client.ObjectList{&appsv1.StatefulSetList{}, &corev1.ServiceList{}, &autoscalingv2.HorizontalPodAutoscalerList{}} {
+		if err := api.List(context.Background(), list, client.InNamespace(cluster.GetNamespace())); err != nil {
+			t.Fatal(err)
+		}
+		if err := meta.EachListItem(list, func(item runtime.Object) error {
+			obj := item.(client.Object)
+			if refs := obj.GetOwnerReferences(); len(refs) != 1 || refs[0].UID != cluster.GetUID() || refs[0].Name != cluster.GetName() {
+				t.Errorf("%T %s has the owners %+v", obj, obj.GetName(), refs)
 			}
-			if leftovers.Affinity != nil && leftovers.Affinity.PodAntiAffinity != nil {
-				leftovers.Affinity.PodAntiAffinity.PreferredDuringSchedulingIgnoredDuringExecution = nil
-			}
-			want := corev1.PodSpec{RestartPolicy: corev1.RestartPolicyAlways, DNSPolicy: corev1.DNSClusterFirst, SchedulerName: corev1.DefaultSchedulerName,
-				SecurityContext: &corev1.PodSecurityContext{}, Affinity: &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{}}}
-			if !equality.Semantic.DeepEqual(leftovers, want) {
-				t.Errorf("the next change left settings that the cluster no longer declares on %s:\n%s", name, diff.ObjectReflectDiff(want, leftovers))
-			}
+			return nil
+		}); err != nil {
+			t.Fatal(err)
 		}
 	}
 }
@@ -404,6 +538,11 @@ func restoreCluster(t *testing.T, api client.Client, file, namespace string) cli
 		if err != nil {
 			t.Fatalf("%s: %v", file, err)
 		}
+		if child := decoded.(client.Object); len(child.GetOwnerReferences()) != 0 {
+			owner := child.GetOwnerReferences()[0]
+			owner.UID = cluster.GetUID()
+			child.SetOwnerReferences([]metav1.OwnerReference{owner})
+		}
 		switch obj := decoded.(type) {
 		case *dorisv1.DorisCluster:
 			status := obj.Status
@@ -414,7 +553,6 @@ func restoreCluster(t *testing.T, api client.Client, file, namespace string) cli
 			create(obj, func() { obj.Status = status })
 			cluster = obj
 		case *appsv1.StatefulSet:
-			obj.OwnerReferences[0].UID = cluster.GetUID()
 			status := obj.Status
 			create(obj, func() {
 				obj.Status = status
