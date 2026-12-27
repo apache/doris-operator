@@ -225,6 +225,111 @@ func TestSharedStorageRejectsBlockAndPreservesLegacy(t *testing.T) {
 	}
 }
 
+// Of a shared PVC and a volume at one directory, only one can stay. Kubernetes
+// cannot add volumes to a StatefulSet or remove them, so its volumes decide.
+func TestSharedStorageConflictNamesTheCorrection(t *testing.T) {
+	const logs, data = "/opt/apache-doris/be/log", "/data"
+	const overlap = `test-be: shared PVC "drivers" at "/opt/apache-doris/be/log" overlaps volume "log" at "/opt/apache-doris/be/log". `
+	const protected = `test-be: shared PVC "drivers" at "/data" overlaps protected be directory "/data". `
+	const restore = "estore the previous data paths and ConfigMap and move shared files to a separate directory"
+	volume := func(name, dir string) v1.PersistentVolume {
+		v := storageTemplate()
+		v.Name, v.MountPath = name, dir
+		return v
+	}
+	share := func(dc *v1.DorisCluster, dir string) { dc.Spec.SharedPersistentVolumeClaims[0].MountPath = dir }
+	own := func(dc *v1.DorisCluster, volumes ...v1.PersistentVolume) { dc.Spec.BeSpec.PersistentVolumes = volumes }
+	for name, tc := range map[string]struct {
+		before, now, correct func(*v1.DorisCluster)
+		want                 string
+	}{
+		// 26.0.1 leaves out a volume at the directory of a shared PVC.
+		"the shared PVC has the logs": {
+			before:  func(dc *v1.DorisCluster) { share(dc, logs); own(dc, volume("data", data)) },
+			now:     func(dc *v1.DorisCluster) { own(dc, volume("data", data), volume("log", logs)) },
+			correct: func(dc *v1.DorisCluster) { own(dc, volume("data", data)) },
+			want:    overlap + `StatefulSet test-be was created without volume "log", and Kubernetes cannot add volumes to a StatefulSet. Remove this volume from the cluster spec`,
+		},
+		"the volume has the logs": {
+			before:  func(dc *v1.DorisCluster) { own(dc, volume("data", data), volume("log", logs)) },
+			now:     func(dc *v1.DorisCluster) { share(dc, logs) },
+			correct: func(dc *v1.DorisCluster) { share(dc, "/jars") },
+			want:    overlap + `StatefulSet test-be already has volume "log", and Kubernetes cannot remove volumes from a StatefulSet. Mount the shared PVC at another directory`,
+		},
+		"the shared PVC may have the data": {
+			before: func(dc *v1.DorisCluster) { share(dc, data) },
+			now:    func(dc *v1.DorisCluster) { own(dc, volume("data", data)) },
+			want:   protected + "If Doris already keeps data on the shared PVC, do not move it: back up the data, create a cluster with a volume for each replica, and restore the data. Otherwise r" + restore,
+		},
+		"the volume has the data": {
+			before:  func(dc *v1.DorisCluster) { own(dc, volume("data", data)) },
+			now:     func(dc *v1.DorisCluster) { share(dc, data) },
+			correct: func(dc *v1.DorisCluster) { share(dc, "/jars") },
+			want:    protected + "R" + restore,
+		},
+		"new cluster": {
+			now:     func(dc *v1.DorisCluster) { share(dc, logs); own(dc, volume("data", data), volume("log", logs)) },
+			correct: func(dc *v1.DorisCluster) { share(dc, "/jars") },
+			want:    overlap + "R" + restore,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			ctx := context.Background()
+			be, dc, external := testSharedBE(t)
+			if err := be.K8sclient.Create(ctx, external); err != nil {
+				t.Fatal(err)
+			}
+			if tc.before != nil {
+				tc.before(dc)
+				live, err := be.buildBEStatefulSet(dc, map[string]interface{}{"storage_root_path": data})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := be.K8sclient.Create(ctx, &live); err != nil {
+					t.Fatal(err)
+				}
+			}
+			tc.now(dc)
+			err := be.Sync(ctx, dc, nil)
+			if e, ok := condition.From(err); !ok || e.Reason != condition.ReasonInvalidConfiguration || err.Error() != tc.want+". No workload changes applied" {
+				t.Fatalf("got  %v\nwant %s", err, tc.want)
+			}
+			if tc.correct == nil {
+				return
+			}
+			tc.correct(dc)
+			if err := be.Sync(ctx, dc, nil); err != nil {
+				t.Fatalf("the Operator refuses the corrected cluster: %v", err)
+			}
+		})
+	}
+}
+
+// The conflict is in the StatefulSet already, even if another setting of the
+// volumes is wrong too.
+func TestSharedStorageMigrationWithAnotherStorageClass(t *testing.T) {
+	ctx := context.Background()
+	be, dc, external := testSharedBE(t)
+	if err := be.K8sclient.Create(ctx, external); err != nil {
+		t.Fatal(err)
+	}
+	logs := storageTemplate()
+	logs.Name, logs.MountPath = "log", "/opt/apache-doris/be/log"
+	dc.Spec.BeSpec.PersistentVolumes = []v1.PersistentVolume{logs}
+	dc.Spec.SharedPersistentVolumeClaims[0].MountPath = logs.MountPath + "/jars"
+	live, err := be.buildBEStatefulSet(dc, map[string]interface{}{"storage_root_path": "/data"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := be.K8sclient.Create(ctx, &live); err != nil {
+		t.Fatal(err)
+	}
+	dc.Spec.BeSpec.PersistentVolumes[0].PersistentVolumeClaimSpec.StorageClassName = ptr.To("other")
+	if e, ok := condition.From(be.Sync(ctx, dc, nil)); !ok || e.Reason != "SharedStorageMigrationRequired" {
+		t.Fatalf("got %v", e)
+	}
+}
+
 func TestDottedStorageRequiresMigration(t *testing.T) {
 	ctx := context.Background()
 	be, dc, _ := testSharedBE(t)

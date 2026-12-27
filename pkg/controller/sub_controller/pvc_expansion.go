@@ -88,12 +88,15 @@ func (r *ExpansionReport) retainedNote() string {
 	if len(r.deferred) == 0 {
 		return ""
 	}
-	names := r.deferred
-	more := ""
-	if len(names) > 3 {
-		names, more = names[:3], fmt.Sprintf(" and %d more", len(r.deferred)-3)
+	return ". Retained claims of absent members keep their size until the member returns: " + firstNames(r.deferred)
+}
+
+// firstNames lists at most three names, so that a message stays short.
+func firstNames(names []string) string {
+	if len(names) <= 3 {
+		return strings.Join(names, ", ")
 	}
-	return fmt.Sprintf(". Retained claims of absent members keep their size until the member returns: %s%s", strings.Join(names, ", "), more)
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:3], ", "), len(names)-3)
 }
 
 func (r *ExpansionReport) observe(pvc *core.PersistentVolumeClaim, target resource.Quantity) {

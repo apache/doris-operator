@@ -48,7 +48,9 @@ func parseSinglePath(pathConfig string) string {
 	// BE parse_root_path infers the medium from an extension, but keeps
 	// the entire first comma-separated field as the directory name.
 	dir, _, _ := strings.Cut(pathConfig, ",")
-	return strings.TrimRight(strings.TrimSpace(dir), "/")
+	// Volumes are mounted at this name. Another spelling of the same directory
+	// would replace the Pods of existing clusters, so remove one slash only.
+	return strings.TrimSuffix(strings.TrimSpace(dir), "/")
 }
 
 // GetNameOfEachPath is used to parse a set of paths to obtain unique and concise names for each path.

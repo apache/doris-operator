@@ -132,16 +132,36 @@ func (r *report) addTemplate(c component) {
 	}
 }
 
+// addClaims reports volumes in the cluster spec that differ from the existing
+// claims. The Operator reports the same message in the status of the cluster.
+func (r *report) addClaims(c component) {
+	check := c.name + " existing claims"
+	classified, held := condition.From(c.claimErr)
+	switch {
+	case held && classified.Waiting:
+		r.add(pending, check, "%v", c.claimErr)
+	case held:
+		r.add(blocked, check, "%v", c.claimErr)
+	case c.claimErr != nil:
+		r.add(pending, check, "cannot read the existing claims (%s)", apiReason(c.claimErr))
+	case c.claimSize != "":
+		r.add(advice, check, "%s", c.claimSize)
+	}
+}
+
 func (r *report) renderFailure(check string, err error) {
 	var cleanup cleanupError
 	var shutdown *resource.BEShutdownSettingError
 	var conflict *dv1.ServiceNameConflict
 	var copies *resource.ConfigCopyError
 	var unreadable *resource.UnreadableSettingError
+	var mounts *resource.MountConflict
 	classified, held := condition.From(err)
 	switch {
 	case errors.As(err, &copies):
 		r.add(blocked, check, "%s", copies)
+	case errors.As(err, &mounts):
+		r.add(blocked, check, "%v", err)
 	case held && classified.Reason == "WaitSharedPVC":
 		r.add(pending, check, "create the referenced shared PVC in the cluster namespace")
 	case held && (classified.Reason == "SharedStorageMigrationRequired" || classified.Reason == "StorageMigrationRequired"):

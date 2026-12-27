@@ -18,6 +18,7 @@
 package resource
 
 import (
+	"slices"
 	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -59,6 +60,16 @@ func BuildPVCName(stsName, ordinal, volumeName string) string {
 		pvcName = volumeName + "-" + pvcName
 	}
 	return pvcName
+}
+
+// ClaimNames returns the sorted names of claims or claim templates.
+func ClaimNames(claims []corev1.PersistentVolumeClaim) []string {
+	names := make([]string, 0, len(claims))
+	for i := range claims {
+		names = append(names, claims[i].Name)
+	}
+	slices.Sort(names)
+	return names
 }
 
 func BuildPVC(volume dorisv1.PersistentVolume, labels map[string]string, namespace, stsName, ordinal string) corev1.PersistentVolumeClaim {
@@ -147,7 +158,8 @@ func DataDirectories(config map[string]interface{}, component dorisv1.ComponentT
 	switch component {
 	case dorisv1.Component_FE:
 		if dir, _ := config["meta_dir"].(string); strings.TrimSpace(dir) != "" {
-			return []string{strings.TrimRight(strings.TrimSpace(dir), "/")}
+			// One slash only, like doris.ResolveStorageRootPath.
+			return []string{strings.TrimSuffix(strings.TrimSpace(dir), "/")}
 		}
 		return []string{fe_meta_path}
 	case dorisv1.Component_BE, dorisv1.Component_CN:

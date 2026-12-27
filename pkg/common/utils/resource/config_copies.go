@@ -73,11 +73,12 @@ const DefaultVolumesAnnotation = "doris.apache.org/default-volume-directories"
 
 // KeepsDefaultVolumes reports whether the claims of a StatefulSet only fit the
 // default directories, because an earlier Operator chose them. Without the
-// annotation, a new directory is a change by the user.
+// annotation, a new directory is a change by the user. Only the names of the
+// volumes follow the directories. Other settings of the claims do not matter.
 func KeepsDefaultVolumes(live *appsv1.StatefulSet, configured, defaults []corev1.PersistentVolumeClaim) bool {
-	claims := live.Spec.VolumeClaimTemplates
+	names := ClaimNames(live.Spec.VolumeClaimTemplates)
 	return (readTemplateRecord(live) == nil || live.Annotations[DefaultVolumesAnnotation] != "") &&
-		!ClaimTemplatesMatchExceptStorage(configured, claims) && ClaimTemplatesMatchExceptStorage(defaults, claims)
+		!slices.Equal(ClaimNames(configured), names) && slices.Equal(ClaimNames(defaults), names)
 }
 
 // MarkDefaultVolumes keeps the decision for later changes of the file.
