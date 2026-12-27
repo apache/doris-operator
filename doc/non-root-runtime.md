@@ -218,7 +218,7 @@ follows:
 | Origin of the PVC | What the Operator does |
 | --- | --- |
 | A scale-in before this cluster changed from root to this image | Changes the owner of the files before the new Pod starts. The other Pods keep running. |
-| The same, but the image changed again in between | Checks the files. They still belong to root, so the check fails. |
+| The same, but the image changed again in between | Checks the files, which still belong to root. The Pod starts if the storage supports `fsGroup`, because Kubernetes then gives this user access to them. Otherwise the check fails. |
 | A scale-in after this cluster changed to this user | Uses the PVC as it is |
 | An earlier cluster with the same name, or a PVC that you made | Checks the files. If the user can use them, the Pod starts. |
 
