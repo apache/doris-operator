@@ -887,8 +887,21 @@ func ReadMigrationStatus(ctx context.Context, c client.Client, cluster client.Ob
 
 func permissionCheckFailed(pod *corev1.Pod) bool {
 	return slices.ContainsFunc(pod.Status.InitContainerStatuses, func(s corev1.ContainerStatus) bool {
-		return s.Name == permissionCheckName && s.State.Waiting != nil && s.State.Waiting.Reason == "CrashLoopBackOff"
+		return s.Name == permissionCheckName && inBackOff(s)
 	})
+}
+
+const crashLoopBackOff = "CrashLoopBackOff"
+
+// inBackOff reports whether a container failed and waits for its next start. Since
+// Kubernetes 1.35, its state stays Terminated until that start, or for a minute if
+// the start is further away, and only then becomes Waiting.
+func inBackOff(s corev1.ContainerStatus) bool {
+	if w := s.State.Waiting; w != nil {
+		return w.Reason == crashLoopBackOff
+	}
+	t := s.State.Terminated
+	return t != nil && t.ExitCode != 0 && s.RestartCount > 0
 }
 
 // checkFailureHint tells how to resolve a permission check that failed in a
@@ -947,8 +960,14 @@ func stuckPodReason(pod *corev1.Pod) string {
 		list []corev1.ContainerStatus
 	}{{"init container", pod.Status.InitContainerStatuses}, {"container", pod.Status.ContainerStatuses}} {
 		for _, s := range statuses.list {
-			if w := s.State.Waiting; w != nil && stuckWaiting(w.Reason) {
-				return fmt.Sprintf("%s %s is waiting (%s)", statuses.kind, s.Name, w.Reason)
+			reason := ""
+			if inBackOff(s) {
+				reason = crashLoopBackOff
+			} else if s.State.Waiting != nil {
+				reason = s.State.Waiting.Reason
+			}
+			if stuckWaiting(reason) {
+				return fmt.Sprintf("%s %s is waiting (%s)", statuses.kind, s.Name, reason)
 			}
 		}
 	}

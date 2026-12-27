@@ -537,7 +537,15 @@ func TestMigrationConditionNamesAPodWithoutAMigration(t *testing.T) {
 	recorder := record.NewFakeRecorder(10)
 	c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(dcr, st, pod, fe, cm).Build()
 	h := &heldStates{}
-	for range 2 {
+	for i := range 3 {
+		if i == 2 {
+			// The state in Kubernetes 1.35 for up to a minute after each failure.
+			pod.Status.InitContainerStatuses[0].RestartCount = 2
+			pod.Status.InitContainerStatuses[0].State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}
+			if err := c.Status().Update(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+		}
 		got := h.migrationCondition(ctx, c, recorder, dcr, nil, dorisClusterMigrationTargets(dcr))
 		want := "spec.feSpec: 1 of 1 PVCs verified; spec.beSpec: Doris cannot use a PVC; Pod test-be-0 init container check-volume-permissions is waiting (CrashLoopBackOff): 1000:2000 cannot use some files on the PVCs"
 		if got == nil || got.Status != metav1.ConditionFalse || got.Reason != condition.ReasonMigrationPodWaiting || !strings.HasPrefix(got.Message, want) {
