@@ -238,7 +238,6 @@ func ClaimTemplatesMatchExceptStorage(desired, live []corev1.PersistentVolumeCla
 			if v.Annotations[PVCManagerAnnotationLegacy] == "operator" || v.Annotations[PVCManagerAnnotationApache] == "operator" {
 				delete(v.Annotations, v1.ComponentResourceHash)
 			}
-			delete(v.Annotations, PVCExpansionOwner)
 		}
 	}
 	return equality.Semantic.DeepEqual(a, b)

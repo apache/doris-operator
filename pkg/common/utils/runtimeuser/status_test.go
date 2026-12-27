@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -271,6 +272,14 @@ func TestStuckPodReason(t *testing.T) {
 		{"failed check", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName,
 			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}},
 			"init container check-volume-permissions is waiting (CrashLoopBackOff)"},
+		{"failed check before its next start", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName, RestartCount: 1,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}},
+			"init container check-volume-permissions is waiting (CrashLoopBackOff)"},
+		{"check that passed later", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName, RestartCount: 1,
+			State:                corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{Reason: "Completed"}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}}, ""},
+		{"first failure, which Kubernetes repeats at once", corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionCheckName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1, Reason: "Error"}}}}}, ""},
 		{"main container", corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "be",
 			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CreateContainerConfigError"}}}}},
 			"container be is waiting (CreateContainerConfigError)"},
@@ -287,6 +296,57 @@ func TestStuckPodReason(t *testing.T) {
 	}
 }
 
+// Without a migration, the status names the Pods that cannot use their claims,
+// and says how to resolve that.
+func TestReadMigrationStatusWithoutAMigration(t *testing.T) {
+	const failed = " init container check-volume-permissions is waiting (CrashLoopBackOff)"
+	const hint = ": 10001:10001 cannot use some files on the PVCs (see the log of check-volume-permissions). Grant the access. The check runs again by itself. "
+	w := newComponent(t, 10001, 2)
+	w.kept(0)
+	w.kept(1)
+	w.must(w.reconcile())
+	w.start(0, 1)
+	for _, tc := range []struct {
+		what          string
+		first, second bool
+		want          []string
+	}{
+		{what: "ready", first: true, second: true},
+		{what: "one Pod", first: true,
+			want: []string{"Pod doris-be-1" + failed + hint + "If you do not need the data on the PVCs of this Pod, you can instead delete these PVCs and then the Pod"}},
+		{what: "all Pods",
+			want: []string{"Pod doris-be-0" + failed + hint + "If an image that runs as root wrote the files, you can instead delete the cluster, which keeps the PVCs, " +
+				"create it again with that image, and change the image when all Pods are ready. The Operator then changes the owner of the files", "Pod doris-be-1" + failed}},
+	} {
+		w.check(0, tc.first)
+		w.check(1, tc.second)
+		status, err := ReadMigrationStatus(context.Background(), w, w.owner, "doris-be")
+		if err != nil || (status == nil) != (tc.want == nil) {
+			t.Fatalf("%s: status=%+v err=%v", tc.what, status, err)
+		}
+		if status != nil && (status.Migrating || !slices.Equal(status.Waiting, tc.want)) {
+			t.Errorf("%s: got %+v, want %q", tc.what, status, tc.want)
+		}
+	}
+}
+
+// A component without Pods has nothing to migrate, for example a suspended
+// compute group.
+func TestReadMigrationStatusWithoutPods(t *testing.T) {
+	w := newComponent(t, 0, 1)
+	w.must(w.reconcile())
+	w.start(0)
+	w.image("be:2", 10001)
+	w.must(w.reconcile())
+	for _, replicas := range []int32{1, 0} {
+		w.scale(replicas)
+		w.must(w.reconcile())
+		if status, err := ReadMigrationStatus(context.Background(), w, w.owner, "doris-be"); err != nil || (status != nil) != (replicas != 0) {
+			t.Errorf("%d replicas: status=%+v err=%v", replicas, status, err)
+		}
+	}
+}
+
 // A failed permission check tells how to resolve it. In VerifyOnly, files
 // that the previous Pod wrote after the preparation are the common cause.
 func TestReadMigrationStatusExplainsAFailedCheck(t *testing.T) {
@@ -300,7 +360,7 @@ func TestReadMigrationStatusExplainsAFailedCheck(t *testing.T) {
 		{"VerifyOnly", direction(0, 10001), "CrashLoopBackOff",
 			"init container check-volume-permissions is waiting (CrashLoopBackOff): 10001:10001 cannot use some files on the PVCs (see the log of check-volume-permissions). Prepare the PVCs again, including the files that the previous Pod wrote after the preparation. The check runs again by itself, or delete the Pod to retry at once"},
 		{"Auto", nil, "CrashLoopBackOff",
-			"init container check-volume-permissions is waiting (CrashLoopBackOff): 10001:10001 cannot use some files on the PVCs (see the log of check-volume-permissions). The repair changes only dedicated PVCs, and storage that maps root to another user can refuse it. Grant the access, or prepare the PVCs and declare VerifyOnly. The check runs again by itself"},
+			"init container check-volume-permissions is waiting (CrashLoopBackOff): 10001:10001 cannot use some files on the PVCs (see the log of check-volume-permissions). The repair changes only dedicated PVCs that were made for this cluster, and storage that maps root to another user can refuse it. Grant the access, or prepare the PVCs and declare VerifyOnly. The check runs again by itself"},
 		{"image pull", direction(0, 10001), "ImagePullBackOff", "init container check-volume-permissions is waiting (ImagePullBackOff)"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

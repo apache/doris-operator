@@ -508,8 +508,9 @@ func TestRemovedGroupClaimsAreDeleted(t *testing.T) {
 			Labels: dcgs.newCGPodsSelector(ddc.Name, group), Annotations: annotations, Finalizers: finalizers}}
 	}
 	ours := map[string]string{operatorresource.PVCManagerAnnotationApache: "operator", operatorresource.PVCCreatedForCluster: "ddc-uid"}
-	other := map[string]string{operatorresource.PVCManagerAnnotationApache: "operator", operatorresource.PVCCreatedForCluster: "older-cluster"}
-	native := map[string]string{operatorresource.PVCExpansionOwner: "ddc-uid"}
+	// The claims of an earlier cluster with the same name, and of release 26.0.1.
+	earlier := map[string]string{operatorresource.PVCManagerAnnotationApache: "operator", operatorresource.PVCCreatedForCluster: "earlier-cluster"}
+	unmarked := map[string]string{operatorresource.PVCManagerAnnotationApache: "operator"}
 	deleting := newTestStatefulSet(ddc.Namespace, ddc.GetCGStatefulsetName(&dv1.ComputeGroup{UniqueId: "cg4"}), "1Gi")
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ddc-cg5-0", Namespace: ddc.Namespace},
 		Spec: corev1.PodSpec{NodeName: "node", Volumes: []corev1.Volume{{Name: "log", VolumeSource: corev1.VolumeSource{
@@ -518,8 +519,9 @@ func TestRemovedGroupClaimsAreDeleted(t *testing.T) {
 		claim("be-log-ddc-cg3-0", "cg3", ours, operatorresource.PVCFinalizerApache),
 		claim("be-storage0-ddc-cg3-0", "cg3", ours, operatorresource.PVCFinalizerApache),
 		claim("be-log-ddc-cg1-0", "cg1", ours, operatorresource.PVCFinalizerApache),
-		claim("be-log-ddc-cg2-0", "cg2", other, operatorresource.PVCFinalizerApache),
-		claim("be-log-ddc-cg6-0", "cg6", native),
+		claim("be-log-ddc-cg2-0", "cg2", earlier, operatorresource.PVCFinalizerApache),
+		claim("be-log-ddc-cg7-0", "cg7", unmarked, operatorresource.PVCFinalizerApache),
+		claim("be-log-ddc-cg6-0", "cg6", nil),
 		claim("be-log-ddc-cg4-0", "cg4", ours, operatorresource.PVCFinalizerApache),
 		claim("be-log-ddc-cg5-0", "cg5", ours, operatorresource.PVCFinalizerApache),
 	}
@@ -530,10 +532,11 @@ func TestRemovedGroupClaimsAreDeleted(t *testing.T) {
 		t.Fatalf("a claim that a Pod still references must wait, got %v", err)
 	}
 	for name, want := range map[string]bool{
-		"be-log-ddc-cg3-0":      false, // removed group, created by this Operator for this cluster
+		"be-log-ddc-cg3-0":      false, // removed group
 		"be-storage0-ddc-cg3-0": false,
 		"be-log-ddc-cg1-0":      true, // group is still in the spec
-		"be-log-ddc-cg2-0":      true, // created for another cluster with the same name
+		"be-log-ddc-cg2-0":      false,
+		"be-log-ddc-cg7-0":      false,
 		"be-log-ddc-cg6-0":      true, // native StatefulSet claim
 		"be-log-ddc-cg4-0":      true, // the StatefulSet is still being deleted
 		"be-log-ddc-cg5-0":      true, // a Pod still references it

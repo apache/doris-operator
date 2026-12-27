@@ -2488,7 +2488,10 @@ PVCProvisioner
 </em>
 </td>
 <td>
-<p>defines pvc provisioner</p>
+<p>PVCProvisioner selects who creates the PVCs: the StatefulSet by default, or
+the Operator with the value Operator. Deleting the cluster keeps the PVCs in
+both cases. The Operator deletes the PVCs of an FE that it removed from Doris.
+Those of other components stay after a scale-in.</p>
 </td>
 </tr>
 </tbody>

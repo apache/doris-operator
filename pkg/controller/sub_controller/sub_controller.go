@@ -38,7 +38,6 @@ import (
 	"path/filepath"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"slices"
-	"strconv"
 	"time"
 )
 
@@ -57,8 +56,8 @@ type SubController interface {
 
 // SubDefaultController define common function for all component about doris.
 type SubDefaultController struct {
-	// APIReader bypasses the informer cache: before destructive FE cleanup,
-	// and to read a StatefulSet again after its update conflicted.
+	// APIReader bypasses the informer cache, to read a StatefulSet again after
+	// its update conflicted.
 	APIReader   client.Reader
 	K8sclient   client.Client
 	K8srecorder record.EventRecorder
@@ -357,7 +356,8 @@ func (d *SubDefaultController) CheckFEAvailable(ctx context.Context, dcr *dorisv
 	if dcr.Spec.FeSpec == nil {
 		return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("the cluster has no feSpec, and %sSpec.feAddress is not set", component))
 	}
-	return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready address on FE Service %s", key))
+	return WaitForFrontend(ctx, d.K8sclient, client.ObjectKey{Namespace: dcr.Namespace, Name: dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_FE)},
+		fmt.Errorf("waiting for a ready address on FE Service %s", key))
 }
 
 // RestrictConditionsEqual preserves the immutable claim templates after
@@ -367,89 +367,6 @@ func (d *SubDefaultController) RestrictConditionsEqual(nst *appv1.StatefulSet, e
 		nst.Spec.VolumeClaimTemplates = est.Spec.VolumeClaimTemplates
 	}
 	resource.PreserveLegacySpread(nst, est, dorisv1.ComponentLabelKey)
-}
-
-// RecycleResources pvc resource for recycle
-func (d *SubDefaultController) RecycleResources(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) error {
-	switch componentType {
-	case dorisv1.Component_FE:
-		return d.recycleFEResources(ctx, dcr)
-	default:
-		klog.Infof("RecycleResources not support type=%s", componentType)
-		return nil
-	}
-}
-
-// recycleFEResources pvc resource for fe recycle
-func (d *SubDefaultController) recycleFEResources(ctx context.Context, dcr *dorisv1.DorisCluster) error {
-	if len(dcr.Spec.FeSpec.PersistentVolumes) != 0 {
-		return d.listAndDeletePersistentVolumeClaim(ctx, dcr, dorisv1.Component_FE)
-	}
-	return nil
-}
-
-// Only retire a contiguous tail of positively identified FE claims. A gap
-// or a missing identity can be a retained volume from an older installation.
-func (d *SubDefaultController) listAndDeletePersistentVolumeClaim(ctx context.Context, dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) error {
-	if dcr.UID == "" || dcr.Spec.FeSpec.Replicas == nil {
-		return nil
-	}
-	selector := dorisv1.GenerateStatefulSetSelector(dcr, componentType)
-	stsName := dorisv1.GenerateComponentStatefulSetName(dcr, componentType)
-	var list corev1.PersistentVolumeClaimList
-	if err := d.K8sclient.List(ctx, &list, client.InNamespace(dcr.Namespace), client.MatchingLabels(selector)); err != nil {
-		return err
-	}
-	claims := make(map[string]*corev1.PersistentVolumeClaim, len(list.Items))
-	for i := range list.Items {
-		pvc := &list.Items[i]
-		claims[pvc.Name] = pvc
-	}
-	replicas := *dcr.Spec.FeSpec.Replicas
-	volumes, err := d.GetFinalPersistentVolumes(ctx, dcr, componentType)
-	if err != nil {
-		return err
-	}
-	reader := d.APIReader
-	if reader == nil {
-		reader = d.K8sclient
-	}
-	for _, volume := range volumes {
-		name := func(n int32) string { return resource.BuildPVCName(stsName, strconv.Itoa(int(n)), volume.Name) }
-		var end int32
-		for claims[name(end)] != nil {
-			end++
-		}
-		for n := end - 1; n >= replicas && n >= 0; n-- {
-			pvc := claims[name(n)]
-			if pvc.DeletionTimestamp != nil || isSharedClaim(dcr, pvc.Name) || !claimMatches(pvc, dcr, nil) || !markedForCluster(pvc, dcr.UID) {
-				break
-			}
-			var live appv1.StatefulSet
-			if err := reader.Get(ctx, client.ObjectKey{Name: stsName, Namespace: dcr.Namespace}, &live); err != nil {
-				return client.IgnoreNotFound(err)
-			}
-			if err := k8s.ValidateResourceOwner(dcr, &live); err != nil {
-				return err
-			}
-			if live.Spec.Replicas == nil || n < *live.Spec.Replicas || (live.Spec.Ordinals != nil && live.Spec.Ordinals.Start != 0) {
-				break
-			}
-			used, err := claimReferenced(ctx, reader, pvc, false)
-			if err != nil {
-				return err
-			}
-			if used {
-				break
-			}
-			uid, rv := pvc.UID, pvc.ResourceVersion
-			if err := d.K8sclient.Delete(ctx, pvc, client.Preconditions{UID: &uid, ResourceVersion: &rv}); err != nil && !apierrors.IsNotFound(err) {
-				RecordPVCDeleteError(d.K8srecorder, dcr, err)
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func (d *SubDefaultController) InitStatus(dcr *dorisv1.DorisCluster, componentType dorisv1.ComponentType) {

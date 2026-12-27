@@ -30,6 +30,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -46,6 +47,9 @@ type claimAttachment struct {
 type migrationInventory struct {
 	claims       []claimAttachment
 	first, count int32
+	// all holds every claim of the namespace by name. It is nil if the component
+	// has no persistent mount.
+	all map[string]*corev1.PersistentVolumeClaim
 }
 
 func (i migrationInventory) active(ordinal int32) bool {
@@ -86,6 +90,7 @@ func inventoryVolumes(ctx context.Context, c client.Reader, st, old *appsv1.Stat
 		pvc := &pvcList.Items[i]
 		pvcByName[pvc.Name] = pvc
 	}
+	inventory.all = pvcByName
 	var podList corev1.PodList
 	if err := c.List(ctx, &podList, client.InNamespace(st.Namespace)); err != nil {
 		return inventory, fmt.Errorf("list Pods for %s: %w", st.Name, err)
@@ -112,7 +117,8 @@ func inventoryVolumes(ctx context.Context, c client.Reader, st, old *appsv1.Stat
 			for ordinal, pod := range ownedPods {
 				claimName := prefix + strconv.FormatInt(int64(ordinal), 10)
 				for _, volume := range pod.Spec.Volumes {
-					if volume.Name == mount.Name && volume.PersistentVolumeClaim != nil &&
+					// A Pod without a node waits until its claim exists again.
+					if volume.Name == mount.Name && volume.PersistentVolumeClaim != nil && pod.Spec.NodeName != "" &&
 						volume.PersistentVolumeClaim.ClaimName == claimName && pvcByName[claimName] == nil {
 						return inventory, fmt.Errorf("PVC %s referenced by existing Pod %s is missing", claimName, pod.Name)
 					}
@@ -161,12 +167,6 @@ func objectOrdinal(name, prefix string) (int32, bool) {
 	return int32(index), err == nil && index >= 0 && strconv.FormatInt(index, 10) == ordinal
 }
 
-func unboundClaim(pvc *corev1.PersistentVolumeClaim) bool {
-	return pvc.DeletionTimestamp.IsZero() && pvc.Spec.VolumeName == "" && pvc.Spec.Selector == nil &&
-		pvc.Spec.DataSource == nil && pvc.Spec.DataSourceRef == nil &&
-		(pvc.Status.Phase == "" || pvc.Status.Phase == corev1.ClaimPending)
-}
-
 func isExclusive(pvc *corev1.PersistentVolumeClaim) bool {
 	return len(pvc.Spec.AccessModes) == 1 &&
 		(pvc.Spec.AccessModes[0] == corev1.ReadWriteOnce || pvc.Spec.AccessModes[0] == corev1.ReadWriteOncePod)
@@ -185,6 +185,40 @@ func (a claimAttachment) mountedByPod() bool {
 	return false
 }
 
+// scheduled reports whether the Pod can have mounted the claim, which it cannot
+// before it has a node.
+func (a claimAttachment) scheduled() bool {
+	return a.mountedByPod() && a.pod.Spec.NodeName != ""
+}
+
+// used reports whether a Pod of the current revision works with the claim. A Pod
+// that checks its claims has to pass that check first.
+func (a claimAttachment) used(old *appsv1.StatefulSet) bool {
+	return old != nil && a.scheduled() &&
+		(old.Status.UpdateRevision == "" || a.pod.Labels[appsv1.StatefulSetRevisionLabel] == old.Status.UpdateRevision) &&
+		(findInit(&a.pod.Spec, permissionCheckName) == nil || permissionChecked(a.pod))
+}
+
+// createdFor reports whether the claim was made for this StatefulSet, by
+// Kubernetes or by the Operator. A claim that is older than the cluster and its
+// StatefulSet, or that someone else made, has an unknown history.
+func (a claimAttachment) createdFor(owner client.Object, old *appsv1.StatefulSet) bool {
+	if !a.dedicated || old == nil || old.Spec.Selector == nil {
+		return false
+	}
+	// The StatefulSet is older if only the custom resource was created again.
+	since := owner.GetCreationTimestamp()
+	if old.CreationTimestamp.Before(&since) {
+		since = old.CreationTimestamp
+	}
+	return !a.claim.CreationTimestamp.Before(&since) &&
+		labels.SelectorFromSet(old.Spec.Selector.MatchLabels).Matches(labels.Set(a.claim.Labels))
+}
+
+func (a claimAttachment) record(id *identity) volumeRecord {
+	return volumeRecord{UID: a.claim.UID, Claim: a.claim.Name, Ordinal: a.ordinal, Volume: a.mount.Name, Identity: id}
+}
+
 func (a claimAttachment) verified(attempt string, old *appsv1.StatefulSet) bool {
 	if old == nil || !a.mountedByPod() || old.Status.UpdateRevision == "" ||
 		a.pod.Labels[appsv1.StatefulSetRevisionLabel] != old.Status.UpdateRevision ||
@@ -196,7 +230,11 @@ func (a claimAttachment) verified(attempt string, old *appsv1.StatefulSet) bool 
 	}) {
 		return false
 	}
-	return slices.ContainsFunc(a.pod.Status.InitContainerStatuses, func(status corev1.ContainerStatus) bool {
+	return permissionChecked(a.pod)
+}
+
+func permissionChecked(pod *corev1.Pod) bool {
+	return slices.ContainsFunc(pod.Status.InitContainerStatuses, func(status corev1.ContainerStatus) bool {
 		t := status.State.Terminated
 		return status.Name == permissionCheckName && t != nil && t.ExitCode == 0
 	})

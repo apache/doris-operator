@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -44,26 +45,6 @@ func (d *DisaggregatedSubDefaultController) PVCReader() client.Reader {
 		return d.APIReader
 	}
 	return d.K8sclient
-}
-
-func claimReferenced(ctx context.Context, reader client.Reader, pvc *corev1.PersistentVolumeClaim, scheduledOnly bool) (bool, error) {
-	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(pvc.Namespace)); err != nil {
-		return false, err
-	}
-	for _, pod := range pods.Items {
-		// An unscheduled Pod cannot have mounted a claim. In particular, the
-		// pending Pod from a failed scale-up must not block deletion recovery.
-		if scheduledOnly && pod.Spec.NodeName == "" {
-			continue
-		}
-		for _, volume := range pod.Spec.Volumes {
-			if volume.PersistentVolumeClaim != nil && volume.PersistentVolumeClaim.ClaimName == pvc.Name {
-				return true, nil
-			}
-		}
-	}
-	return false, nil
 }
 
 // RecordPVCDeleteError warns about a claim the Operator could not delete. A
@@ -104,11 +85,11 @@ func (d *DisaggregatedSubDefaultController) DeleteUnusedPVC(ctx context.Context,
 const conflictAttempts = 3
 
 func (d *DisaggregatedSubDefaultController) deleteUnusedPVCOnce(ctx context.Context, pvc *corev1.PersistentVolumeClaim) error {
-	used, err := claimReferenced(ctx, d.PVCReader(), pvc, false)
+	users, err := k8s.ClaimUsers(ctx, d.PVCReader(), pvc, false)
 	if err != nil {
 		return err
 	}
-	if used {
+	if len(users) != 0 {
 		return fmt.Errorf("%w %s/%s", ErrPVCReferenced, pvc.Namespace, pvc.Name)
 	}
 	if pvc.DeletionTimestamp.IsZero() {
@@ -143,11 +124,11 @@ func (d *DisaggregatedSubDefaultController) finishPVCDeletionOnce(ctx context.Co
 	if len(finalizers) == 0 {
 		return nil
 	}
-	used, err := claimReferenced(ctx, d.PVCReader(), &current, true)
+	users, err := k8s.ClaimUsers(ctx, d.PVCReader(), &current, true)
 	if err != nil {
 		return err
 	}
-	if used {
+	if len(users) != 0 {
 		return fmt.Errorf("%w %s/%s", ErrPVCInUse, current.Namespace, current.Name)
 	}
 	before := current.DeepCopy()

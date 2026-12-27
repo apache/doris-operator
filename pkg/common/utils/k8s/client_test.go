@@ -217,36 +217,6 @@ func Test_DeleteFoundationDBCluster(t *testing.T) {
 	}
 }
 
-func Test_DeletePVC(t *testing.T) {
-	pvcs := []client.Object{
-		&corev1.PersistentVolumeClaim{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test1",
-				Namespace: "test",
-			},
-			Spec: corev1.PersistentVolumeClaimSpec{},
-		},
-	}
-	fakeClient := fake.NewClientBuilder().WithObjects(pvcs...).Build()
-
-	testInnamespaces := []types.NamespacedName{
-		{
-			Namespace: "test",
-			Name:      "noexist",
-		},
-		{
-			Name:      "test1",
-			Namespace: "test",
-		},
-	}
-	for _, nn := range testInnamespaces {
-		err := DeletePVC(context.Background(), fakeClient, nn.Namespace, nn.Name, map[string]string{})
-		if err != nil {
-			t.Errorf("delete pvc failed, pvc name=%s, err=%s", nn.Name, err.Error())
-		}
-	}
-}
-
 func TestApplyStatefulSetReturnsConflict(t *testing.T) {
 	st := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "cg", Namespace: "default"}}
 	c := fake.NewClientBuilder().WithObjects(st).WithInterceptorFuncs(interceptor.Funcs{

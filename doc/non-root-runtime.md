@@ -48,6 +48,7 @@ explicit UID 0 override when switching to the image's non-root identity.
 | Root image to root image | Change image references | Preserve the existing default initializer, explicit WG policy and runtime settings; no ownership migration. |
 | Root image to non-root image | Change image references | Prepare dedicated existing PVC permissions before starting the target user. A component with `enableWorkloadGroup: true` replaces its privileged main container with the CPU helper. BE, CN and compute groups keep the privileged `default-init` until you [prepare the nodes](non-root-k8s-preflight.md#choose-how-to-prepare-be-nodes). |
 | Non-root to non-root, same UID/GID | Change image references | Reuse permissions and check access; no repeated full-tree repair on subsequent image upgrades. |
+| Non-root cluster created again on its earlier PVCs | Create the same CR | Check every file on the PVCs as the target user before Doris starts. See [PVCs from an earlier cluster or a scale-in](#pvcs-from-an-earlier-cluster-or-a-scale-in). |
 
 Upgrade the Operator before changing the workload image. The existing
 StatefulSet supplies the image, startup settings, and configured identity for
@@ -103,9 +104,11 @@ Set `volumePermissionMigration` on `feSpec`, `beSpec`, or `cnSpec` in a
 `feSpec`, or an individual `computeGroups` entry. Omit the field to use
 `Auto`.
 
-`Auto` can repair a root-owned PVC when an existing Pod or a previous
-migration establishes its identity and the claim is dedicated to one
-StatefulSet ordinal. The repair init uses UID 0 with `privileged: false`
+`Auto` repairs a PVC that is dedicated to one StatefulSet ordinal when its
+files are from this component while it ran as root: a Pod uses the PVC, an
+earlier migration recorded it, or the PVC was made for this cluster and a
+scale-in left it. Until the next image change, it also prepares the new,
+empty PVCs of a scale-out. The repair init uses UID 0 with `privileged: false`
 and the `CHOWN`, `FOWNER`, and `DAC_OVERRIDE` capabilities. It works within
 the eligible mounts, skips symbolic links and other filesystems, and stops
 at hard links that would require changes. Shared and external volumes
@@ -130,7 +133,13 @@ The verifier runs as the target user. It checks access to the actual
 existing files and tests directory writes with a temporary file. The
 Operator adds neither a repair init nor an automatic `fsGroup` in
 `VerifyOnly`. Kubernetes or a CSI driver can still apply a configured
-`fsGroup`. Use a target and a Pod template that pass namespace admission.
+`fsGroup`. If your storage creates volumes that belong to root, configure an
+`fsGroup` or prepare the new PVCs of a scale-out as well. Use a target and a
+Pod template that pass namespace admission.
+
+The Operator also adds no `fsGroup` to a component that mounts a PVC which you
+created yourself, such as a shared one, because that would change the group of
+all its files. Configure `fsGroup` if the other PVCs of this component need it.
 
 On a running cluster, each old Pod keeps writing until it is replaced. A BE,
 for example, keeps creating tablet directories, snapshots and cache files.
@@ -174,9 +183,11 @@ check, the message also says how to resolve it. Once every claim at the
 current ordinals is verified and no Pod waits, the condition turns `False`
 with the reason `Verified`. The repair and check init containers stay in the
 StatefulSet template until the next image change, but the migration no longer
-holds back replica changes or elastic steps. A claim retained above the
-current replica count is checked when a scale-up mounts it again. See
+holds back replica changes or elastic steps. See
 [Status conditions](#status-conditions).
+
+You can change the replica count in the same edit as the image, and at any
+time during the migration. Change the mounts of PVCs before or after it.
 
 An unchanged old Pod at each affected ordinal proves that the new
 revision has not mounted those claims. In that case, restoring the
@@ -188,12 +199,6 @@ its direction or mode. Keep the Operator and progress record during
 rollback, and confirm the restored template before replacing any
 failed Pod. Keep the same PVCs to preserve writes made after migration.
 
-A retained claim or a claim reused by a recreated StatefulSet needs
-a matching UID and recorded identity. For an unknown claim, confirm
-its contents and ownership and declare the direction with `VerifyOnly`.
-Apply scaling and mount layout changes separately from cross-identity
-migration.
-
 `fsGroup` support depends on the volume driver. Neither root nor a privileged
 container can bypass NFS `root_squash`, server-side ACLs, read-only exports, or
 admission policies. For a restricted export, the storage administrator must
@@ -202,6 +207,35 @@ numeric UID/GID (or equivalent ACLs), including existing files and parent
 traversal permissions. Keep `root_squash`; the CPU helper does not solve
 this. Policies prohibiting every UID-0 container also prohibit automatic
 legacy ownership repair. Prepare storage externally in those environments.
+
+### PVCs from an earlier cluster or a scale-in
+
+A PVC [stays](operation/persistent_volume.md#when-a-pvc-is-deleted-and-when-it-stays)
+after most scale-ins and after its cluster is deleted, so a new Pod can find files
+that another user wrote. A non-root component in `Auto` mode uses such a PVC again as
+follows:
+
+| Origin of the PVC | What the Operator does |
+| --- | --- |
+| A scale-in before this cluster changed from root to this image | Changes the owner of the files before the new Pod starts. The other Pods keep running. |
+| The same, but the image changed again in between | Checks the files, which still belong to root. The Pod starts if the storage supports `fsGroup`, because Kubernetes then gives this user access to them. Otherwise the check fails. |
+| A scale-in after this cluster changed to this user | Uses the PVC as it is |
+| An earlier cluster with the same name, or a PVC that you made | Checks the files. If the user can use them, the Pod starts. |
+
+The Operator does not change the owner of files whose origin it does not know. If
+the check fails, the Pod does not start, and the `VolumePermissionMigration`
+condition names it with the reason `PodWaiting`. The log of
+`check-volume-permissions` names the first file. Choose one of these:
+
+- Give the user access to the files. The check runs again by itself.
+- If you do not need the data, delete the PVCs of this Pod and then the Pod.
+- If an image that runs as root wrote the files and no Pod of the component starts,
+  delete the cluster and create it again with that image. The PVCs stay. Change to
+  the non-root image when all Pods are ready. The Operator then changes the owner of
+  the files.
+
+In `VerifyOnly` mode, the Operator never changes the owner of files. If the PVCs of a
+new cluster hold files, declare `source` and `target` as well.
 
 ## Status conditions
 
@@ -219,11 +253,13 @@ names each affected component by its field, such as `spec.beSpec` or
 | `Reconciled` | `False`, `WorkloadGroupHelperBlocked` | The CPU helper cannot be added, or admission rejects or changes it. |
 | `Reconciled` | `False`, `InvalidConfiguration` | The Operator rejects a field or an annotation of the CR, such as an invalid `doris.apache.org/fe-heap-policy`. |
 | `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | Runtime configuration persistence cannot be prepared as requested. |
+| `Reconciled` | `False`, `PVCDeleted` | A PVC was deleted while its Pod runs. The data on it are lost when the Pod stops. See [Replace the volume of a Pod](operation/persistent_volume.md#replace-the-volume-of-a-pod). |
 | `Reconciled` | `False`, `WaitFEAvailable` | A BE, CN or Broker in a `DorisCluster` is waiting for a ready address on the FE access Service. The Operator watches the FE endpoints and also retries the check. |
 | `Reconciled` | `False`, `WaitBackendUpgrade` | An FE image update waits for the backends to finish their update. |
 | `Reconciled` | `False`, `ReconcileFailed` | Another error. The message gives only the error category, and the Operator log has the error. |
 | `VolumePermissionMigration` | `True`, `InProgress` or `PodWaiting` | A PVC permission migration is in progress. See [Monitor or reverse a migration](#monitor-or-reverse-a-migration). |
 | `VolumePermissionMigration` | `False`, `Verified` | Every claim at the current ordinals of each migrating component is verified. The migration init containers stay until the next image change; replica changes and elastic steps may proceed. |
+| `VolumePermissionMigration` | `False`, `PodWaiting` | No migration is in progress, but the user of a Pod cannot use the files on its PVCs. The message names the Pod and says how to resolve it. See [PVCs from an earlier cluster or a scale-in](#pvcs-from-an-earlier-cluster-or-a-scale-in). |
 | `VolumePermissionMigration` | `False`, `Idle` | The last migration has ended. A cluster that never migrated has no such condition. |
 
 When several components are held, the reason is that of the first blocked

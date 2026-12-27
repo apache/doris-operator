@@ -179,7 +179,8 @@ starts.
 `PASS` records verified evidence, `BLOCKED` reports a confirmed issue,
 and `PENDING` identifies missing evidence. For an existing cluster, a
 `cluster status` advice repeats a `Reconciled=False` or a
-`VolumePermissionMigration=True` condition that the Operator reports. See
+`VolumePermissionMigration=True` condition that the Operator reports, and
+names a Pod whose user cannot use the files on its PVCs. See
 [Status conditions](non-root-runtime.md#status-conditions). `-o json` emits
 structured results. An unknown Operator release, unresolved image identity,
 or unverified existing PVC contents can leave a check pending. Preflight

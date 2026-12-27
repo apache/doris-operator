@@ -26,7 +26,7 @@ doriscluster-sample   available   available
 Change `spec.feSpec.replicas` to scale the FE. Removing the entire `spec.feSpec`
 section from a running DorisCluster deletes its managed FE StatefulSet and both
 FE Services. Switch clients and remaining components to a working external FE
-before removing this section. This cleanup skips FE PVC recycling.
+before removing this section. The PVCs of the FEs stay.
 
 **check fe replicas**
 ```shell
@@ -205,7 +205,7 @@ FE that would stop:
 
 | FEs that would stop | What the Operator does |
 | --- | --- |
-| Observers | Drops them from Doris and then stops their Pods. Do not drop them yourself. |
+| Observers | Drops them from Doris, deletes their PVCs and stops their Pods. Do not drop them yourself. |
 | At least one voting FE | Leaves all FEs as they are |
 | Unknown, because Doris does not answer or rejects the management login | Keeps the number of FEs and applies all other changes |
 
@@ -230,9 +230,11 @@ after it was added. The Operator then tries again.
 A registration that belongs to no Pod of the cluster stays in Doris, for example the
 previous IP of an FE in [IP mode](fqdn_mode.md#clusters-that-run-in-ip-mode).
 
-Before you add an FE again, delete the PVCs of the removed FE if they still exist,
-such as `<volume>-doriscluster-sample-fe-3`. An FE that starts with its old metadata reads
-there that it was removed, and exits again and again.
+An FE that starts with its old metadata reads there that it was removed, and exits
+again and again. Before you add an FE again, delete the PVCs of the removed FE if they
+still exist, such as `<volume>-doriscluster-sample-fe-3`. The Operator keeps PVCs that you
+created yourself without the labels of the FE Pods, and releases up to 26.0.1 also left
+others.
 
 ### Remove voting FEs
 
@@ -257,8 +259,10 @@ master now (`IsMaster`), and how many of the voting FEs remain:
 The examples use `doriscluster-sample` in `default`, with three voting FEs unless a
 step says otherwise. For a `DorisDisaggregatedCluster`, replace `doriscluster` with
 `dorisdisaggregatedcluster`. At the end of each procedure, the remaining FEs restart
-one after the other, because `electionNumber` is one of their start parameters. As
-with Observers, delete the PVCs of the removed FEs before you add an FE again.
+one after the other, because `electionNumber` is one of their start parameters.
+
+The Operator deletes the PVCs only of the FEs that it stops. Where you stop the Pods
+yourself, the procedure has a step for it.
 
 #### The master remains
 
@@ -270,7 +274,7 @@ with Observers, delete the PVCs of the removed FEs before you add an FE again.
    ALTER SYSTEM DROP FOLLOWER "doriscluster-sample-fe-1.doriscluster-sample-fe-internal.default.svc.cluster.local:9010";
    ```
 
-2. Set both numbers at once. The Operator stops the Pods.
+2. Set both numbers at once. The Operator deletes the PVCs and stops the Pods.
 
    ```sh
    kubectl -n default patch doriscluster doriscluster-sample --type=merge -p '{"spec":{"feSpec":{"replicas":1,"electionNumber":1}}}'
@@ -288,7 +292,14 @@ with Observers, delete the PVCs of the removed FEs before you add an FE again.
 
 2. Wait until `SHOW FRONTENDS` shows a remaining FE as the master, and drop each
    stopped FE with `ALTER SYSTEM DROP FOLLOWER`, as above.
-3. Set `replicas` and `electionNumber` to the new number, and continue.
+3. Delete the PVCs of the FEs that you dropped. `kubectl -n default get pvc` lists them,
+   for example with the volume name `fe-meta`:
+
+   ```sh
+   kubectl -n default delete pvc fe-meta-doriscluster-sample-fe-3 fe-meta-doriscluster-sample-fe-4
+   ```
+
+4. Set `replicas` and `electionNumber` to the new number, and continue.
 
    ```sh
    kubectl -n default patch doriscluster doriscluster-sample --type=merge -p '{"spec":{"feSpec":{"replicas":3,"electionNumber":3}}}'
@@ -329,7 +340,14 @@ the cluster and start with step 3.
    ```
 
 5. Drop the other FEs with `ALTER SYSTEM DROP FOLLOWER`, as above.
-6. Set both numbers, and continue.
+6. Check that `fe-0` has all your databases. Then delete the PVCs of the other FEs, for
+   example with the volume name `fe-meta`:
+
+   ```sh
+   kubectl -n default delete pvc fe-meta-doriscluster-sample-fe-1 fe-meta-doriscluster-sample-fe-2
+   ```
+
+7. Set both numbers, and continue.
 
    ```sh
    kubectl -n default patch doriscluster doriscluster-sample --type=merge -p '{"spec":{"feSpec":{"replicas":1,"electionNumber":1}}}'

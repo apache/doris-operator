@@ -192,7 +192,7 @@ func (p *claimPlan) claimSettings(claim *core.PersistentVolumeClaim) map[string]
 			if integrated {
 				settings["provisioner"] = string(v1.PVCProvisionerOperator)
 			}
-		case resource.PVCCreatedForCluster, resource.PVCExpansionOwner, v1.ComponentResourceHash:
+		case resource.PVCCreatedForCluster, v1.ComponentResourceHash:
 			// The Operator adds these.
 		default:
 			settings["annotation "+key] = strconv.Quote(value)

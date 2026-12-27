@@ -62,6 +62,8 @@ type fakeDoris struct {
 	dropped []string
 	// down refuses connections, denied the login and refuses DROP OBSERVER.
 	down, denied, refuses bool
+	// noMajority is set while too few voting FEs run.
+	noMajority bool
 	// noTimeout records a connection without a time limit.
 	noTimeout bool
 }
@@ -97,7 +99,7 @@ func (d *fakeDoris) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if _, limited := ctx.Deadline(); !limited {
 		d.noTimeout = true
 	}
-	if d.down {
+	if d.down || d.noMajority {
 		return nil, fmt.Errorf("dial tcp %s: connection refused", addr)
 	}
 	operator, doris := net.Pipe()
@@ -217,6 +219,8 @@ type frontendWorld struct {
 	byIP     bool
 	starts   map[string]int
 	restarts int
+	// created counts the claims, so that each gets another UID.
+	created int
 }
 
 func newFrontendWorld(t *testing.T, cluster client.Object, replicas, voters int32) *frontendWorld {
@@ -262,7 +266,7 @@ func newFrontendWorld(t *testing.T, cluster client.Object, replicas, voters int3
 		WithStatusSubresource(&dorisv1.DorisCluster{}, &dv1.DorisDisaggregatedCluster{}, &appsv1.StatefulSet{}, &corev1.Pod{}).Build()
 	w.reconciler = takeoverReconciler(w.api, w.recorder, cluster)
 	if r, ok := w.reconciler.(*DisaggregatedClusterReconciler); ok {
-		maps.DeleteFunc(r.Scs, func(name string, _ sc.DisaggregatedSubController) bool { return name != "fe" })
+		maps.DeleteFunc(r.Scs, func(name string, _ sc.DisaggregatedSubController) bool { return name == "ms" })
 	}
 	for range 3 {
 		w.reconcile()
@@ -286,6 +290,23 @@ func (w *frontendWorld) setFE(replicas, voters int32) {
 		c.Spec.FeSpec.Replicas, c.Spec.FeSpec.ElectionNumber = &replicas, &voters
 	case *dv1.DorisDisaggregatedCluster:
 		c.Spec.FeSpec.Replicas, c.Spec.FeSpec.ElectionNumber = &replicas, &voters
+	}
+}
+
+// setBackend adds a BE to the custom resource, or removes it. The world does not
+// run the Pods of a BE.
+func (w *frontendWorld) setBackend(on bool) {
+	switch c := w.cluster.(type) {
+	case *dorisv1.DorisCluster:
+		c.Spec.BeSpec = nil
+		if on {
+			c.Spec.BeSpec = &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Image: "apache/doris:be-4.1.6", Replicas: ptr.To(int32(1))}}
+		}
+	case *dv1.DorisDisaggregatedCluster:
+		c.Spec.ComputeGroups = nil
+		if on {
+			c.Spec.ComputeGroups = []dv1.ComputeGroup{{UniqueId: "cg1", CommonSpec: dv1.CommonSpec{Image: "apache/doris:be-4.1.6"}}}
+		}
 	}
 }
 
@@ -339,6 +360,9 @@ func podIP(ordinal int) string { return fmt.Sprintf("10.0.1.%d", ordinal+1) }
 func (w *frontendWorld) settle() {
 	w.t.Helper()
 	ctx := context.Background()
+	if err := w.api.Get(ctx, types.NamespacedName{Namespace: "test", Name: "d-fe"}, &appsv1.StatefulSet{}); apierrors.IsNotFound(err) {
+		return
+	}
 	st := w.statefulSet()
 	if st.UID == "" {
 		st.UID = "statefulset"
@@ -365,9 +389,68 @@ func (w *frontendWorld) settle() {
 			updated++
 		}
 	}
-	st.Status = appsv1.StatefulSetStatus{ObservedGeneration: st.Generation, Replicas: replicas, ReadyReplicas: replicas, AvailableReplicas: replicas,
+	ready := replicas
+	if !w.elect(replicas) {
+		ready = 0
+	}
+	st.Status = appsv1.StatefulSetStatus{ObservedGeneration: st.Generation, Replicas: replicas, ReadyReplicas: ready, AvailableReplicas: ready,
 		CurrentReplicas: replicas, UpdatedReplicas: updated, CurrentRevision: revision, UpdateRevision: revision}
 	w.must(w.api.Status().Update(ctx, st))
+
+	// Kubernetes keeps a deleted claim until its Pod has stopped.
+	var claims corev1.PersistentVolumeClaimList
+	w.must(w.api.List(ctx, &claims, client.InNamespace("test")))
+	for _, claim := range claims.Items {
+		if i := strings.LastIndex(claim.Name, "-"); !claim.DeletionTimestamp.IsZero() && w.ordinal(claim.Name[i+1:]) >= int(replicas) {
+			claim.Finalizers = slices.DeleteFunc(claim.Finalizers, func(name string) bool { return name == claimProtection })
+			w.must(w.api.Update(ctx, &claim))
+		}
+	}
+}
+
+// claimProtection is the finalizer that Kubernetes adds to every claim.
+const claimProtection = "kubernetes.io/pvc-protection"
+
+func (w *frontendWorld) ordinal(text string) int {
+	w.t.Helper()
+	n, err := strconv.Atoi(text)
+	w.must(err)
+	return n
+}
+
+// elect lets the FEs work if more than half of the voting ones have a Pod, and
+// reports whether they do.
+func (w *frontendWorld) elect(replicas int32) bool {
+	w.t.Helper()
+	voters, running := 0, 0
+	w.doris.do(func() {
+		for _, fe := range w.doris.frontends {
+			if fe["Role"] == "OBSERVER" {
+				continue
+			}
+			voters++
+			for n := range int(replicas) {
+				if fe["Host"] == podHost(n) || fe["Host"] == podIP(n) {
+					running++
+				}
+			}
+		}
+		w.doris.noMajority = running*2 <= voters
+	})
+	works, ctx := running*2 > voters, context.Background()
+	var pods corev1.PodList
+	w.must(w.api.List(ctx, &pods, client.InNamespace("test")))
+	for _, pod := range pods.Items {
+		status := metav1.ConditionFalse
+		if works {
+			status = metav1.ConditionTrue
+		}
+		if len(pod.Status.Conditions) == 1 && pod.Status.Conditions[0].Status != corev1.ConditionStatus(status) {
+			pod.Status.Conditions[0].Status = corev1.ConditionStatus(status)
+			w.must(w.api.Status().Update(ctx, &pod))
+		}
+	}
+	return works
 }
 
 // start creates a Pod, its claims and its registration in Doris.
@@ -380,14 +463,20 @@ func (w *frontendWorld) start(st *appsv1.StatefulSet, ordinal int, revision stri
 	labels[appsv1.ControllerRevisionHashLabelKey] = revision
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test", UID: types.UID(fmt.Sprintf("%s-%d", name, w.starts[name])), Labels: labels,
 		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(st, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}}, Spec: *st.Spec.Template.Spec.DeepCopy()}
+	for _, claim := range st.Spec.VolumeClaimTemplates {
+		pod.Spec.Volumes = append(pod.Spec.Volumes, corev1.Volume{Name: claim.Name, VolumeSource: corev1.VolumeSource{
+			PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: claim.Name + "-" + name}}})
+	}
 	pod.Status = corev1.PodStatus{Phase: corev1.PodRunning, PodIP: podIP(ordinal), Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
 	for _, c := range pod.Spec.Containers {
 		pod.Status.ContainerStatuses = append(pod.Status.ContainerStatuses, corev1.ContainerStatus{Name: c.Name, Ready: true, Image: c.Image, ImageID: "docker.io/doris@sha256:" + strings.Repeat("a", 64)})
 	}
 	w.must(w.api.Create(ctx, pod))
 	for _, claim := range st.Spec.VolumeClaimTemplates {
+		w.created++
 		pvc := &corev1.PersistentVolumeClaim{ObjectMeta: *claim.ObjectMeta.DeepCopy(), Spec: claim.Spec}
-		pvc.Name, pvc.Namespace, pvc.UID = claim.Name+"-"+name, "test", types.UID(claim.Name+"-"+name)
+		pvc.Name, pvc.Namespace, pvc.UID = claim.Name+"-"+name, "test", types.UID(fmt.Sprintf("claim-%d", w.created))
+		pvc.Finalizers = append(pvc.Finalizers, claimProtection)
 		for k, v := range st.Spec.Selector.MatchLabels {
 			metav1.SetMetaDataLabel(&pvc.ObjectMeta, k, v)
 		}

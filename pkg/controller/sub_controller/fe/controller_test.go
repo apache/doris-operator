@@ -72,12 +72,13 @@ func buildFePVC(name string) *corev1.PersistentVolumeClaim {
 	}
 }
 
-// Scaling fe down leaves pvcs above the new replica count behind, so ClearResources recycles them.
+// A claim above the replica count can belong to an FE that is still a member of
+// Doris. Only the scale-in knows that an FE left, and deletes its claims then.
 func Test_ClearResources(t *testing.T) {
-	retiring := buildFePVC("test-fe-2")
-	retiring.Annotations = map[string]string{resource.PVCExpansionOwner: "cluster"}
+	retained := buildFePVC("test-fe-2")
+	retained.Annotations = map[string]string{resource.PVCCreatedForCluster: "cluster"}
 	live := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{Name: "test", UID: "cluster"}}}, Spec: appv1.StatefulSetSpec{Replicas: resource.GetInt32Pointer(2)}}
-	fc, k8sclient := newFeController(t, buildFePVC("test-fe-0"), buildFePVC("test-fe-1"), retiring, live)
+	fc, k8sclient := newFeController(t, buildFePVC("test-fe-0"), buildFePVC("test-fe-1"), retained, live)
 	cluster := &v1.DorisCluster{
 		ObjectMeta: metav1.ObjectMeta{
 			Name: "test", UID: "cluster",
@@ -120,14 +121,10 @@ func Test_ClearResources(t *testing.T) {
 		t.Error("Test_ClearResources expected resources to be cleared")
 	}
 
-	for _, name := range []string{"test-fe-0", "test-fe-1"} {
+	for _, name := range []string{"test-fe-0", "test-fe-1", "test-fe-2"} {
 		if err := k8sclient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: name}, &corev1.PersistentVolumeClaim{}); err != nil {
 			t.Errorf("Test_ClearResources the pvc %s should be kept, err=%s", name, err.Error())
 		}
-	}
-	err = k8sclient.Get(context.Background(), types.NamespacedName{Namespace: "default", Name: "test-fe-2"}, &corev1.PersistentVolumeClaim{})
-	if !apierrors.IsNotFound(err) {
-		t.Errorf("Test_ClearResources the pvc test-fe-2 is not deleted, err=%v", err)
 	}
 }
 

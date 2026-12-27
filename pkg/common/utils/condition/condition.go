@@ -42,7 +42,8 @@ const (
 	RolloutComplete = "RolloutComplete"
 	// VolumePermissionMigration is True while a PVC permission migration is
 	// in progress, and False once every claim at the current ordinals is
-	// verified or after the last migration ends.
+	// verified or after the last migration ends. It is also False, with the
+	// reason PodWaiting, when a Pod cannot use its claims without a migration.
 	VolumePermissionMigration = "VolumePermissionMigration"
 	// VolumeExpansion reports whether the claims of the current members
 	// reached their configured size.
@@ -109,6 +110,9 @@ const (
 	// ReasonScaleInBlocked means that a smaller replica count would stop voting
 	// FEs, or that the Operator cannot remove the observers that leave from Doris.
 	ReasonScaleInBlocked = "ScaleInBlocked"
+	// ReasonPVCDeleted means that a PVC was deleted while its Pod runs. The Pod
+	// keeps the volume, and the data on it are lost when the Pod stops.
+	ReasonPVCDeleted = "PVCDeleted"
 	// ReasonReconcileFailed covers the other errors. Its message gives only
 	// the error category; the Operator log has the error.
 	ReasonReconcileFailed = "ReconcileFailed"
@@ -119,7 +123,7 @@ const (
 	ReasonMigrationInProgress = "InProgress"
 	// ReasonMigrationPodWaiting means that a Pod of the migration revision
 	// waits for something that does not resolve by itself, such as an image
-	// pull failure.
+	// pull failure, or that Doris cannot use the files on the claims of a Pod.
 	ReasonMigrationPodWaiting = "PodWaiting"
 	// ReasonMigrationVerified means that each claim at the current ordinals of
 	// every migrating component is verified and no Pod waits. The attempt

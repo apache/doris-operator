@@ -183,11 +183,6 @@ func (dfc *DisaggregatedFEController) msAvailable(ddc *v1.DorisDisaggregatedClus
 func (dfc *DisaggregatedFEController) ClearResources(ctx context.Context, obj client.Object) (bool, error) {
 	ddc := obj.(*v1.DorisDisaggregatedCluster)
 
-	if err := dfc.recycleResources(ctx, ddc); err != nil {
-		klog.Errorf("DisaggregatedFE ClearResources RecycleResources failed, namespace %s name %s, err:%s.", ddc.Namespace, ddc.Name, err.Error())
-		return false, err
-	}
-
 	statefulsetName := ddc.GetFEStatefulsetName()
 	serviceName := ddc.GetFEServiceName()
 	serviceInternalName := ddc.GetFEInternalServiceName()
@@ -305,7 +300,7 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 		return nil, err
 	}
 
-	// Do not decommission observers, prune their claims or overwrite the
+	// Do not decommission observers, delete their claims or overwrite the
 	// active template while an FE is being replaced.
 	if cluster.DeletionTimestamp.IsZero() && est.DeletionTimestamp.IsZero() {
 		if err := dfc.reconcileRollout(ctx, cluster, st, &est); err != nil {
@@ -333,13 +328,11 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 			return nil, err
 		}
 		cluster.Status.FEStatus.Phase = v1.Scaling
-		if err := sc.PrepareFrontendScaleIn(ctx, dfc.reader(), &est, st, func() (*mysql.DB, error) { return dfc.masterDB(ctx, cluster, confMap) }); err != nil {
+		if err := sc.PrepareFrontendScaleIn(ctx, dfc.K8sclient, dfc.reader(), cluster, &est, st, func() (*mysql.DB, error) { return dfc.masterDB(ctx, cluster, confMap) }); err != nil {
 			cluster.Status.FEStatus.Phase = v1.ScaleDownFailed
 			if !sc.IsScaleInHeld(err) {
 				return nil, err
 			}
-			// This FE counts as unfinished, because the cleanup would delete
-			// the claims of the Pods that stay.
 			held, st = errors.Unwrap(err), keepCount(st, &est)
 		}
 	}
@@ -375,14 +368,6 @@ func (dfc *DisaggregatedFEController) applyStatefulSet(ctx context.Context, st *
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.FEApplyResourceFailed, Message: err.Error()}, err
 	}
 	return nil, nil
-}
-
-// RecycleResources pvc resource for fe recycle
-func (dfc *DisaggregatedFEController) recycleResources(ctx context.Context, ddc *v1.DorisDisaggregatedCluster) error {
-	if ddc.Spec.FeSpec.PersistentVolume != nil || len(ddc.Spec.FeSpec.PersistentVolumes) != 0 {
-		return dfc.listAndDeletePersistentVolumeClaim(ctx, ddc)
-	}
-	return nil
 }
 
 func (dfc *DisaggregatedFEController) masterDB(ctx context.Context, cluster *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*mysql.DB, error) {
