@@ -30,6 +30,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils"
@@ -68,6 +69,9 @@ type DisaggregatedComputeGroupsController struct {
 
 // The tests of removed compute groups have no Doris and replace these.
 var connectDoris, connectDorisMaster = mysql.NewDorisSqlDB, mysql.NewDorisMasterSqlDB
+
+// queryTimeout bounds each connection, read and write of a query to FE.
+const queryTimeout = 10 * time.Second
 
 func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	return &DisaggregatedComputeGroupsController{
@@ -995,6 +999,7 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupIds(ctx context.Co
 	cfg.Password = password
 	cfg.Host = host
 	cfg.Port = strconv.FormatInt(int64(queryPort), 10)
+	cfg.Timeout = queryTimeout
 
 	tlsConfig, secretName := dcgs.DisaggregatedSubDefaultController.FindSecretTLSConfig(confMap, ddc)
 	secret, _ := k8s.GetSecret(ctx, dcgs.K8sclient, ddc.Namespace, secretName)

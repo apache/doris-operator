@@ -103,6 +103,12 @@ const (
 	// would make its nodes identify themselves by Pod IP (IP mode) in a
 	// cluster that must run in FQDN mode.
 	ReasonFQDNModeRequired = "FQDNModeRequired"
+	// ReasonAddressModeMismatch means that the fe.conf starts FE in FQDN mode
+	// while the frontends are registered by IP.
+	ReasonAddressModeMismatch = "AddressModeMismatch"
+	// ReasonScaleInBlocked means that a smaller replica count would stop voting
+	// FEs, or that the Operator cannot remove the observers that leave from Doris.
+	ReasonScaleInBlocked = "ScaleInBlocked"
 	// ReasonReconcileFailed covers the other errors. Its message gives only
 	// the error category; the Operator log has the error.
 	ReasonReconcileFailed = "ReconcileFailed"

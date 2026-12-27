@@ -143,11 +143,11 @@ func heldError(err error) (*condition.Error, bool) {
 // apply their desired state: they wait, are blocked or failed. Such a
 // component neither cleans up nor updates its status in this reconcile. An
 // FE that waits for the backends to upgrade applied everything else, as
-// before.
+// before, and so did a component that only keeps its number of Pods.
 func unfinishedComponents(results []componentResult) map[string]bool {
 	labels := make(map[string]bool)
 	for _, r := range results {
-		if r.err != nil && !sub_controller.IsBackendUpgradePending(r.err) {
+		if r.err != nil && !sub_controller.IsBackendUpgradePending(r.err) && !sub_controller.IsScaleInHeld(r.err) {
 			labels[r.label] = true
 		}
 	}

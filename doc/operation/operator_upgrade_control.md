@@ -45,9 +45,10 @@ Before the upgrade, compare the StatefulSets of each cluster with its resource:
   volume loses the metadata of the whole cluster. Add the section back if the FE
   should stay. While there is no FE, the other components stay as they are, and the
   `Reconciled` condition reports `InvalidConfiguration`.
-- BE Pods that were added with `kubectl scale` stop without moving their data, and
-  so do CN Pods that are not computation nodes. Add them to `replicas`, or
-  [decommission them first](scale_up_down.md#manual-scale-in).
+- BE Pods that were added with `kubectl scale` stop at the same time and without
+  moving their data, and so do CN Pods that are not computation nodes. Without
+  persistent volumes, data that only they hold is lost. See
+  [Nodes that were added by hand](#nodes-that-were-added-by-hand).
 - If a component has several copies of its configuration file, or a line in it that
   the earlier release could not read, its volumes can be mounted where Doris does
   not keep the data. The Operator does not update this component until you have
@@ -58,6 +59,32 @@ Before the upgrade, compare the StatefulSets of each cluster with its resource:
   cluster resource, but not the claims, the Operator does not update this component
   until you have [restored the settings](persistent_volume.md#volumes-that-differ-from-the-cluster-resource).
   Preflight finds these components as well.
+
+### Nodes that were added by hand
+
+Compare the number of Pods that each StatefulSet of a `DorisCluster` runs with the
+number in its resource. `<none>` means 1 if the component is in the resource. CNs
+with an `autoScalingPolicy` can differ.
+
+```shell
+kubectl get statefulsets -A -l 'app.kubernetes.io/component in (fe,be,cn,broker)' \
+  -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,RUNNING:.spec.replicas'
+kubectl get dorisclusters -A \
+  -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,FE:.spec.feSpec.replicas,BE:.spec.beSpec.replicas,CN:.spec.cnSpec.replicas,BROKER:.spec.brokerSpec.replicas'
+```
+
+If BE or CN runs more Pods than the resource says, choose one of these ways before the
+upgrade:
+
+- To keep the Pods, set `replicas` in the resource to the number that runs. No Pod
+  restarts. You can [remove nodes](scale_up_down.md#remove-bes) at any time later.
+- To remove them, [decommission them in Doris](scale_up_down.md#remove-bes), starting
+  with the highest ordinal. When they have disappeared from `SHOW BACKENDS`, use
+  `kubectl scale` to return the StatefulSet to the number in the resource.
+
+Observers of FE that were added in this way are dropped from Doris before their Pods
+stop. If voting FEs were added, the Operator changes nothing of FE and
+[says what to do](scale_up_down.md#remove-fe-observers).
 
 ### Upgrade one cluster at a time
 

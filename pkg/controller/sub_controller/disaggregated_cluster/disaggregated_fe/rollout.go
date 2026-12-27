@@ -34,6 +34,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -197,6 +198,17 @@ func (dfc *DisaggregatedFEController) rolloutPodsExcept(ctx context.Context, sts
 	return pods, nil
 }
 
+// keepCount returns desired with the FE count of live, for as long as a change of
+// the count has to wait. Kubernetes must not pick the next FE of a group.
+func keepCount(desired, live *appsv1.StatefulSet) *appsv1.StatefulSet {
+	kept := desired.DeepCopy()
+	kept.Spec.Replicas = live.Spec.Replicas
+	if ptr.Deref(live.Spec.Replicas, 1) > 1 {
+		kept.Spec.UpdateStrategy = appsv1.StatefulSetUpdateStrategy{Type: appsv1.OnDeleteStatefulSetStrategyType}
+	}
+	return kept
+}
+
 // Return nil only when the ordinary StatefulSet and scale paths may run.
 // A classified wait keeps the parent from pruning claims for queued scale-downs.
 func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, desired, sts *appsv1.StatefulSet) error {
@@ -229,9 +241,9 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 		}
 		// No delete has been authorized yet. A template correction or
 		// revert can resolve a blocked preflight without touching a Pod.
+		// Only a change of the FE count alone waits for the rollout.
 		dfc.RestrictConditionsEqual(desired, sts)
-		if desired.Spec.Replicas != nil && *desired.Spec.Replicas == *sts.Spec.Replicas &&
-			!resource.StatefulsetDeepEqualWithKey(desired, sts, v1.DisaggregatedSpecHashValueAnnotation, false) {
+		if !resource.StatefulsetDeepEqualWithKey(keepCount(desired, sts), sts, v1.DisaggregatedSpecHashValueAnnotation, false) {
 			return nil
 		}
 	}
@@ -294,6 +306,9 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 	}
 	g, err := frontendGroup(pods, rows, sts.Spec.ServiceName, voters)
 	if err != nil {
+		if _, held := condition.From(err); held {
+			return err
+		}
 		return condition.Wait(condition.ReasonWaitFERollout, err)
 	}
 	return dfc.advanceRollout(ctx, ddc, sts, g, action, current)

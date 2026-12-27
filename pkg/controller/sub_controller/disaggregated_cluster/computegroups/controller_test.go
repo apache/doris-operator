@@ -617,8 +617,11 @@ func TestRemovedGroupLeavesDoris(t *testing.T) {
 
 			asked, connected := 0, 0
 			doris := func(count *int, queries int, prepare func(sqlmock.Sqlmock)) func(mysql.DBConfig, *mysql.TLSConfig, *corev1.Secret) (*mysql.DB, error) {
-				return func(mysql.DBConfig, *mysql.TLSConfig, *corev1.Secret) (*mysql.DB, error) {
+				return func(cfg mysql.DBConfig, _ *mysql.TLSConfig, _ *corev1.Secret) (*mysql.DB, error) {
 					*count++
+					if cfg.Timeout == 0 {
+						t.Error("connected to FE without a time limit")
+					}
 					if test.err != nil {
 						return nil, test.err
 					}

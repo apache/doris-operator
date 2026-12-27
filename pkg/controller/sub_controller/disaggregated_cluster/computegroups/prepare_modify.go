@@ -224,9 +224,7 @@ func (dcgs *DisaggregatedComputeGroupsController) getMasterSqlClient(ctx context
 		Host:     host,
 		Port:     strconv.FormatInt(int64(queryPort), 10),
 		Database: "mysql",
-	}
-	if cluster.Spec.EnableDecommission || cluster.Status.Elasticity != nil {
-		dbConf.Timeout = 10 * time.Second
+		Timeout:  queryTimeout,
 	}
 	tlsConfig, secretName := dcgs.DisaggregatedSubDefaultController.FindSecretTLSConfig(confMap, cluster)
 	secret, err := k8s.GetSecret(ctx, dcgs.K8sclient, cluster.Namespace, secretName)

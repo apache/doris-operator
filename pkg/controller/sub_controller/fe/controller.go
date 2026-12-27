@@ -31,6 +31,7 @@ import (
 	appv1 "k8s.io/api/apps/v1"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -66,7 +67,7 @@ func (fc *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {
 		return nil
 	}
 
-	return fc.ClassifyConfigPods(cluster, v1.Component_FE, *cluster.Spec.FeSpec.Replicas)
+	return fc.ClassifyConfigPods(cluster, v1.Component_FE, ptr.Deref(cluster.Spec.FeSpec.Replicas, 1))
 }
 
 // New construct a FeController.
@@ -156,9 +157,12 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		return err
 	}
 
-	if err = fc.prepareStatefulsetApply(ctx, cluster); err != nil {
-		return err
+	scaleIn := fc.prepareScaleIn(ctx, cluster, st, config)
+	if scaleIn != nil && !sub_controller.IsScaleInHeld(scaleIn) {
+		return scaleIn
 	}
+	// The status counts the Pods that stay.
+	feSpec.Replicas = st.Spec.Replicas
 
 	if err := fc.PrepareRestart(ctx, cluster, v1.Component_FE, oldStatus, config, source, st); err != nil {
 		return err
@@ -175,7 +179,7 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		return err
 	}
 
-	return nil
+	return scaleIn
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.

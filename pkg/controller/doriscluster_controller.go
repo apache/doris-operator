@@ -245,12 +245,6 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return requeueIfError(failed)
 	}
 
-	//if dcr has updated by doris operator, should update it in apiserver. if not ignore it.
-	if err = r.revertDorisClusterSomeFields(ctx, &edcr, dcr); err != nil {
-		klog.Errorf("DorisClusterReconciler updateDorisClusterToOld update dorisCluster namespace=%s, name=%s failed, err=%s", dcr.Namespace, dcr.Name, err.Error())
-		return r.fail(ctx, dcr, err, failedCondition(reconciled, err, dcr.Generation), migration)
-	}
-
 	if err := r.updateDorisClusterStatus(ctx, dcr); err != nil {
 		return ctrl.Result{}, err
 	}
@@ -342,22 +336,6 @@ func (r *DorisClusterReconciler) saveConditions(ctx context.Context, dcr *dorisv
 	}); err != nil {
 		klog.Errorf("DorisClusterReconciler update the conditions of dorisCluster namespace=%s, name=%s failed, err=%s", dcr.Namespace, dcr.Name, err.Error())
 	}
-}
-
-// if cluster spec be reverted, doris operator should revert to old.
-// this action is not good, but this will be a good shield for scale down of fe.
-func (r *DorisClusterReconciler) revertDorisClusterSomeFields(ctx context.Context, getDcr, updatedDcr *dorisv1.DorisCluster) error {
-	before, after := getDcr.Spec.FeSpec, updatedDcr.Spec.FeSpec
-	if before == nil || after == nil || before.Replicas == nil || after.Replicas == nil {
-		return nil
-	}
-	if *before.Replicas != *after.Replicas {
-		reverted := getDcr.DeepCopy()
-		reverted.Spec.FeSpec.Replicas = after.Replicas
-		return k8s.ApplyDorisCluster(ctx, r.Client, reverted)
-	}
-
-	return nil
 }
 
 func (r *DorisClusterReconciler) updateDorisCluster(ctx context.Context, dcr *dorisv1.DorisCluster) error {

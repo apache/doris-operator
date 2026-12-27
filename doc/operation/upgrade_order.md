@@ -139,7 +139,9 @@ including the final handoff. Writes can continue during catch-up.
 
 The replacement must have a new UID, the target revision and a Ready Pod.
 The master must report a different FE start time, `Alive=true`, `Join=true`
-and replay through the saved position. This check includes the last Pod.
+and replay through the saved position. `Join` does not matter for an observer,
+because Doris can list a running observer with `Join=false`. This check includes
+the last Pod.
 Until then, `status.feStatus.phase` stays `GracefulRolling`. Check the
 `Reconciled` condition for `WaitFERollout` or `FERolloutBlocked` and the
 events for replacement order.

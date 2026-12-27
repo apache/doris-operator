@@ -20,12 +20,14 @@ package sub_controller
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -72,6 +74,23 @@ func newAddressModeFixture(feConf string) *addressModeFixture {
 // withFE adds the FE StatefulSet of a running cluster.
 func (f *addressModeFixture) withFE() *addressModeFixture {
 	f.objects = append(f.objects, &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "doris-fe", Namespace: "test"}})
+	return f
+}
+
+// feContainer is the FE container that the Operator builds for a mode.
+func feContainer(mode string) corev1.Container {
+	probe := corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/api/health"}}
+	if mode == resource.START_MODEL_FQDN {
+		probe = corev1.ProbeHandler{Exec: &corev1.ExecAction{Command: []string{"bash", "-c", "host=$(hostname -f); curl http://$host:8030/api/health"}}}
+	}
+	return corev1.Container{Name: "fe", Env: []corev1.EnvVar{{Name: resource.DNS_READY_TIMEOUT, Value: "120"}}, ReadinessProbe: &corev1.Probe{ProbeHandler: probe}}
+}
+
+// withIPModeFE adds the FE StatefulSet of a cluster that runs in IP mode.
+func (f *addressModeFixture) withIPModeFE() *addressModeFixture {
+	st := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "doris-fe", Namespace: "test"}}
+	st.Spec.Template.Spec.Containers = []corev1.Container{feContainer(resource.START_MODEL_IP)}
+	f.objects = append(f.objects, st)
 	return f
 }
 
@@ -177,6 +196,7 @@ func TestCheckFEAddressMode(t *testing.T) {
 		cannot    = "cannot check how the frontends of this cluster are registered"
 		implicit  = "set enable_fqdn_mode = false in that fe.conf"
 	)
+	loginFailed := condition.Block(condition.ReasonManagementLoginFailed, errors.New("FE rejected the management login"))
 	for _, tc := range []struct {
 		name     string
 		fixture  *addressModeFixture
@@ -216,7 +236,13 @@ func TestCheckFEAddressMode(t *testing.T) {
 		{name: "IP cluster with false", fixture: newAddressModeFixture(ipConf).withFE(), hosts: []string{"10.0.0.1", "fd00::1"},
 			warning: []string{"sets enable_fqdn_mode = false, so FE runs in IP mode, as the frontends"}},
 		{name: "unreachable FE without the key", fixture: newAddressModeFixture(noKey).withFE(), queryErr: errors.New("connection refused"),
-			blocked: cannot + " (see the Operator log). Set enable_fqdn_mode = true in that fe.conf, or, if the cluster runs in IP mode on purpose"},
+			blocked: cannot + " (see the Operator log). " + setUsedMode},
+		// The FE Pods stay in the mode in which they already run.
+		{name: "unreachable FE in IP mode without the key", fixture: newAddressModeFixture(noKey).withIPModeFE(), queryErr: errors.New("connection refused"),
+			warning: []string{"does not set enable_fqdn_mode, so FE runs in IP mode; the Operator " + cannot, setUsedMode}},
+		{name: "FE in IP mode without the key rejects the login", fixture: newAddressModeFixture(noKey).withIPModeFE(), queryErr: loginFailed,
+			warning: []string{"FE rejected the management login (MySQL 1045)", setUsedMode}},
+		{name: "FE in IP mode without the key is registered by hostname", fixture: newAddressModeFixture(noKey).withIPModeFE(), hosts: []string{fqdnFE}, blocked: hostname},
 		{name: "no frontend without the key", fixture: newAddressModeFixture(noKey).withFE(), blocked: cannot},
 		{name: "unreachable FE with false", fixture: newAddressModeFixture(ipConf).withFE(), queryErr: errors.New("connection refused"),
 			warning: []string{"sets enable_fqdn_mode = false, so FE runs in IP mode; the Operator " + cannot}},
@@ -233,6 +259,68 @@ func TestCheckFEAddressMode(t *testing.T) {
 			checkOutcome(t, err, drainEvents(recorder), tc.blocked, tc.warning...)
 			if tc.noSQL && f.queried != 0 {
 				t.Fatal(sqlUnused)
+			}
+		})
+	}
+}
+
+func TestCheckFQDNMigration(t *testing.T) {
+	const (
+		starts = "the fe.conf in ConfigMap fe-conf starts FE in FQDN mode, but "
+		cannot = starts + "the FE Pods run in IP mode, and the Operator cannot check how the frontends of this cluster are registered (see the Operator log). If Host in SHOW FRONTENDS is an IP, set enable_fqdn_mode = false"
+	)
+	fe := func(host string, alive bool) *mysql.Frontend { return &mysql.Frontend{Host: host, Alive: alive} }
+	pod := func(mode string, ready bool, waiting string) corev1.Pod {
+		status := corev1.ContainerStatus{Name: "fe", Ready: ready}
+		if waiting != "" {
+			status.State.Waiting = &corev1.ContainerStateWaiting{Reason: waiting}
+		}
+		return corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{feContainer(mode)}}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{status}}}
+	}
+	const ip, fqdn = resource.START_MODEL_IP, resource.START_MODEL_FQDN
+	unreachable := errors.New("connection refused")
+	loginFailed := condition.Block(condition.ReasonManagementLoginFailed, errors.New("FE rejected the management login"))
+	for _, tc := range []struct {
+		name            string
+		frontends       []*mysql.Frontend
+		err             error
+		pods            []corev1.Pod
+		reason, message string
+	}{
+		{name: "every FE is migrated", frontends: []*mysql.Frontend{fe(fqdnFE, true), fe("doris-fe-1", false)}},
+		{name: "an IP of an FE that is gone", frontends: []*mysql.Frontend{fe(fqdnFE, true), fe("10.0.0.9", false)}},
+		{name: "no FE is migrated", frontends: []*mysql.Frontend{fe("10.0.0.1", true), fe("10.0.0.2", false)}, reason: condition.ReasonAddressModeMismatch,
+			message: starts + "SHOW FRONTENDS lists 10.0.0.1, 10.0.0.2 by IP, and an FE in FQDN mode could not find itself there: set enable_fqdn_mode = false in that fe.conf again, or"},
+		{name: "one FE is not migrated", frontends: []*mysql.Frontend{fe(fqdnFE, true), fe("10.0.0.2", true), fe("10.0.0.9", false)}, reason: condition.ReasonAddressModeMismatch,
+			message: starts + "SHOW FRONTENDS lists 10.0.0.2 by IP, and an FE in FQDN mode could not find itself there: register it by hostname first"},
+
+		{name: "FE works in IP mode and does not answer", err: unreachable, pods: []corev1.Pod{pod(ip, false, "CrashLoopBackOff"), pod(ip, true, "")},
+			reason: condition.ReasonAddressModeMismatch, message: cannot},
+		{name: "FE works in IP mode and rejects the login", err: loginFailed, pods: []corev1.Pod{pod(ip, true, "")},
+			reason: condition.ReasonManagementLoginFailed, message: "FE rejected the management login"},
+		{name: "FE works in a mode that the Pod does not tell", err: unreachable, pods: []corev1.Pod{pod(fqdn, true, ""), {Status: pod("", true, "").Status}},
+			reason: condition.ReasonAddressModeMismatch, message: cannot},
+		{name: "FE is starting in IP mode", err: unreachable, pods: []corev1.Pod{pod(ip, false, "")}, reason: condition.ReasonAddressModeMismatch, message: cannot},
+		{name: "FE has no Pod and lists no frontend", reason: condition.ReasonAddressModeMismatch, message: cannot},
+		{name: "FE works in FQDN mode and rejects the login", err: loginFailed, pods: []corev1.Pod{pod(fqdn, true, ""), pod(ip, false, "")}},
+		{name: "FE keeps failing in IP mode", err: unreachable, pods: []corev1.Pod{pod(ip, false, ""), pod(ip, false, "CrashLoopBackOff")}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAddressModeFixture("enable_fqdn_mode = true\n")
+			for i, pod := range tc.pods {
+				pod.ObjectMeta = metav1.ObjectMeta{Name: fmt.Sprintf("doris-fe-%d", i), Namespace: "test", Labels: dorisv1.GenerateStatefulSetSelector(f.dcr, dorisv1.Component_FE)}
+				f.objects = append(f.objects, &pod)
+			}
+			d, _ := f.controller(t)
+			d.ShowFrontends = func(context.Context, *dorisv1.DorisCluster) ([]*mysql.Frontend, error) { return tc.frontends, tc.err }
+			err := d.checkFQDNMigration(context.Background(), f.dcr, nil)
+			held, _ := condition.From(err)
+			if tc.reason == "" {
+				if err != nil {
+					t.Fatalf("unexpected error %v", err)
+				}
+			} else if held == nil || held.Waiting || held.Reason != tc.reason || !strings.Contains(err.Error(), tc.message) {
+				t.Fatalf("got %v, want a %s block with %q", err, tc.reason, tc.message)
 			}
 		})
 	}

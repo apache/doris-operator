@@ -18,6 +18,7 @@
 package resource
 
 import (
+	"slices"
 	"strings"
 
 	corev1 "k8s.io/api/core/v1"
@@ -44,6 +45,26 @@ func FQDNModeValue(config map[string]interface{}) (string, bool) {
 func IsDisaggregatedFEIPMode(config map[string]interface{}) bool {
 	v, ok := FQDNModeValue(config)
 	return ok && v == "false"
+}
+
+// FEStartMode returns the mode, START_MODEL_FQDN or START_MODEL_IP, for which
+// the Operator built the FE Pod of a DorisCluster. The readiness probe of FQDN
+// mode looks up the hostname. Releases before 26.0.0, which did not set
+// DNS_READY_TIMEOUT, used the same probe in both modes. Their Pods do not tell
+// the mode, and the result is empty.
+func FEStartMode(pod *corev1.PodSpec) string {
+	for _, c := range pod.Containers {
+		if c.Name != "fe" || c.ReadinessProbe == nil {
+			continue
+		}
+		if exec := c.ReadinessProbe.Exec; exec != nil && strings.Contains(strings.Join(exec.Command, " "), "hostname -f") {
+			return START_MODEL_FQDN
+		}
+		if slices.ContainsFunc(c.Env, func(env corev1.EnvVar) bool { return env.Name == DNS_READY_TIMEOUT }) {
+			return START_MODEL_IP
+		}
+	}
+	return ""
 }
 
 // HostTypeIP reports whether envs set HOST_TYPE=IP. When a name repeats,

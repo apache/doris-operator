@@ -30,17 +30,16 @@ var (
 
 // 'reason' should be short and unique; it should be in UpperCamelCase format (starting with a capital letter).
 const (
-	StatefulSetNotExist     = "StatefulSetNotExist"
-	AutoScalerDeleteFailed  = "AutoScalerDeleteFailed"
-	ComponentImageUpdate    = "ComponentImageUpdate"
-	PVCExplainFailed        = "PVCExplainFailed"
-	PVCListFailed           = "PVCListFailed"
-	PVCUpdate               = "PVCUpdated"
-	PVCUpdateFailed         = "PVCUpdateFailed"
-	PVCDeleteFailed         = "PVCDeleteFailed"
-	PVCCreate               = "PVCCreate"
-	PVCCreateFailed         = "PVCCreateFailed"
-	FollowerScaleDownFailed = "FollowerScaleDownFailed"
+	StatefulSetNotExist    = "StatefulSetNotExist"
+	AutoScalerDeleteFailed = "AutoScalerDeleteFailed"
+	ComponentImageUpdate   = "ComponentImageUpdate"
+	PVCExplainFailed       = "PVCExplainFailed"
+	PVCListFailed          = "PVCListFailed"
+	PVCUpdate              = "PVCUpdated"
+	PVCUpdateFailed        = "PVCUpdateFailed"
+	PVCDeleteFailed        = "PVCDeleteFailed"
+	PVCCreate              = "PVCCreate"
+	PVCCreateFailed        = "PVCCreateFailed"
 )
 
 type EventReason string
@@ -53,7 +52,6 @@ var (
 	FECreateResourceFailed    EventReason = "FECreateResourceFailed"
 	FEApplyResourceFailed     EventReason = "FEApplyResourceFailed"
 	FEStatefulsetDeleteFailed EventReason = "FEStatefulsetDeleteFailed"
-	FEHTTPFailed              EventReason = "FEHTTPResponseFailed"
 	FEServiceDeleteFailed     EventReason = "FEServiceDeleteFailed"
 	ComputeGroupsEmpty        EventReason = "CGsEmpty"
 	CGSqlExecFailed           EventReason = "CGSqlExecFailed"
