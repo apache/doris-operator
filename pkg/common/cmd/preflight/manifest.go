@@ -150,6 +150,10 @@ type component struct {
 	progressErr     error
 	startupChecks   string
 	reminders       []string
+	// claimErr stops the component because of its existing volume claims.
+	// claimSize is a size that the Operator refuses.
+	claimErr  error
+	claimSize string
 }
 
 func (c component) admissionPod() *corev1.Pod {
@@ -230,7 +234,7 @@ func buildComponents(ctx context.Context, api *templateClient, object *unstructu
 		items = append(items, item{v1.Component_CN, "spec.cnSpec", &spec.BaseSpec, spec.VolumePermissionMigration, spec.SystemInitMode,
 			cn.New(api, discardEvents).RenderStatefulSet})
 	}
-	if spec := cluster.Spec.BrokerSpec; spec != nil && (cluster.Spec.AuthSecretProviderClass != "" || !spec.PodExtensions.Empty() || resource.HasSharedVolume(&cluster, v1.Component_Broker)) {
+	if spec := cluster.Spec.BrokerSpec; spec != nil && (cluster.Spec.AuthSecretProviderClass != "" || !spec.PodExtensions.Empty() || len(spec.PersistentVolumes) != 0 || resource.HasSharedVolume(&cluster, v1.Component_Broker)) {
 		items = append(items, item{v1.Component_Broker, "spec.brokerSpec", &spec.BaseSpec, nil, nil, broker.New(api, discardEvents).RenderStatefulSet})
 	}
 	var components []component
@@ -362,6 +366,7 @@ func (c *component) finish(ctx context.Context, api *templateClient, owner clien
 	}
 	c.source, c.target, c.reminders = api.source, api.target, api.reminders
 	c.progress, c.progressErr = runtimeuser.ReadMigrationProgress(ctx, api, owner, c.statefulSet)
+	c.claimSize, c.claimErr = sc.PreviewClaims(ctx, api, owner, c.statefulSet)
 	uid, _ := configuredRuntimeIDs(c.template.Spec)
 	if c.be {
 		c.systemInit.Mode = resource.SystemInitNodePrepared

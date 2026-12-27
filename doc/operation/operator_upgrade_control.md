@@ -54,6 +54,10 @@ Before the upgrade, compare the StatefulSets of each cluster with its resource:
   [moved the data](persistent_volume.md#volumes-that-followed-another-configuration-file).
   [Preflight](../non-root-k8s-preflight.md#existing-clusters) finds these
   components before the upgrade.
+- If somebody changed the storage class or other settings of the volumes in the
+  cluster resource, but not the claims, the Operator does not update this component
+  until you have [restored the settings](persistent_volume.md#volumes-that-differ-from-the-cluster-resource).
+  Preflight finds these components as well.
 
 ### Upgrade one cluster at a time
 

@@ -58,6 +58,21 @@ func PlanSharedStorage(dc *v1.DorisCluster, role v1.ComponentType, config map[st
 	return SharedStorage{Component: role, Mounts: mounts, Data: DataDirectories(config, role)}
 }
 
+// MountConflict is a shared PVC at the directory of a volume, or at a directory
+// that Doris or the Operator uses. Volume is empty for such a directory.
+type MountConflict struct {
+	Shared       core.VolumeMount
+	Path, Volume string
+	component    v1.ComponentType
+}
+
+func (c *MountConflict) Error() string {
+	if c.Volume == "" {
+		return fmt.Sprintf("shared PVC %q at %q overlaps protected %s directory %q", c.Shared.Name, c.Shared.MountPath, c.component, c.Path)
+	}
+	return fmt.Sprintf("shared PVC %q at %q overlaps volume %q at %q", c.Shared.Name, c.Shared.MountPath, c.Volume, c.Path)
+}
+
 // Compare whole path components so /data and /data2 can coexist.
 func overlaps(a, b string) bool {
 	a, b = path.Clean(a), path.Clean(b)
@@ -95,7 +110,7 @@ func (s SharedStorage) Validate(st *apps.StatefulSet) error {
 				return fmt.Errorf("cannot resolve protected %s directory %q to an absolute path", s.Component, dir)
 			}
 			if overlaps(m.MountPath, dir) {
-				return fmt.Errorf("shared PVC %q at %q overlaps protected %s directory %q", m.Name, m.MountPath, s.Component, dir)
+				return &MountConflict{Shared: m, Path: dir, component: s.Component}
 			}
 		}
 	}
@@ -156,7 +171,7 @@ func (s SharedStorage) checkMounts(pod *core.PodSpec, names map[string]bool) err
 			if names[other.Name] && path.Clean(other.MountPath) != path.Clean(m.MountPath) {
 				continue
 			}
-			return fmt.Errorf("shared PVC %q at %q overlaps volume %q at %q", m.Name, m.MountPath, other.Name, other.MountPath)
+			return &MountConflict{Shared: m, Path: other.MountPath, Volume: other.Name, component: s.Component}
 		}
 		if !found {
 			return fmt.Errorf("shared PVC %q is no longer mounted at %q", m.Name, m.MountPath)
@@ -187,7 +202,7 @@ func (s SharedStorage) DottedTemplate(dc *v1.DorisCluster) bool {
 // and the external source. A template of the same name takes precedence over
 // a Pod volume and cannot prove an external mount.
 func (s SharedStorage) LegacyOverlap(st, live *apps.StatefulSet) bool {
-	if !ClaimTemplatesMatchExceptStorage(st.Spec.VolumeClaimTemplates, live.Spec.VolumeClaimTemplates) {
+	if !slices.Equal(ClaimNames(st.Spec.VolumeClaimTemplates), ClaimNames(live.Spec.VolumeClaimTemplates)) {
 		return false
 	}
 	pod := &live.Spec.Template.Spec

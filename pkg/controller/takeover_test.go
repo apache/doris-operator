@@ -22,6 +22,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
@@ -71,7 +72,7 @@ import (
 // Each file in testdata/takeover/<release> holds one cluster as that release
 // left it in a Kubernetes 1.26 API server, one JSON object per line: its
 // ConfigMaps, the custom resource with the changes the Operator made to it, its
-// StatefulSets and, in some files, its Services and autoscaler. The files are
+// StatefulSets and, in some files, its Services, autoscaler or claims. The files are
 // exported from the API server without the fields that it assigns, such as the
 // uid. Do not write them by hand. The templates contain the namespace, so the
 // file name is the namespace.
@@ -164,6 +165,14 @@ var takeoverRollouts = map[string][]string{
 	"ddc-diskless":   {"d-cg1", "d-ms"},
 	"ddc-removed":    {"d-cg1", "d-fe", "d-ms"},
 	"ddc-unreadable": {"d-ports"},
+}
+
+// takeoverClaims lists the claims that the first scale-out adds to clusters
+// whose user replaced or enlarged the volumes, or wrote down the default storage
+// class. The StatefulSets still have the settings from before.
+var takeoverClaims = map[string][]string{
+	"dcr-disks": {"be-storage-d-be-3 disk-new 10Gi", "broker-log-d-broker-2 disk-old 20Gi", "cn-storage-d-cn-2 disk-new 10Gi", "fe-meta-d-fe-1 standard 10Gi"},
+	"ddc-disks": {"be-log-d-cg1-3 disk-old 20Gi", "be-storage0-d-cg1-3 disk-old 20Gi", "fe-log-d-fe-1 disk-new 10Gi", "fe-meta-d-fe-1 disk-new 10Gi", "ms-log-d-ms-1 standard 10Gi"},
 }
 
 func takeoverReconciler(api client.Client, recorder record.EventRecorder, cluster client.Object) reconcile.Reconciler {
@@ -470,6 +479,7 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 		t.Errorf("the Operator reminds of %q, want %q", got, want)
 	}
 
+	existing := claims(t, api, cluster.GetNamespace())
 	for _, obj := range scaleOut(cluster, statefulSets()) {
 		if err := api.Update(ctx, obj); err != nil {
 			t.Fatal(err)
@@ -477,6 +487,10 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 	}
 	reconcileCluster()
 	check("the first scale-out", 1)
+	added := slices.DeleteFunc(claims(t, api, cluster.GetNamespace()), func(claim string) bool { return slices.Contains(existing, claim) })
+	if want := takeoverClaims[cluster.GetNamespace()]; !slices.Equal(added, want) {
+		t.Errorf("the first scale-out added or changed the claims %q, want %q", added, want)
+	}
 
 	clear(rollouts)
 	changeEnvironment(cluster)
@@ -559,6 +573,20 @@ func takeOver(t *testing.T, api client.Client, cluster client.Object, writes *in
 			}
 		}
 	}
+}
+
+// claims describes the claims of a cluster.
+func claims(t *testing.T, api client.Client, namespace string) []string {
+	t.Helper()
+	var list corev1.PersistentVolumeClaimList
+	if err := api.List(context.Background(), &list, client.InNamespace(namespace)); err != nil {
+		t.Fatal(err)
+	}
+	var found []string
+	for _, claim := range list.Items {
+		found = append(found, fmt.Sprintf("%s %s %s", claim.Name, ptr.Deref(claim.Spec.StorageClassName, "-"), claim.Spec.Resources.Requests.Storage()))
+	}
+	return found
 }
 
 // checkLeftovers fails if st still has settings that the cluster declared for a
@@ -720,6 +748,9 @@ func restoreCluster(t *testing.T, api client.Client, file, namespace string) cli
 				obj.Status = status
 				obj.Status.ObservedGeneration = obj.Generation
 			})
+		case *corev1.PersistentVolumeClaim:
+			status := obj.Status
+			create(obj, func() { obj.Status = status })
 		default:
 			create(decoded.(client.Object), nil)
 		}

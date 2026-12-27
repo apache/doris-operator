@@ -30,7 +30,9 @@ func TestResolveStorageRootPath(t *testing.T) {
 		want    []string
 		wantErr bool
 	}{
-		{input: "/data.v1/store///;/data.SSD,medium:hdd", want: []string{"/data.v1/store", "/data.SSD"}},
+		// The volumes of running Pods are mounted at these names. Earlier releases
+		// remove one slash only, and any other spelling would replace the Pods.
+		{input: "/data.v1/store///;/data.SSD//,medium:hdd;/data/", want: []string{"/data.v1/store//", "/data.SSD/", "/data"}},
 		{
 			input: "",
 			want:  empty,

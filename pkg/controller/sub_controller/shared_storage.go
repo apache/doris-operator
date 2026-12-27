@@ -19,7 +19,9 @@ package sub_controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"path"
 	"slices"
 	"strings"
 
@@ -135,7 +137,34 @@ func (d *SubDefaultController) storageConflict(ctx context.Context, st *apps.Sta
 	if err == nil && k8s.ValidateResourceOwnership(st, &live) == nil && plan.LegacyOverlap(st, &live) {
 		return condition.Block("SharedStorageMigrationRequired", fmt.Errorf("%s: existing mount conflict: %w. Workload held. Back up the data and migrate shared files to a separate directory before rolling or scaling", st.Name, conflict))
 	}
-	return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("%s: %w. Restore the previous data paths and ConfigMap and move shared files to a separate directory. No workload changes applied", st.Name, conflict))
+	return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("%s: %w. %s. No workload changes applied", st.Name, conflict, correction(st, &live, plan, conflict)))
+}
+
+// correction names the change that resolves a conflict. Only one of two mounts at
+// the same directory can stay, and Kubernetes cannot change the volumes of a
+// StatefulSet, so the volumes that live has decide which one.
+func correction(desired, live *apps.StatefulSet, plan resource.SharedStorage, conflict error) string {
+	const separate = "the previous data paths and ConfigMap and move shared files to a separate directory"
+	const general = "Restore " + separate
+	var mounts *resource.MountConflict
+	if live.Name == "" || !errors.As(conflict, &mounts) {
+		return general
+	}
+	has := func(st *apps.StatefulSet) bool {
+		return slices.Contains(resource.ClaimNames(st.Spec.VolumeClaimTemplates), mounts.Volume)
+	}
+	switch {
+	case slices.Contains(plan.Data, mounts.Path):
+		if !slices.ContainsFunc(live.Spec.Template.Spec.Containers, func(c core.Container) bool { return slices.Contains(c.VolumeMounts, mounts.Shared) }) {
+			return general
+		}
+		return "If Doris already keeps data on the shared PVC, do not move it: back up the data, create a cluster with a volume for each replica, and restore the data. Otherwise restore " + separate
+	case !has(desired) || path.Clean(mounts.Shared.MountPath) != path.Clean(mounts.Path):
+		return general
+	case has(live):
+		return fmt.Sprintf("StatefulSet %s already has volume %q, and Kubernetes cannot remove volumes from a StatefulSet. Mount the shared PVC at another directory", live.Name, mounts.Volume)
+	}
+	return fmt.Sprintf("StatefulSet %s was created without volume %q, and Kubernetes cannot add volumes to a StatefulSet. Remove this volume from the cluster spec", live.Name, mounts.Volume)
 }
 
 // Older releases truncated template paths at the first dot. Updating the

@@ -59,7 +59,7 @@ kubectl get pvc
 | Reason | Action |
 |---|---|
 | WaitSharedPVC | Create the external claim in the cluster namespace. An existing Pending filesystem claim can proceed with WaitForFirstConsumer. |
-| InvalidConfiguration | Restore the last working configuration and move the shared files to a dedicated directory. A shared mount alone cannot prove a conflict existed before the edit. Use a separate Filesystem PVC for shared files. If the message names a setting of a configuration file, correct [that line](#lines-that-the-operator-cannot-read). |
+| InvalidConfiguration | Make the correction that the message names. Of a shared PVC and a component volume at the same directory, only one can stay. The volumes of the StatefulSet decide which one, because Kubernetes cannot add or remove them. In other cases, restore the last working configuration and move the shared files to a dedicated directory. A shared mount alone cannot prove a conflict existed before the edit. Use a separate Filesystem PVC for shared files. If the message names a setting of a configuration file, correct [that line](#lines-that-the-operator-cannot-read). If it names the settings of a volume, see [below](#volumes-that-differ-from-the-cluster-resource). |
 | SharedStorageMigrationRequired | The old workload already contains overlapping mounts. Verify which files each replica actually uses and back up the data before moving shared files. |
 | StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. If the message names a configuration file, the [volumes followed another configuration file](#volumes-that-followed-another-configuration-file). |
 
@@ -183,6 +183,59 @@ from the directory in the configuration file to the default directory.
    ready again.
 6. Set `disable_tablet_scheduler` to `false`, check the tables and start the writes
    again.
+
+### Volumes that differ from the cluster resource
+
+The settings of existing claims, such as the storage class and the access modes,
+cannot change. Kubernetes also cannot add, rename or remove volumes of a
+StatefulSet. The volumes in the cluster resource therefore have to describe the
+claims as they are:
+
+- If you replaced or enlarged all claims of a volume yourself, write their settings
+  and size in the cluster resource. The StatefulSet still has the settings from the
+  day when it was created, and the Operator accepts this difference. New members get
+  claims with the settings and the size from the cluster resource.
+- If the cluster resource has other settings than the claims and the StatefulSet,
+  the Operator does not update this component. The other components continue.
+
+In the second case, `Reconciled` reports `InvalidConfiguration` and names the
+settings to restore:
+
+```text
+the cluster spec does not match the existing claims of StatefulSet warehouse-be:
+volume data has storage class "disk-old" instead of "disk-new". Kubernetes cannot
+change these settings. Restore them in the cluster spec
+```
+
+Set the storage class to `disk-old` again, and the Operator continues. Do not delete
+claims to use new settings, because they have the data. To move the data to another
+storage class, create a cluster or a compute group with it.
+[Preflight](../non-root-k8s-preflight.md#existing-clusters) shows the same message
+before you upgrade the Operator. You can also compare the settings yourself:
+
+```shell
+kubectl -n <namespace> get statefulset <cluster>-be -o yaml
+kubectl -n <namespace> get pvc -o custom-columns='NAME:.metadata.name,STATUS:.status.phase,CLASS:.spec.storageClassName,MODES:.spec.accessModes,SIZE:.spec.resources.requests.storage'
+```
+
+If the claims of one volume have different storage classes, restore the one that the
+message names. The Operator can then add members and change images, but it cannot
+enlarge the claims with another storage class.
+
+#### Claims that never got storage
+
+If the storage class was wrong when the component was created, for example because of
+a typing error, its claims stay `Pending` and its Pods do not start. Correct the
+cluster resource first. Then delete the StatefulSet and those claims, and the
+Operator creates them again:
+
+```shell
+kubectl -n <namespace> delete statefulset <cluster>-be
+kubectl -n <namespace> delete pvc <pending claim> <pending claim>
+```
+
+Never delete a claim that is `Bound` for this. If a Pod still waits for a deleted
+claim afterwards, delete the Pod as well.
 
 ## StorageClass
 
@@ -643,7 +696,7 @@ New StatefulSet templates and Operator-provisioned volumes support this directly
 kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
 ```
 
-A larger existing request is never reduced. An unapproved size edit or a larger existing claim is reported separately and does not prevent an independent image update. Scale-out that would provision a refused size remains blocked; an elasticity pool of that workload does not start a scale-out meanwhile (see [elasticity](elasticity.md)). Reordering named volumes does not change their identity. Nonzero StatefulSet start ordinals are unsupported. A changed volume name, annotation, StorageClass or access mode, or a nonzero start ordinal, is a configuration problem: `Reconciled` reports `InvalidConfiguration`, and `VolumeExpansion` reports `ExpansionBlocked`.
+A larger existing request is never reduced. If you enlarged the claims of all members by hand, set the same size in the cluster resource. This needs no annotation. An unapproved size edit or a larger existing claim is reported separately and does not prevent an independent image update. Scale-out remains blocked until you correct the size; an elasticity pool of that workload does not start a scale-out meanwhile (see [elasticity](elasticity.md)). Reordering named volumes does not change their identity. Nonzero StatefulSet start ordinals are unsupported. A nonzero start ordinal, or a volume name, annotation, StorageClass or access mode that [differs from the existing volumes](#volumes-that-differ-from-the-cluster-resource), is a configuration problem: `Reconciled` reports `InvalidConfiguration`, and `VolumeExpansion` reports `ExpansionBlocked`.
 
 A retained claim of a member that is absent keeps its size until the member returns; the Operator then expands it in place. `Expanded` lists such claims in its message, so that their size is not mistaken for the target.
 
@@ -695,5 +748,6 @@ does not trigger a restart.
 
 Keep the driver directory outside configuration, data and other component
 mounts. Even a read-only mount can hide the underlying files. The Operator
-leaves the existing workload in place on a conflict. It does not provision,
+leaves the existing workload in place on a conflict, and the message says whether
+the shared PVC or the volume of the component has to go. It does not provision,
 resize or remove the shared claim.

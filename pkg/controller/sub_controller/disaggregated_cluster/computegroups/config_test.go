@@ -73,6 +73,11 @@ func TestRenderStatefulSetWithUnreadConfig(t *testing.T) {
 	follows := dv1.PersistentVolume{PersistentVolumeClaimSpec: claim}
 	placed := dv1.PersistentVolume{MountPaths: []string{"/mnt/cache"}, PersistentVolumeClaimSpec: claim}
 	written := func(live *appv1.StatefulSet) { resource.RecordTemplate(live, live, live) }
+	old := func(live *appv1.StatefulSet) {
+		for i := range live.Spec.VolumeClaimTemplates {
+			live.Spec.VolumeClaimTemplates[i].Spec.StorageClassName = ptr.To("old")
+		}
+	}
 	kept := func(live *appv1.StatefulSet) {
 		resource.MarkDefaultVolumes(live, true)
 		resource.RecordTemplate(live, live, live)
@@ -86,6 +91,7 @@ func TestRenderStatefulSetWithUnreadConfig(t *testing.T) {
 	}{
 		"volumes follow be.conf":           {spec: dv1.CommonSpec{PersistentVolumes: []dv1.PersistentVolume{follows}}, conf: cache + self, keeps: true, reminds: true},
 		"cache on a volume":                {spec: dv1.CommonSpec{PersistentVolumes: []dv1.PersistentVolume{placed, follows}}, conf: cache + self, keeps: true},
+		"the class changed as well":        {spec: dv1.CommonSpec{PersistentVolumes: []dv1.PersistentVolume{follows}}, conf: cache + self, edit: old, keeps: true, reminds: true},
 		"the line is removed later":        {spec: dv1.CommonSpec{PersistentVolumes: []dv1.PersistentVolume{follows}}, conf: cache, edit: kept, keeps: true, reminds: true},
 		"cache moved to the volume":        {spec: dv1.CommonSpec{PersistentVolumes: []dv1.PersistentVolume{follows}}, conf: self, edit: kept},
 		"cache changed by the user":        {spec: dv1.CommonSpec{PersistentVolumes: []dv1.PersistentVolume{follows}}, conf: cache, edit: written},
@@ -115,7 +121,7 @@ func TestRenderStatefulSetWithUnreadConfig(t *testing.T) {
 			if keeps := st.Annotations[resource.DefaultVolumesAnnotation] != ""; keeps != tc.keeps {
 				t.Errorf("keeps the volumes of the earlier release: %t, want %t", keeps, tc.keeps)
 			}
-			if tc.keeps && !resource.ClaimTemplatesMatchExceptStorage(st.Spec.VolumeClaimTemplates, live.Spec.VolumeClaimTemplates) {
+			if tc.keeps && !slices.EqualFunc(st.Spec.VolumeClaimTemplates, live.Spec.VolumeClaimTemplates, func(a, b corev1.PersistentVolumeClaim) bool { return a.Name == b.Name }) {
 				t.Errorf("Kubernetes cannot change the claims %+v to %+v", live.Spec.VolumeClaimTemplates, st.Spec.VolumeClaimTemplates)
 			}
 			reminded := false

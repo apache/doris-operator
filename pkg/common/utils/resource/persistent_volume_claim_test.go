@@ -24,6 +24,18 @@ import (
 	"testing"
 )
 
+// The volumes of running Pods are mounted at these names. Earlier releases remove
+// one slash only, and any other spelling would replace the Pods.
+func TestDataDirectoriesKeepExtraSlashes(t *testing.T) {
+	for component, key := range map[dorisv1.ComponentType]string{dorisv1.Component_FE: "meta_dir", dorisv1.Component_BE: "storage_root_path", dorisv1.Component_CN: "storage_root_path"} {
+		for configured, want := range map[string]string{"/data/x": "/data/x", "/data/x/": "/data/x", "/data/x//": "/data/x/", " /data/x/// ": "/data/x//"} {
+			if got := DataDirectories(map[string]interface{}{key: configured}, component); len(got) != 1 || got[0] != want {
+				t.Errorf("%s with %s = %q: got %q, want %q", component, key, configured, got, want)
+			}
+		}
+	}
+}
+
 func Test_BuildPVCAnnotations(t *testing.T) {
 	test := dorisv1.PersistentVolume{
 		Name:      "test",

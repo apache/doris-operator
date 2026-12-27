@@ -230,6 +230,7 @@ func (r *report) checkComponents(ctx context.Context, probes probeRunner, compon
 				return
 			}
 			r.addTemplate(component)
+			r.addClaims(component)
 			r.checkComponent(ctx, probes, component, opts.probe, preferAutomatic, oldOperator, contact)
 		})
 	}
