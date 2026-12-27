@@ -236,7 +236,13 @@ func TestVerifyOnlyCanUseConfirmedSourceAndKeepsExplicitFSGroup(t *testing.T) {
 	}
 }
 
-func TestRetainedClaimWithUnknownUIDNeedsVerifyOnly(t *testing.T) {
+// inspects reports whether the Pods check every file on their claims, and give
+// none of them to another user.
+func inspects(st *appsv1.StatefulSet) bool {
+	return inspectsClaims(st) && !hasInit(st, permissionRepairName) && oldToken(st) == ""
+}
+
+func TestRetainedClaimWithUnknownUIDIsNotRepaired(t *testing.T) {
 	ctx := context.Background()
 	owner, old, st, c, pods := migrationFixture(t, 1)
 	if err := c.Delete(ctx, pods[0]); err != nil {
@@ -245,9 +251,9 @@ func TestRetainedClaimWithUnknownUIDNeedsVerifyOnly(t *testing.T) {
 	if err := c.Delete(ctx, old); err != nil {
 		t.Fatal(err)
 	}
-	err := PrepareBackend(ctx, c, owner, st.DeepCopy(), BackendPolicy{}, nil)
-	if err == nil || !strings.Contains(err.Error(), "claim-0") {
-		t.Fatalf("retained PVC was mistaken for a fresh volume: %v", err)
+	recreated := st.DeepCopy()
+	if err := PrepareBackend(ctx, c, owner, recreated, BackendPolicy{}, nil); err != nil || !inspects(recreated) {
+		t.Fatalf("retained PVC was mistaken for a fresh volume: %v %+v", err, recreated.Spec.Template.Spec.InitContainers)
 	}
 	if err := PrepareBackend(ctx, c, owner, st, BackendPolicy{}, direction(0, 10001)); err != nil {
 		t.Fatal(err)
@@ -257,7 +263,7 @@ func TestRetainedClaimWithUnknownUIDNeedsVerifyOnly(t *testing.T) {
 	}
 }
 
-func TestMigrationRefusesReplacementClaim(t *testing.T) {
+func TestMigrationDoesNotRepairReplacementClaim(t *testing.T) {
 	ctx := context.Background()
 	owner, old, desired, c, _ := migrationFixture(t, 1)
 	target := desired.DeepCopy()
@@ -281,8 +287,11 @@ func TestMigrationRefusesReplacementClaim(t *testing.T) {
 	if err := c.Update(ctx, &claim); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}, nil); err == nil || !strings.Contains(err.Error(), "was replaced") {
-		t.Fatalf("did not reject a different PVC with the same name: %v", err)
+	if err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}, nil); err != nil {
+		t.Fatal(err)
+	}
+	if cm, state := lookupProgress(t, c, owner, old); len(state.Volumes) != 0 || strings.Contains(cm.Data[repairPlanKey], "claim") {
+		t.Fatalf("the migration changes a different PVC with the same name: %+v, plan %q", state.Volumes, cm.Data[repairPlanKey])
 	}
 }
 
@@ -311,14 +320,20 @@ func testProvisioningRetry(t *testing.T, request *dorisv1.VolumePermissionMigrat
 	if err := c.Create(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(ctx, c, owner, desired.DeepCopy(), BackendPolicy{}, request); err != nil {
-		t.Fatalf("retry blocked on a claim created for the reserved slot: %v", err)
+	retry := desired.DeepCopy()
+	if err := PrepareBackend(ctx, c, owner, retry, BackendPolicy{}, request); err != nil || inspects(retry) {
+		t.Fatalf("retry does not recognize a claim created for the reserved slot: %v", err)
 	}
 	claim.UID = "different-claim"
 	if err := c.Update(ctx, claim); err != nil {
 		t.Fatal(err)
 	}
-	if err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}, request); err == nil || !strings.Contains(err.Error(), "history") && !strings.Contains(err.Error(), "unverified identity") {
+	err := PrepareBackend(ctx, c, owner, desired, BackendPolicy{}, request)
+	if *request.Mode == migrationAuto {
+		if err != nil || !inspects(desired) {
+			t.Fatalf("the Pods do not check a replaced claim: %v", err)
+		}
+	} else if err == nil || !strings.Contains(err.Error(), "unverified identity") {
 		t.Fatalf("missing protection for a replaced claim before startup: %v", err)
 	}
 }

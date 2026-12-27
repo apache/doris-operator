@@ -31,7 +31,8 @@ import (
 )
 
 const (
-	// PVCExpansionOwner marks native templates created with in-place expansion support.
+	// PVCExpansionOwner marks the StatefulSets of the releases that expand volumes.
+	// It can hold the UID of an earlier cluster.
 	PVCExpansionOwner          = "doris.apache.org/pvc-expansion-owner"
 	PVCCreatedForCluster       = "doris.apache.org/pvc-created-for-cluster"
 	PVCFinalizerLegacy         = "selectdb.doris.com/pvc-finalizer"
@@ -113,7 +114,6 @@ func claimAnnotations(user map[string]string) Annotations {
 	delete(annotations, PVCManagerAnnotationLegacy)
 	delete(annotations, PVCManagerAnnotationApache)
 	delete(annotations, PVCCreatedForCluster)
-	delete(annotations, PVCExpansionOwner)
 	return annotations
 }
 

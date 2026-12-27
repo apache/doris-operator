@@ -22,12 +22,18 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"strings"
 
+	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -50,11 +56,11 @@ func IsScaleInHeld(err error) bool {
 }
 
 // PrepareFrontendScaleIn removes the observers from Doris that have no Pod
-// with the smaller replica count of desired. It returns a Block error if a
-// voting FE would stop. If the observers cannot be removed now, it keeps the
-// Pods of live in desired, so that the other changes can be applied, and
-// returns a ScaleInHeld error.
-func PrepareFrontendScaleIn(ctx context.Context, c client.Reader, live, desired *appv1.StatefulSet, connect func() (*mysql.DB, error)) error {
+// with the smaller replica count of desired, and deletes their claims. It
+// returns a Block error if a voting FE would stop. If the observers cannot be
+// removed now, it keeps the Pods of live in desired, so that the other changes
+// can be applied, and returns a ScaleInHeld error.
+func PrepareFrontendScaleIn(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, live, desired *appv1.StatefulSet, connect func() (*mysql.DB, error)) error {
 	current, target := ptr.Deref(live.Spec.Replicas, 1), ptr.Deref(desired.Spec.Replicas, 1)
 	if target >= current {
 		return nil
@@ -85,7 +91,7 @@ func PrepareFrontendScaleIn(ctx context.Context, c client.Reader, live, desired 
 	for n := target; n < current; n++ {
 		var pod corev1.Pod
 		key := client.ObjectKey{Namespace: live.Namespace, Name: fmt.Sprintf("%s-%d", live.Name, n)}
-		if err := client.IgnoreNotFound(c.Get(ctx, key, &pod)); err != nil {
+		if err := client.IgnoreNotFound(reader.Get(ctx, key, &pod)); err != nil {
 			return err
 		}
 		pod.Namespace, pod.Name = key.Namespace, key.Name
@@ -110,7 +116,70 @@ func PrepareFrontendScaleIn(ctx context.Context, c client.Reader, live, desired 
 		// The error of Doris can have several lines.
 		return hold("Doris did not remove an observer", errors.New(strings.Join(strings.Fields(err.Error()), " ")))
 	}
+	return deleteFrontendClaims(ctx, c, reader, owner, live, target, current)
+}
+
+// deleteFrontendClaims deletes the claims of the FEs from ordinal first up to
+// end, which have just left Doris. An FE that starts with the metadata of a
+// removed one exits. Only here is it certain that these FEs left: a cluster that
+// is created again with too few FEs has the same claims, and still needs them.
+// Kubernetes keeps a claim until its Pod has stopped.
+func deleteFrontendClaims(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, live *appv1.StatefulSet, first, end int32) error {
+	selector, err := metav1.LabelSelectorAsSelector(live.Spec.Selector)
+	if err != nil {
+		return err
+	}
+	for n := first; n < end; n++ {
+		for _, template := range live.Spec.VolumeClaimTemplates {
+			var pvc corev1.PersistentVolumeClaim
+			key := client.ObjectKey{Namespace: live.Namespace, Name: resource.BuildPVCName(live.Name, strconv.Itoa(int(n)), template.Name)}
+			if err := reader.Get(ctx, key, &pvc); client.IgnoreNotFound(err) != nil {
+				return err
+			} else if err != nil || pvc.DeletionTimestamp != nil {
+				continue
+			}
+			// The user created a claim that lacks the labels.
+			if !selector.Matches(labels.Set(pvc.Labels)) || !claimMatches(&pvc, owner, live) {
+				continue
+			}
+			if dcr, ok := owner.(*dorisv1.DorisCluster); ok && isSharedClaim(dcr, pvc.Name) {
+				continue
+			}
+			if err := c.Delete(ctx, &pvc, client.Preconditions{UID: &pvc.UID, ResourceVersion: &pvc.ResourceVersion}); client.IgnoreNotFound(err) != nil {
+				return fmt.Errorf("delete PVC %s of a removed FE: %w", key, err)
+			}
+			klog.Infof("deleted PVC %s of an FE that left Doris", key)
+		}
+	}
 	return nil
+}
+
+// WaitForFrontend returns the error of a component that waits for a ready FE. A
+// cluster that was deleted and created again with fewer FEs can wait forever,
+// because Doris still counts the voting FEs of the earlier cluster. The claims of
+// those FEs show how many there were.
+func WaitForFrontend(ctx context.Context, c client.Reader, statefulSet client.ObjectKey, wait error) error {
+	var live appv1.StatefulSet
+	var claims corev1.PersistentVolumeClaimList
+	// The hint is optional, so an error only leaves it out.
+	if c.Get(ctx, statefulSet, &live) == nil && live.Spec.Selector != nil &&
+		c.List(ctx, &claims, client.InNamespace(live.Namespace), client.MatchingLabels(live.Spec.Selector.MatchLabels)) == nil {
+		replicas := ptr.Deref(live.Spec.Replicas, 1)
+		before := replicas
+		for _, pvc := range claims.Items {
+			for _, template := range live.Spec.VolumeClaimTemplates {
+				ordinal, found := strings.CutPrefix(pvc.Name, resource.BuildPVCName(live.Name, "", template.Name))
+				if n, err := strconv.ParseInt(ordinal, 10, 32); found && err == nil && pvc.DeletionTimestamp == nil {
+					before = max(before, int32(n)+1)
+				}
+			}
+		}
+		if before > replicas {
+			wait = fmt.Errorf("%w. feSpec.replicas is %d, but PVCs of %d FEs exist. If this cluster had %d FEs before it was deleted and created again, "+
+				"FE starts only while more than half of its voting FEs run: set replicas to %d, and electionNumber to its earlier value", wait, replicas, before, before, before)
+		}
+	}
+	return condition.Wait(condition.ReasonWaitFEAvailable, wait)
 }
 
 // FrontendInPod reports whether a host in SHOW FRONTENDS names a Pod: by its

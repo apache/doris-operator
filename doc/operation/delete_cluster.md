@@ -46,6 +46,20 @@ Existing Pods keep their previous grace period until replaced.
 Do not force-delete the Pods (`--grace-period=0 --force`) to save time.
 While the StatefulSet exists, it recreates them at once, and a forced stop skips the graceful shutdown.
 
+## The PVCs stay
+
+Deleting a cluster does not delete its PersistentVolumeClaims. A new cluster with the same name in this namespace uses them again, see
+[Create a cluster again on its PVCs](persistent_volume.md#create-a-cluster-again-on-its-pvcs). To start with an empty cluster instead, delete them when the Pods are gone:
+
+```shell
+kubectl -n {namespace} get pvc
+kubectl -n {namespace} delete pvc -l 'app.doris.ownerreference/name in ({name}-fe,{name}-be,{name}-cn,{name}-broker)'
+# for a storage-compute decoupled cluster
+kubectl -n {namespace} delete pvc -l app.doris.disaggregated.cluster={name}
+```
+
+This deletes the data for good, unless the reclaim policy of the volumes is `Retain`.
+
 ## Delete only the cluster resource
 
 With `--cascade=orphan`, kubectl deletes the cluster resource and keeps everything that runs:

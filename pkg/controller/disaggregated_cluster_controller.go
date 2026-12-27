@@ -119,6 +119,7 @@ func (dc *DisaggregatedClusterReconciler) SetupWithManager(mgr ctrl.Manager) err
 	builder = dc.elasticity.Watch(builder, true)
 	builder = dc.watchPodBuilder(builder)
 	builder = dc.watchFDBConfigMapBuilder(builder)
+	builder = watchClaimDeletion(builder, disaggregatedClusterOfClaim)
 	return builder.Complete(dc)
 }
 

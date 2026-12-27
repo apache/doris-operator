@@ -37,6 +37,7 @@ somebody edited the objects by hand, the Operator corrects it at once:
 | The ports are from a copy of `fe.conf` or `be.conf` that [Doris does not read](persistent_volume.md#several-copies-of-a-configuration-file) | Uses the ports of the right copy. This replaces each Pod once. | |
 | The ports, the file cache directory or the path of `krb5.conf` are the default ones, because the earlier release [could not read a line](persistent_volume.md#lines-that-the-operator-cannot-read) of the configuration file | Uses the values from the file. This replaces each Pod once. | |
 | The StatefulSets and Services have lost their owner, for example in a restored backup | Manages them again. The Pods stay. | `OwnerRestored` |
+| PVCs with `provisioner: operator` are left of a compute group that was removed | Deletes them. They hold the file cache and the logs of the group. | |
 | The earlier release has not applied a change of the resource yet | Applies the change | |
 
 Before the upgrade, compare the StatefulSets of each cluster with its resource:
@@ -59,6 +60,9 @@ Before the upgrade, compare the StatefulSets of each cluster with its resource:
   cluster resource, but not the claims, the Operator does not update this component
   until you have [restored the settings](persistent_volume.md#volumes-that-differ-from-the-cluster-resource).
   Preflight finds these components as well.
+- If a PVC has the status `Terminating`, it was deleted while its Pod runs, and the
+  data on it are lost when this Pod stops. The Operator does not update this component
+  until you have [replaced the volume](persistent_volume.md#replace-the-volume-of-a-pod).
 
 ### Nodes that were added by hand
 

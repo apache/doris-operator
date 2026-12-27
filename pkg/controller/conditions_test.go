@@ -510,6 +510,45 @@ func TestMigrationConditionVerifiedAttempt(t *testing.T) {
 	}
 }
 
+// A Pod can fail to use its claims without a migration. The condition names it,
+// but stays False, so that the other components can still scale.
+func TestMigrationConditionNamesAPodWithoutAMigration(t *testing.T) {
+	ctx := context.Background()
+	dcr := availableDorisCluster()
+	dcr.Spec.BeSpec = &dorisv1.BeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: ptr.To(int32(1))}}
+	check := corev1.PodSpec{InitContainers: []corev1.Container{{Name: "check-volume-permissions"}},
+		SecurityContext: &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(1000)), RunAsGroup: ptr.To(int64(2000))}}
+	st := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: "test", UID: "be-uid",
+		OwnerReferences: []metav1.OwnerReference{{Name: dcr.Name, UID: dcr.UID}}},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{Spec: check}}}
+	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-be-0", Namespace: "test",
+		OwnerReferences: []metav1.OwnerReference{{Name: st.Name, UID: st.UID, Controller: ptr.To(true)}}}, Spec: check,
+		Status: corev1.PodStatus{InitContainerStatuses: []corev1.ContainerStatus{{Name: "check-volume-permissions",
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}}}}}
+	// The FE finished a migration, which its template still has.
+	fe := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "test", UID: "fe-uid",
+		OwnerReferences: []metav1.OwnerReference{{Name: dcr.Name, UID: dcr.UID}}},
+		Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+			Annotations: map[string]string{migrationTokenAnnotation: "attempt"}}}}}
+	sum := sha256.Sum256([]byte(fe.Name))
+	cm := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("doris-volume-migration-%x", sum[:12]), Namespace: "test",
+		OwnerReferences: []metav1.OwnerReference{{APIVersion: "doris.selectdb.com/v1", Kind: "DorisCluster", Name: dcr.Name, UID: dcr.UID, Controller: ptr.To(true)}}},
+		Data: map[string]string{"progress.json": `{"attempt":{"id":"attempt"},"volumes":{"meta-test-fe-0/0/meta":{"uid":"pvc-0","claim":"meta-test-fe-0","ordinal":0,"volume":"meta","attempt":"attempt","phase":"Verified"}}}`}}
+	recorder := record.NewFakeRecorder(10)
+	c := fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(dcr, st, pod, fe, cm).Build()
+	h := &heldStates{}
+	for range 2 {
+		got := h.migrationCondition(ctx, c, recorder, dcr, nil, dorisClusterMigrationTargets(dcr))
+		want := "spec.feSpec: 1 of 1 PVCs verified; spec.beSpec: Doris cannot use a PVC; Pod test-be-0 init container check-volume-permissions is waiting (CrashLoopBackOff): 1000:2000 cannot use some files on the PVCs"
+		if got == nil || got.Status != metav1.ConditionFalse || got.Reason != condition.ReasonMigrationPodWaiting || !strings.HasPrefix(got.Message, want) {
+			t.Fatalf("condition=%+v", got)
+		}
+	}
+	if events := drainEvents(recorder); len(events) != 1 || !strings.HasPrefix(events[0], "Warning "+migrationWaitingEvent+" spec.beSpec: Doris cannot use a PVC; Pod test-be-0") {
+		t.Fatalf("events=%q", events)
+	}
+}
+
 func TestComponentResultsSplitComputeGroups(t *testing.T) {
 	one := &sc.ComponentError{Label: "spec.computeGroups[cg1]", Err: errors.New("denied")}
 	two := &sc.ComponentError{Label: "spec.computeGroups[cg2]", Err: errors.New("failed")}

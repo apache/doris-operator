@@ -48,11 +48,6 @@ func (fc *Controller) ClearResources(ctx context.Context, cluster *v1.DorisClust
 		return true, nil
 	}
 
-	if err := fc.RecycleResources(ctx, cluster, v1.Component_FE); err != nil {
-		klog.Errorf("fe ClearResources recycle pvc resource for reconciling namespace %s name %s!", cluster.Namespace, cluster.Name)
-		return false, err
-	}
-
 	if cluster.DeletionTimestamp.IsZero() {
 		return true, nil
 	}

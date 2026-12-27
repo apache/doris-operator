@@ -101,7 +101,8 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 		if len(conflicts) != 0 {
 			return condition.Block(condition.ReasonInvalidConfiguration, conflicts.First())
 		}
-		return condition.Wait(condition.ReasonWaitFEAvailable, fmt.Errorf("waiting for a ready FE endpoint before checking compute groups"))
+		return sc.WaitForFrontend(ctx, dcgs.K8sclient, client.ObjectKey{Namespace: ddc.Namespace, Name: ddc.GetFEStatefulsetName()},
+			fmt.Errorf("waiting for a ready FE endpoint before checking compute groups"))
 	}
 
 	// validating compute group information.
@@ -751,10 +752,10 @@ func (dcgs *DisaggregatedComputeGroupsController) findUnusedStssAndUniqueIds(sts
 }
 
 // clearRemovedGroupClaims deletes the Operator-provisioned claims of compute
-// groups that are no longer in the spec. Only claims that this Operator
-// created for this cluster qualify. They are deleted after the group's
-// StatefulSet is gone and no Pod references them. Native StatefulSet claims
-// keep the Kubernetes retention behavior.
+// groups that are no longer in the spec, as ClearStatefulsetUnusedPVCs does for
+// removed Pods of a group. They are deleted after the group's StatefulSet is
+// gone and no Pod references them. Native StatefulSet claims keep the
+// Kubernetes retention behavior.
 func (dcgs *DisaggregatedComputeGroupsController) clearRemovedGroupClaims(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) error {
 	if !ddc.DeletionTimestamp.IsZero() || ddc.UID == "" {
 		return nil
@@ -783,8 +784,7 @@ func (dcgs *DisaggregatedComputeGroupsController) clearRemovedGroupClaims(ctx co
 		pvc := &claims.Items[i]
 		uniqueId := pvc.Labels[dv1.DorisDisaggregatedComputeGroupUniqueId]
 		if uniqueId == "" || inSpec[uniqueId] ||
-			pvc.Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator) ||
-			pvc.Annotations[resource.PVCCreatedForCluster] != string(latest.UID) {
+			pvc.Annotations[resource.PVCManagerAnnotationApache] != string(dv1.PVCProvisionerOperator) {
 			continue
 		}
 		var sts appv1.StatefulSet

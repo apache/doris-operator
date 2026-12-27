@@ -54,7 +54,8 @@ func completeIdentityProbe(t *testing.T, c client.Client, image, user string) {
 // When a non-root migration was planned but its StatefulSet revision was never
 // applied (for example, the Workload Group helper failed admission), restoring
 // the original CR must cancel the attempt, as it does for components with a
-// recorded identity. A remaining attempt would block every later migration.
+// recorded identity. A remaining attempt would keep the protection of the PVCs.
+// The old revision can replace a Pod in the meantime.
 func TestRestoringLegacyComponentCancelsUnstartedMigration(t *testing.T) {
 	for _, replaced := range []bool{false, true} {
 		t.Run(fmt.Sprintf("old Pod replaced=%v", replaced), func(t *testing.T) {
@@ -126,12 +127,6 @@ func TestRestoringLegacyComponentCancelsUnstartedMigration(t *testing.T) {
 				t.Fatal("the restored template has migration state")
 			}
 			_, state = lookupProgress(t, c, owner, old)
-			if replaced {
-				if state.Attempt == nil || state.Attempt.ID != attempt {
-					t.Fatalf("an attempt whose old Pod was replaced must wait for an explicit reverse declaration: %+v", state)
-				}
-				return
-			}
 			if state.Attempt != nil || state.Retired != attempt || state.Canceled == nil || state.Canceled.ID != attempt {
 				t.Fatalf("restoring the original CR did not cancel the unstarted attempt: %+v", state)
 			}

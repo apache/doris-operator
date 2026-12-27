@@ -23,6 +23,8 @@ import (
 	"fmt"
 	"slices"
 
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -72,7 +74,7 @@ func protectRepairClaims(ctx context.Context, c client.Client, cm *corev1.Config
 					return err
 				}
 				if !released {
-					return fmt.Errorf("PVC %s is still protected by a previous repair", r.Claim)
+					return condition.Wait("WaitPVCProtection", fmt.Errorf("waiting for the end of the previous repair that protects PVC %s", r.Claim))
 				}
 			}
 		}
@@ -95,15 +97,14 @@ func HasMigrationProtection(pvc *corev1.PersistentVolumeClaim) bool {
 
 // releaseEndedProtection removes the protection from the claims of a
 // workload that no repair can use any more. state must be the state that the
-// ledger holds, and replaced the attempt that it replaced in this reconcile,
-// if any. A claim is released when the ledger verified it in the current
-// attempt, or when the attempt that protects it was retired, canceled or
-// replaced. The saved repair plan lists neither, and a Pod that starts its
-// repair init later reads that plan and repairs nothing. The protection stays
-// while such an init is running, and while the ledger does not know the
-// attempt, as when the ledger is read from a stale cache. The release is best
-// effort: a later reconcile, or the deletion of the PVC, releases what is left.
-func releaseEndedProtection(ctx context.Context, c client.Client, configMap string, state volumeMigration, replaced string, inventory migrationInventory) {
+// ledger holds. A claim is released when the ledger verified it in the current
+// attempt, or when the attempt that protects it was retired or canceled. The
+// saved repair plan lists neither, and a Pod that starts its repair init later
+// reads that plan and repairs nothing. The protection stays while such an init
+// is running, and while the ledger does not know the attempt, as when the
+// ledger is read from a stale cache. The release is best effort: a later
+// reconcile, or the deletion of the PVC, releases what is left.
+func releaseEndedProtection(ctx context.Context, c client.Client, configMap string, state volumeMigration, inventory migrationInventory) {
 	released := make(map[string]bool)
 	for _, a := range inventory.claims {
 		raw, annotated := a.claim.Annotations[migrationProtection]
@@ -123,7 +124,7 @@ func releaseEndedProtection(ctx context.Context, c client.Client, configMap stri
 			continue
 		}
 		verified := current && lock.Token == state.Attempt.ID && r.Phase == "Verified"
-		if !verified && (lock.Token == "" || (lock.Token != state.Retired && lock.Token != replaced)) {
+		if !verified && !state.ended(lock.Token) {
 			continue
 		}
 		if a.pod != nil && a.pod.Annotations[migrationAnnotation] == lock.Token && slices.ContainsFunc(a.pod.Status.InitContainerStatuses,
@@ -143,12 +144,15 @@ func releaseEndedProtection(ctx context.Context, c client.Client, configMap stri
 
 // ReleaseMigrationProtection uses a fresh API reader. A claim selected for
 // repair cannot disappear while a template or issued Pod can still repair it.
+// If the ledger knows the attempt, its repair plan decides that: the migration
+// takes a claim that is being deleted out of the plan.
 func ReleaseMigrationProtection(ctx context.Context, c client.Client, reader client.Reader, pvc *corev1.PersistentVolumeClaim) (bool, error) {
 	var lock protectedClaim
 	if err := json.Unmarshal([]byte(pvc.Annotations[migrationProtection]), &lock); err != nil ||
 		lock.UID != pvc.UID || lock.Token == "" || lock.ConfigMap == "" || lock.StatefulSet == "" {
 		return false, fmt.Errorf("invalid volume migration protection on PVC %s", pvc.Name)
 	}
+	known := false
 	var cm corev1.ConfigMap
 	if err := reader.Get(ctx, client.ObjectKey{Namespace: pvc.Namespace, Name: lock.ConfigMap}, &cm); client.IgnoreNotFound(err) != nil {
 		return false, err
@@ -163,27 +167,27 @@ func ReleaseMigrationProtection(ctx context.Context, c client.Client, reader cli
 					return false, nil
 				}
 			}
+			known = true
+		}
+		known = known || state.ended(lock.Token)
+	}
+	if !known {
+		var st appsv1.StatefulSet
+		if err := reader.Get(ctx, client.ObjectKey{Namespace: pvc.Namespace, Name: lock.StatefulSet}, &st); client.IgnoreNotFound(err) != nil {
+			return false, err
+		} else if err == nil {
+			first, count := statefulOrdinals(&st)
+			if oldToken(&st) == lock.Token && lock.Ordinal >= first && lock.Ordinal-first < count {
+				return false, nil
+			}
 		}
 	}
-	var st appsv1.StatefulSet
-	if err := reader.Get(ctx, client.ObjectKey{Namespace: pvc.Namespace, Name: lock.StatefulSet}, &st); client.IgnoreNotFound(err) != nil {
+	users, err := k8s.ClaimUsers(ctx, reader, pvc, true)
+	if err != nil {
 		return false, err
-	} else if err == nil {
-		first, count := statefulOrdinals(&st)
-		if oldToken(&st) == lock.Token && lock.Ordinal >= first && lock.Ordinal-first < count {
-			return false, nil
-		}
 	}
-	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(pvc.Namespace)); err != nil {
-		return false, err
-	}
-	for _, pod := range pods.Items {
-		if pod.Annotations[migrationAnnotation] == lock.Token && slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool {
-			return v.PersistentVolumeClaim != nil && v.PersistentVolumeClaim.ClaimName == pvc.Name
-		}) {
-			return false, nil
-		}
+	if slices.ContainsFunc(users, func(pod corev1.Pod) bool { return pod.Annotations[migrationAnnotation] == lock.Token }) {
+		return false, nil
 	}
 	before := pvc.DeepCopy()
 	controllerutil.RemoveFinalizer(pvc, migrationProtection)

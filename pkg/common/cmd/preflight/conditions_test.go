@@ -71,13 +71,14 @@ spec:
 		t.Fatalf("got:\n%s\nwant:\n%s", output.String(), want)
 	}
 
-	manifest.object.Object["status"] = map[string]interface{}{"conditions": []interface{}{
-		map[string]interface{}{"type": "Reconciled", "status": "True", "reason": "Reconciled"},
-		map[string]interface{}{"type": "VolumePermissionMigration", "status": "False", "reason": "Idle"},
-	}}
-	var healthy report
-	healthy.addClusterConditions(manifest.object)
-	if len(healthy) != 0 {
-		t.Fatalf("reported a healthy cluster: %+v", healthy)
+	for reason, reported := range map[string]int{"Idle": 0, "Verified": 0, "PodWaiting": 1} {
+		manifest.object.Object["status"] = map[string]interface{}{"conditions": []interface{}{
+			map[string]interface{}{"type": "Reconciled", "status": "True", "reason": "Reconciled"},
+			map[string]interface{}{"type": "VolumePermissionMigration", "status": "False", "reason": reason},
+		}}
+		var got report
+		if got.addClusterConditions(manifest.object); len(got) != reported {
+			t.Fatalf("no migration, %s: %+v", reason, got)
+		}
 	}
 }

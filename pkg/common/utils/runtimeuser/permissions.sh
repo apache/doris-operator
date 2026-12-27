@@ -60,6 +60,7 @@ case "$mode" in
   uid=$1; gid=$2; expected=$3; plan=$4; shift 4
   ordinal=${DORIS_MIGRATION_POD##*-}
   [[ "$ordinal" =~ ^[0-9]+$ ]] || { echo "Missing StatefulSet Pod ordinal" >&2; exit 1; }
+  planned=" "
   exec 3<"$plan"
   read -r attempt <&3
   [[ "$attempt" == "$expected" ]] || { echo "PVC repair plan changed before initialization" >&2; exit 1; }
@@ -71,10 +72,20 @@ case "$mode" in
     [[ "${!i}" == "$volume" ]] || continue
     next=$((i + 1))
     repair_volume "${!next}"
+    planned+="$volume "
     found=true
     break
    done
    [[ "$found" == true ]] || { echo "Planned PVC volume is missing: $volume" >&2; exit 1; }
+  done
+  # The plan does not list a new volume. Its directory belongs to root on some
+  # storage. If this change fails, the permission check says so.
+  for ((i = 1; i <= $#; i += 2)); do
+   next=$((i + 1))
+   if [[ "$planned" != *" ${!i} "* && -z "$(find -P "${!next}" -mindepth 1 -maxdepth 1 ! -name lost+found -print -quit)" ]]; then
+    echo "Preparing the empty volume ${!next} ($uid:$gid)"
+    chown "$uid:$gid" -- "${!next}" || true
+   fi
   done
   ;;
  verify|verify-deep)
@@ -97,12 +108,27 @@ case "$mode" in
     exit 1
    fi
    if [[ "$mode" == verify-deep ]]; then
-    bad=$(find -P "$dir" -xdev \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) \
+    # Doris does not use lost+found, which a new file system gives to root.
+    bad=$(find -P "$dir" -xdev -path "$dir/lost+found" -prune -o \
+     \( -type d \( ! -readable -o ! -writable -o ! -executable \) -o -type f ! -readable \) \
      -printf '%p (owner %U:%G, mode %m, modified %TY-%Tm-%Td %TH:%TM)' -quit)
     if [[ -n "$bad" ]]; then
      echo "$(id) cannot use $bad on $dir. Files written after the volume was prepared, for example by the previous Pod, are a common cause. $retry" >&2
      exit 1
     fi
+   else
+    # The volume directory can be open to every user, but the directories that
+    # FE (bdb and image) or BE (data and meta) made in it can belong to another.
+    for pair in "bdb image" "data meta"; do
+     read -r one two <<< "$pair"
+     [[ -d "$dir/$one" && -d "$dir/$two" ]] || continue
+     for entry in "$dir/$one" "$dir/$two"; do
+      if [[ ! -r "$entry" || ! -w "$entry" || ! -x "$entry" ]]; then
+       echo "$(id) cannot use $entry ($(stat -c 'owner %u:%g, mode %a' -- "$entry")). $retry" >&2
+       exit 1
+      fi
+     done
+    done
    fi
    probe=$(mktemp -d "$dir/.doris-permission-check.XXXXXXXX")
    touch "$probe/a"

@@ -465,7 +465,10 @@ type PersistentVolume struct {
 	//It only takes effect in the first configuration and cannot be added or modified later.
 	Annotations map[string]string `json:"annotations,omitempty"`
 
-	//defines pvc provisioner
+	// PVCProvisioner selects who creates the PVCs: the StatefulSet by default, or
+	// the Operator with the value Operator. Deleting the cluster keeps the PVCs in
+	// both cases. The Operator deletes the PVCs of an FE that it removed from Doris.
+	// Those of other components stay after a scale-in.
 	PVCProvisioner PVCProvisioner `json:"provisioner,omitempty"`
 }
 
@@ -592,7 +595,7 @@ type DorisClusterStatus struct {
 	// naming the component, when a configuration, an admission policy or a
 	// pending step stops the Operator from applying the desired state.
 	// VolumePermissionMigration is True while a PVC permission migration is in
-	// progress, and names a Pod of the migration that cannot start.
+	// progress, and names a Pod that cannot start or cannot use its PVCs.
 	// +optional
 	// +listType=map
 	// +listMapKey=type

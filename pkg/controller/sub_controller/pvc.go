@@ -35,7 +35,6 @@ import (
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -162,6 +161,12 @@ func (p *claimPlan) plan(ctx context.Context, c client.Reader) error {
 	if len(p.selector) == 0 {
 		return p.report.invalid("cannot resolve the PVC selector for StatefulSet %s", desired.Name)
 	}
+	if p.live == nil {
+		// Do not write this in the claim templates, which cannot change later. After
+		// a rollback, release 26.0.1 compares those of a compute group with the
+		// cluster, and applies no change to the group if they differ.
+		metav1.SetMetaDataAnnotation(&desired.ObjectMeta, resource.PVCExpansionOwner, string(p.owner.GetUID()))
+	}
 	var list core.PersistentVolumeClaimList
 	if err := c.List(ctx, &list, client.InNamespace(desired.Namespace), client.MatchingLabels(p.selector)); err != nil {
 		return err
@@ -202,21 +207,17 @@ func (p *claimPlan) planVolume(ctx context.Context, t *core.PersistentVolumeClai
 	original := p.originals[t.Name]
 	managed := t.Annotations[p.manager] == "operator"
 	target := t.Spec.Resources.Requests[core.ResourceStorage]
-	uid := string(p.owner.GetUID())
 	growth := false
-	allowed := managed || p.owner.GetAnnotations()[allowExpansion] == "true"
+	// Release 26.0.1 ignored a new size. For its StatefulSets, the user confirms
+	// that a size in the cluster spec is no forgotten edit.
+	allowed := managed || p.live == nil || p.live.Annotations[resource.PVCExpansionOwner] != "" || p.owner.GetAnnotations()[allowExpansion] == "true"
 	// Kubernetes creates claims from the template of the StatefulSet. The
 	// Operator creates those that need other settings or another size.
 	create := managed || p.changed[t.Name]
-	if original == nil {
-		if !managed && uid != "" {
-			metav1.SetMetaDataAnnotation(&t.ObjectMeta, resource.PVCExpansionOwner, uid)
-		}
-	} else {
+	if original != nil {
 		base := original.Spec.Resources.Requests[core.ResourceStorage]
 		growth = target.Cmp(base) > 0
 		create = create || target.Cmp(base) != 0
-		allowed = allowed || (uid != "" && original.Annotations[resource.PVCExpansionOwner] == uid)
 	}
 	for n := int32(0); n < p.replicas; n++ {
 		name := resource.BuildPVCName(p.desired.Name, strconv.Itoa(int(n)), t.Name)
@@ -245,9 +246,7 @@ func (p *claimPlan) planVolume(ctx context.Context, t *core.PersistentVolumeClai
 			next.Name, next.Namespace, next.Labels = name, p.desired.Namespace, maps.Clone(p.selector)
 			if managed {
 				next.Finalizers = []string{p.finalizer}
-				metav1.SetMetaDataAnnotation(&next.ObjectMeta, resource.PVCCreatedForCluster, uid)
-			} else {
-				metav1.SetMetaDataAnnotation(&next.ObjectMeta, resource.PVCExpansionOwner, uid)
+				metav1.SetMetaDataAnnotation(&next.ObjectMeta, resource.PVCCreatedForCluster, string(p.owner.GetUID()))
 			}
 			p.creates = append(p.creates, next)
 			if growth {
@@ -260,11 +259,11 @@ func (p *claimPlan) planVolume(ctx context.Context, t *core.PersistentVolumeClai
 		}
 		if pvc.DeletionTimestamp != nil {
 			if managed && p.finish != nil {
-				if err := p.finish(ctx, pvc); err != nil {
+				if err := p.finish(ctx, pvc); err != nil && !errors.Is(err, ErrPVCInUse) {
 					return err
 				}
 			}
-			return condition.Wait("WaitPVCDeletion", fmt.Errorf("waiting for deletion of PVC %s/%s", pvc.Namespace, name))
+			return k8s.WaitClaimDeletion(ctx, p.reader, pvc, p.live, n)
 		}
 		if pvc.Status.Phase == core.ClaimLost {
 			return p.report.blocked("PVC %s has lost its volume", name)
@@ -275,7 +274,7 @@ func (p *claimPlan) planVolume(ctx context.Context, t *core.PersistentVolumeClai
 			continue
 		}
 		if current.Cmp(target) < 0 {
-			if current.Sign() <= 0 || (!managed && !growth) {
+			if current.Sign() <= 0 || !allowed {
 				return p.report.blocked("PVC %s requests %s, below the configured %s. Verify that it belongs to this cluster and enlarge it, or set the size of volume %s in the cluster spec to the size of its claims", name, current.String(), target.String(), t.Name)
 			}
 			if t.Spec.StorageClassName != nil && !ptr.Equal(t.Spec.StorageClassName, pvc.Spec.StorageClassName) {
@@ -330,15 +329,12 @@ func (p *claimPlan) noteRetained(t *core.PersistentVolumeClaim) {
 	p.report.deferred = append(p.report.deferred, names...)
 }
 
-// Older StatefulSet claims lack a cluster UID. Require the current workload's
-// Pod to reference such a claim before modifying storage. Labels alone can
-// survive deleting and recreating a cluster under the same name.
+// A claim can be left from an earlier cluster with the same name. Its storage
+// changes only when this cluster uses it: with a StatefulSet, and for a claim
+// that Kubernetes created, with the Pod that mounts it.
 func (p *claimPlan) verifyResizeOwner(ctx context.Context, pvc *core.PersistentVolumeClaim, ordinal int32, managed bool) (bool, error) {
-	if markedForCluster(pvc, p.owner.GetUID()) {
-		return true, nil
-	}
 	if p.live == nil {
-		return false, p.report.blocked("cannot verify PVC %s without an existing StatefulSet", pvc.Name)
+		return false, nil
 	}
 	if managed && pvc.Annotations[p.manager] == "operator" {
 		return true, nil
@@ -405,12 +401,11 @@ func (p *claimPlan) apply(ctx context.Context, c client.Client, rec record.Event
 	return nil
 }
 
+// claimMatches reports whether a claim with the name of a Pod of the cluster
+// belongs to it, which is so unless another object owns the claim. The UID in the
+// annotations does not count: claims stay when their cluster is deleted, and the
+// next cluster with the same name uses them.
 func claimMatches(pvc *core.PersistentVolumeClaim, owner client.Object, live *apps.StatefulSet) bool {
-	for _, key := range []string{resource.PVCCreatedForCluster, resource.PVCExpansionOwner} {
-		if uid := pvc.Annotations[key]; uid != "" && uid != string(owner.GetUID()) {
-			return false
-		}
-	}
 	for _, ref := range pvc.OwnerReferences {
 		if ref.UID == owner.GetUID() || (live != nil && ref.UID == live.UID) {
 			continue
@@ -429,8 +424,4 @@ func isSharedClaim(dcr *v1.DorisCluster, name string) bool {
 		}
 	}
 	return false
-}
-
-func markedForCluster(pvc *core.PersistentVolumeClaim, uid types.UID) bool {
-	return uid != "" && (pvc.Annotations[resource.PVCCreatedForCluster] == string(uid) || pvc.Annotations[resource.PVCExpansionOwner] == string(uid))
 }

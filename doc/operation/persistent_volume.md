@@ -690,7 +690,7 @@ kubectl patch doriscluster warehouse --type=json -p='[
 ]'
 ```
 
-New StatefulSet templates and Operator-provisioned volumes support this directly. For a native StatefulSet template created before this feature, review **all** outstanding volume requests on the cluster. Older Operators may have ignored size edits. To authorize those and subsequent increases, keep this annotation on the cluster resource. For a DorisDisaggregatedCluster, replace `doriscluster` with `dorisdisaggregatedcluster` and use the appropriate resource name.
+Volumes that the Operator provisions support this directly, and so do the volumes of a StatefulSet that a release after 26.0.1 created. Releases up to 26.0.1 ignored a new size of the other volumes. If the StatefulSet is from such a release, review **all** outstanding volume requests on the cluster. To authorize those and subsequent increases, keep this annotation on the cluster resource. For a DorisDisaggregatedCluster, replace `doriscluster` with `dorisdisaggregatedcluster` and use the appropriate resource name.
 
 ```sh
 kubectl annotate doriscluster warehouse doris.apache.org/allow-volume-expansion=true
@@ -700,9 +700,7 @@ A larger existing request is never reduced. If you enlarged the claims of all me
 
 A retained claim of a member that is absent keeps its size until the member returns; the Operator then expands it in place. `Expanded` lists such claims in its message, so that their size is not mistaken for the target.
 
-When a retained native claim has no cluster marker, the StatefulSet can restore the missing Pod at its existing capacity. The Operator checks the Pod's claim reference before expanding it. Integrated FE scale-in leaves unmarked, shared, referenced or noncontiguous claims in place. Review retained claims before manually reclaiming storage.
-
-The Operator verifies the workload and individual claims. When a legacy native claim has no cluster identity marker, its current StatefulSet Pod must reference it. Shared claims are excluded. Avoid editing a PV directly or changing the provisioner to trigger expansion.
+The Operator verifies the workload and individual claims. It enlarges a claim that a StatefulSet created only while a Pod of this StatefulSet references it. Shared claims are excluded, and so are claims that belong to another object. Avoid editing a PV directly or changing the provisioner to trigger expansion.
 
 The StatefulSet's immutable claim templates retain the original size. The Operator updates each PVC in place and prepares claims for new replicas at the requested size before scaling out. It does not delete Pods to force a remount. Successful requests cannot be rolled back if another request later fails. Correct the underlying problem and the Operator will retry the outstanding work.
 
@@ -722,7 +720,52 @@ Check the condition's observed generation against the current resource generatio
 | ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
 | Expanded | The claims of the current members reached their targets with no pending resize conditions. Retained claims of absent members are listed and grow when their member returns. |
 
-When you remove a compute group from a DorisDisaggregatedCluster, the Operator deletes the claims it provisioned for that group (`provisioner: operator`) after the group's StatefulSet is gone and no Pod references them. Claims from native StatefulSet templates keep the Kubernetes retention behavior.
+## When a PVC is deleted, and when it stays
+
+| What you do | PVCs |
+|---|---|
+| Delete the cluster | Stay |
+| Reduce `replicas` of FE | The Operator deletes the PVCs of an FE as soon as it has removed this FE from Doris |
+| Reduce `replicas` of BE, CN or Broker in a DorisCluster | Stay |
+| Reduce `replicas` of a compute group | The Operator deletes the PVCs that it provisioned (`provisioner: operator`) after their Pods are gone, except a PVC that keeps the [runtime configuration](runtime_config_persistence.md). The others stay. |
+| Remove a compute group | The Operator deletes the PVCs that it provisioned after the Pods of the group are gone. The others stay. |
+| Remove `feSpec`, `beSpec`, `cnSpec` or `brokerSpec` | Stay |
+
+This lists the PVCs of one component with the Pod that uses each of them:
+
+```sh
+kubectl -n <namespace> describe pvc -l app.doris.ownerreference/name=<cluster>-be | grep -E '^(Name|Used By):'
+```
+
+For a DorisDisaggregatedCluster, `-l app.doris.disaggregated.cluster=<cluster>` lists those of all components. A PVC with `<none>` still holds its volume and costs storage. Delete it when you are sure that you do not need its data: a BE that returns with its PVC also returns with its data.
+
+### Create a cluster again on its PVCs
+
+A cluster uses the PVCs of an earlier one with the same name in the same namespace, if its volumes also have the same names. Apply the same definition:
+
+- **Number of FEs.** Keep `replicas` and `electionNumber` of `feSpec`. FE starts only while more than half of the voting FEs in its metadata run. With too few FEs, Doris does not start, and nothing is deleted. The `Reconciled` condition then says for how many FEs there are PVCs. Set both numbers back, and the cluster starts with its data.
+- **Size.** A larger size in the definition also enlarges the existing PVCs. This needs no annotation.
+- **Image.** An image with another user can meet files that this user cannot use. See [PVCs from an earlier cluster or a scale-in](../non-root-runtime.md#pvcs-from-an-earlier-cluster-or-a-scale-in).
+
+### Replace the volume of a Pod
+
+To give a Pod a new, empty volume, for example after a disk failure, delete the PVC and then the Pod. Check in Doris first that other replicas hold the data. For an FE, check that another FE is the master.
+
+If you delete only the PVC, Kubernetes keeps it, and the Pod runs on. **As soon as this Pod stops for any reason, the data on the volume are lost.** The `Reconciled` condition is then `False` with the reason `PVCDeleted`, and the Operator makes no other change to this component until you have deleted the Pod. Releases up to 26.0.1 did not report this. A deleted PVC shows the status `Terminating` in `kubectl get pvc`.
+
+A deleted PVC cannot be restored, but its volume can be kept. Set the reclaim policy before the Pod stops:
+
+```sh
+kubectl -n <namespace> get pvc <pvc> -o jsonpath='{.spec.volumeName}'
+kubectl patch pv <volume> -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}'
+kubectl -n <namespace> delete pod <pod>
+```
+
+The Pod starts again with a new volume, and the old one stays as `Released`. To read its data, remove its `spec.claimRef` and create a PVC of another name with `spec.volumeName`:
+
+```sh
+kubectl patch pv <volume> --type=json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+```
 
 ## Share a directory of JDBC drivers
 

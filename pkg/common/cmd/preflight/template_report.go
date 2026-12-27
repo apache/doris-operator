@@ -37,17 +37,18 @@ import (
 )
 
 // addClusterConditions repeats what the Operator reports in the status of
-// the existing cluster: a component that waits or is blocked, and a PVC
-// permission migration in progress. The Operator writes these messages
-// without manifest values.
+// the existing cluster: a component that waits or is blocked, a PVC permission
+// migration in progress, and a Pod that cannot use its PVCs. The Operator writes
+// these messages without manifest values.
 func (r *report) addClusterConditions(cluster *unstructured.Unstructured) {
 	conditions, _, _ := unstructured.NestedSlice(cluster.Object, "status", "conditions")
 	for _, raw := range conditions {
 		c, _ := raw.(map[string]interface{})
 		kind, _ := c["type"].(string)
 		status, _ := c["status"].(string)
-		if (kind == condition.Reconciled && status == "False") || (kind == condition.VolumePermissionMigration && status == "True") {
-			reason, _ := c["reason"].(string)
+		reason, _ := c["reason"].(string)
+		if (kind == condition.Reconciled && status == "False") ||
+			(kind == condition.VolumePermissionMigration && (status == "True" || reason == condition.ReasonMigrationPodWaiting)) {
 			message, _ := c["message"].(string)
 			r.add(advice, "cluster status", "the Operator reports %s=%s (%s): %s", kind, status, reason, message)
 		}

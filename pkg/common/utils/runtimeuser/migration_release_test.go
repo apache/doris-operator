@@ -129,16 +129,18 @@ func TestReleaseEndedProtection(t *testing.T) {
 	}
 	current := &migrationAttempt{ID: "current"}
 	for _, tc := range []struct {
-		name              string
-		lock              string
-		attempt           *migrationAttempt
-		retired, replaced string
-		record            volumeRecord
-		running           bool
-		protected         bool
+		name      string
+		lock      string
+		attempt   *migrationAttempt
+		canceled  *migrationAttempt
+		retired   string
+		record    volumeRecord
+		running   bool
+		protected bool
 	}{
-		{name: "retired or canceled attempt", lock: lock("ledger", "old"), retired: "old"},
-		{name: "attempt replaced in this reconcile", lock: lock("ledger", "old"), attempt: current, replaced: "old"},
+		{name: "retired attempt", lock: lock("ledger", "old"), retired: "old"},
+		{name: "canceled attempt", lock: lock("ledger", "old"), canceled: &migrationAttempt{ID: "old"}, retired: "older"},
+		{name: "replaced attempt", lock: lock("ledger", "old"), attempt: current, retired: "old"},
 		{name: "ended attempt, repair init still running", lock: lock("ledger", "old"), retired: "old", running: true, protected: true},
 		// A ledger read from a stale cache does not know a newer attempt.
 		{name: "attempt that the ledger does not know", lock: lock("ledger", "newer"), attempt: current, retired: "old", protected: true},
@@ -162,8 +164,8 @@ func TestReleaseEndedProtection(t *testing.T) {
 				Annotations: map[string]string{migrationAnnotation: "old"}}, Status: corev1.PodStatus{
 				InitContainerStatuses: []corev1.ContainerStatus{{Name: permissionRepairName, State: repairState(tc.running)}}}}
 			a := claimAttachment{claim: pvc, ordinal: 0, mount: corev1.VolumeMount{Name: "data"}, pod: pod, dedicated: true, exclusive: true}
-			state := volumeMigration{Attempt: tc.attempt, Retired: tc.retired, Volumes: map[string]volumeRecord{a.key(): tc.record}}
-			releaseEndedProtection(ctx, c, "ledger", state, tc.replaced, migrationInventory{claims: []claimAttachment{a}, count: 1})
+			state := volumeMigration{Attempt: tc.attempt, Canceled: tc.canceled, Retired: tc.retired, Volumes: map[string]volumeRecord{a.key(): tc.record}}
+			releaseEndedProtection(ctx, c, "ledger", state, migrationInventory{claims: []claimAttachment{a}, count: 1})
 			var got corev1.PersistentVolumeClaim
 			if err := c.Get(ctx, client.ObjectKeyFromObject(pvc), &got); err != nil {
 				t.Fatal(err)

@@ -58,7 +58,7 @@ func (d *SubDefaultController) CheckStorage(ctx context.Context, dc *v1.DorisClu
 		if err != nil {
 			return err
 		}
-		if pvc.Annotations[resource.PVCCreatedForCluster] != "" || pvc.Annotations[resource.PVCExpansionOwner] != "" || (pvc.Labels[v1.OwnerReference] != "" && pvc.Labels[v1.ComponentLabelKey] != "") {
+		if pvc.Annotations[resource.PVCCreatedForCluster] != "" || (pvc.Labels[v1.OwnerReference] != "" && pvc.Labels[v1.ComponentLabelKey] != "") {
 			return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("%s: shared PVC %q is marked as a component claim. Use a separate external claim", st.Name, m.Name))
 		}
 		if pvc.DeletionTimestamp != nil || pvc.Status.Phase == core.ClaimLost {

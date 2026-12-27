@@ -37,7 +37,7 @@ func (fc *Controller) prepareScaleIn(ctx context.Context, cluster *v1.DorisClust
 	if err := k8s.ValidateResourceOwner(cluster, &live); err != nil {
 		return err
 	}
-	return sc.PrepareFrontendScaleIn(ctx, fc.K8sclient, &live, desired, func() (*mysql.DB, error) {
+	return sc.PrepareFrontendScaleIn(ctx, fc.K8sclient, fc.K8sclient, cluster, &live, desired, func() (*mysql.DB, error) {
 		return fc.ConnectFE(ctx, cluster, config, mysql.NewDorisMasterSqlDB)
 	})
 }

@@ -410,18 +410,19 @@ func disaggregatedMigrationTargets(ddc *dv1.DorisDisaggregatedCluster) []migrati
 
 // migrationCondition returns the VolumePermissionMigration condition of a
 // cluster, and records a Warning event for a migration that waits for a Pod
-// that cannot start. It returns nil when the condition stays as it is: no
-// migration was ever reported, or the progress could not be read.
+// that cannot start, or for a Pod that cannot use its claims without a
+// migration. It returns nil when the condition stays as it is: neither was ever
+// reported, or the progress could not be read.
 func (h *heldStates) migrationCondition(ctx context.Context, c client.Client, recorder record.EventRecorder, obj client.Object,
 	conditions []metav1.Condition, targets []migrationTarget) *metav1.Condition {
 	var messages []string
-	waiting := false
-	// verified stays true while every reported migration has verified each
+	// migrating stays false while every reported migration has verified each
 	// claim at the current ordinals and no Pod of its revision waits. The
 	// attempt keeps its token and repair initializer in the template until the
 	// next image change, but nothing is left to migrate, so the condition is
-	// False and replica changes may resume.
-	verified := true
+	// False and elastic steps may resume. A Pod that waits without a migration
+	// does not hold back the other components either.
+	waiting, migrating := false, false
 	for _, t := range targets {
 		key := heldKey(obj, "migration "+t.label)
 		status, err := runtimeuser.ReadMigrationStatus(ctx, c, obj, t.statefulSet)
@@ -434,11 +435,13 @@ func (h *heldStates) migrationCondition(ctx context.Context, c client.Client, re
 			continue
 		}
 		message := t.label + ": PVC permission migration in progress"
-		if status.Claims != 0 {
+		if !status.Migrating {
+			message = t.label + ": Doris cannot use a PVC"
+		} else if status.Claims != 0 {
 			message = fmt.Sprintf("%s: %d of %d PVCs verified", t.label, status.Verified, status.Claims)
 		}
-		if status.Claims == 0 || status.Verified < status.Claims || len(status.Waiting) != 0 {
-			verified = false
+		if status.Migrating && (status.Claims == 0 || status.Verified < status.Claims || len(status.Waiting) != 0) {
+			migrating = true
 		}
 		if len(status.Waiting) == 0 {
 			h.forget(key)
@@ -461,15 +464,14 @@ func (h *heldStates) migrationCondition(ctx context.Context, c client.Client, re
 		return &metav1.Condition{Type: condition.VolumePermissionMigration, Status: metav1.ConditionFalse, Reason: condition.ReasonMigrationIdle,
 			Message: "no PVC permission migration is in progress", ObservedGeneration: obj.GetGeneration(), LastTransitionTime: conditionTime()}
 	}
-	if verified {
-		return &metav1.Condition{Type: condition.VolumePermissionMigration, Status: metav1.ConditionFalse, Reason: condition.ReasonMigrationVerified,
-			Message: condition.Truncate(strings.Join(messages, "; ")), ObservedGeneration: obj.GetGeneration(), LastTransitionTime: conditionTime()}
+	state, reason := metav1.ConditionFalse, condition.ReasonMigrationVerified
+	if migrating {
+		state, reason = metav1.ConditionTrue, condition.ReasonMigrationInProgress
 	}
-	reason := condition.ReasonMigrationInProgress
 	if waiting {
 		reason = condition.ReasonMigrationPodWaiting
 	}
-	return &metav1.Condition{Type: condition.VolumePermissionMigration, Status: metav1.ConditionTrue, Reason: reason,
+	return &metav1.Condition{Type: condition.VolumePermissionMigration, Status: state, Reason: reason,
 		Message: condition.Truncate(strings.Join(messages, "; ")), ObservedGeneration: obj.GetGeneration(), LastTransitionTime: conditionTime()}
 }
 

@@ -84,6 +84,8 @@ func assertClaimSize(t *testing.T, c client.Client, pvc *core.PersistentVolumeCl
 	}
 }
 
+var foreignOwner = []metav1.OwnerReference{{APIVersion: "example.org/v1", Kind: "Backup", Name: "backup", UID: "backup", Controller: ptr.To(true)}}
+
 func TestExactClaimsAndScaleOut(t *testing.T) {
 	for _, managed := range []bool{true, false} {
 		t.Run(fmt.Sprintf("operator=%v", managed), func(t *testing.T) {
@@ -92,18 +94,18 @@ func TestExactClaimsAndScaleOut(t *testing.T) {
 			c := fake.NewClientBuilder().Build()
 			d := &SubDefaultController{K8sclient: c}
 			desired := live.DeepCopy()
-			// Creating a native workload marks its immutable templates for safe future expansion.
+			// A new StatefulSet gets a mark, so that it can expand native claims later.
 			if !managed {
 				if _, err := d.PrepareClaims(ctx, owner, live); err != nil {
 					t.Fatal(err)
 				}
-				if live.Spec.VolumeClaimTemplates[0].Annotations[resource.PVCExpansionOwner] != string(owner.UID) {
-					t.Fatal("missing native expansion owner")
+				if live.Annotations[resource.PVCExpansionOwner] != string(owner.UID) {
+					t.Fatal("the StatefulSet has no expansion mark")
 				}
 			}
 			data, log := claimAt(live, 0, 0), claimAt(live, 1, 0)
 			retained := claimAt(live, 0, 2)
-			for _, o := range []client.Object{live, data, log, retained} {
+			for _, o := range []client.Object{live, data, log, retained, podWithClaim(live, data, 0)} {
 				if err := c.Create(ctx, o); err != nil {
 					t.Fatal(err)
 				}
@@ -154,7 +156,7 @@ func TestVolumeExpansionGuards(t *testing.T) {
 			st.Spec.VolumeClaimTemplates[1].Spec.StorageClassName = ptr.To("another")
 		}},
 		{"foreign", func(_ *apps.StatefulSet, p *core.PersistentVolumeClaim) {
-			p.Annotations[resource.PVCCreatedForCluster] = "someone-else"
+			p.OwnerReferences = foreignOwner
 		}},
 		{"deleting", func(_ *apps.StatefulSet, p *core.PersistentVolumeClaim) {
 			now := metav1.Now()
@@ -322,24 +324,6 @@ func TestSharedClaimIsNotExpanded(t *testing.T) {
 	assertClaimSize(t, c, old, "10Gi")
 }
 
-func TestFECleanupRetainsAmbiguousClaims(t *testing.T) {
-	owner, _ := claimFixture(true)
-	owner.Spec.FeSpec = &v1.FeSpec{BaseSpec: owner.Spec.BeSpec.BaseSpec}
-	st := resource.NewStatefulSet(owner, nil, v1.Component_FE)
-	data, log, extra := claimAt(&st, 0, 0), claimAt(&st, 1, 0), claimAt(&st, 1, 3)
-	foreign := claimAt(&st, 0, 2)
-	foreign.Annotations[resource.PVCCreatedForCluster] = "foreign"
-	c := fake.NewClientBuilder().WithObjects(data, log, extra, foreign).Build()
-	d := &SubDefaultController{K8sclient: c}
-	if err := d.RecycleResources(context.Background(), owner, v1.Component_FE); err != nil {
-		t.Fatal(err)
-	}
-	assertClaimSize(t, c, data, "10Gi")
-	assertClaimSize(t, c, log, "5Gi")
-	assertClaimSize(t, c, foreign, "10Gi")
-	assertClaimSize(t, c, extra, "5Gi")
-}
-
 func TestRetainedOrdinalCanRejoinBeforeResize(t *testing.T) {
 	ctx := context.Background()
 	owner, st := claimFixture(false)
@@ -450,7 +434,7 @@ func TestRetainedClaimsAreNamedInVolumeExpansion(t *testing.T) {
 	data, log := claimAt(live, 0, 0), claimAt(live, 1, 0)
 	retainedData, retainedLog := claimAt(live, 0, 1), claimAt(live, 1, 1)
 	foreign := claimAt(live, 0, 2)
-	foreign.Annotations = map[string]string{resource.PVCCreatedForCluster: "someone-else"}
+	foreign.OwnerReferences = foreignOwner
 	for _, o := range []client.Object{live, data, log, retainedData, retainedLog, foreign} {
 		if err := c.Create(ctx, o); err != nil {
 			t.Fatal(err)

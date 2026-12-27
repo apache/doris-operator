@@ -248,11 +248,7 @@ func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder
 				}
 			}
 			if len(st.Spec.VolumeClaimTemplates) != 0 {
-				sourceImage := previous.Image
-				if requested := old.Spec.Template.Annotations[requestedImageAnnotation]; requested != "" {
-					sourceImage = requested
-				}
-				if err := cancelUnstartedMigration(ctx, c, owner, st, &old, main, sourceImage); err != nil {
+				if err := cancelUnstartedMigration(ctx, c, owner, st, &old, main); err != nil {
 					return err
 				}
 				return retireAdoptedBootstrap(ctx, c, owner, &old)
@@ -443,7 +439,7 @@ func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder
 	}
 	// Automatic fsGroup must not recursively change group ownership of shared
 	// external claims. Explicit user-provided fsGroup remains their choice.
-	if !externalClaim && !plan.verifyOnly && !plan.deep && p.SecurityContext.FSGroup == nil {
+	if !externalClaim && !plan.verifyOnly && plan.token == "" && p.SecurityContext.FSGroup == nil {
 		p.SecurityContext.FSGroup = ptr.To(target.GID)
 		p.SecurityContext.FSGroupChangePolicy = ptr.To(corev1.FSGroupChangeOnRootMismatch)
 	}

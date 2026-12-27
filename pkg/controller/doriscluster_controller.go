@@ -467,6 +467,7 @@ func (r *DorisClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	builder = r.watchPodBuilder(builder)
 	builder = r.watchFEEndpointsBuilder(builder)
 	builder = r.watchConfigMapBuilder(builder)
+	builder = watchClaimDeletion(builder, dorisClusterOfClaim)
 	return builder.Complete(r)
 }
 
