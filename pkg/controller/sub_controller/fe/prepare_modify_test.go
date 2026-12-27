@@ -6,7 +6,7 @@
 // "License"); you may not use this file except in compliance
 // with the License.  You may obtain a copy of the License at
 //
-//	http://www.apache.org/licenses/LICENSE-2.0
+//   http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing,
 // software distributed under the License is distributed on an
@@ -14,6 +14,7 @@
 // KIND, either express or implied.  See the License for the
 // specific language governing permissions and limitations
 // under the License.
+
 package fe
 
 import (
@@ -22,120 +23,39 @@ import (
 	"testing"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
-	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 )
 
-func Test_safeScaleDown(t *testing.T) {
-	fc, _ := newFeController(t)
-
-	dcrs := []*dorisv1.DorisCluster{
-		{
-			Spec: dorisv1.DorisClusterSpec{
-				FeSpec: &dorisv1.FeSpec{
-					BaseSpec: dorisv1.BaseSpec{
-						Replicas: resource.GetInt32Pointer(3),
-					},
-				},
-			},
-		},
-		{
-			Spec: dorisv1.DorisClusterSpec{
-				FeSpec: &dorisv1.FeSpec{
-					BaseSpec: dorisv1.BaseSpec{
-						Replicas: resource.GetInt32Pointer(2),
-					},
-				},
-			},
-		},
-		{
-			Spec: dorisv1.DorisClusterSpec{
-				FeSpec: &dorisv1.FeSpec{
-					BaseSpec: dorisv1.BaseSpec{
-						Replicas: resource.GetInt32Pointer(4),
-					},
-				},
-			},
-		},
-		{
-			Spec: dorisv1.DorisClusterSpec{
-				FeSpec: &dorisv1.FeSpec{
-					BaseSpec: dorisv1.BaseSpec{
-						Replicas: resource.GetInt32Pointer(1),
-					},
-				},
-			},
-		},
-	}
-
-	osts := []*appv1.StatefulSet{
-		{
-			Spec: appv1.StatefulSetSpec{
-				Replicas: resource.GetInt32Pointer(3),
-			},
-		},
-		{
-			Spec: appv1.StatefulSetSpec{
-				Replicas: resource.GetInt32Pointer(3),
-			},
-		},
-		{
-			Spec: appv1.StatefulSetSpec{
-				Replicas: resource.GetInt32Pointer(5),
-			},
-		},
-		{
-			Spec: appv1.StatefulSetSpec{
-				Replicas: resource.GetInt32Pointer(2),
-			},
-		},
-	}
-
-	res := []int32{3, 3, 4, 2}
-	for i := 0; i < len(dcrs); i++ {
-		fc.safeScaleDown(dcrs[i], osts[i])
-		if *dcrs[i].Spec.FeSpec.Replicas != res[i] {
-			t.Errorf("Test_safeScaleDown failed, cluster fe replicas %d, expect result %d", *dcrs[i].Spec.FeSpec.Replicas, res[i])
-		}
-	}
-}
-
-func TestObserverScaleDownRequiresConfiguredSecret(t *testing.T) {
-	cluster := &dorisv1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "doris", Namespace: "test"}}
-	cluster.Spec.FeSpec = &dorisv1.FeSpec{BaseSpec: dorisv1.BaseSpec{Replicas: resource.GetInt32Pointer(3)}}
-	cluster.Spec.AuthSecret = "management"
-	st := &appv1.StatefulSet{
-		ObjectMeta: metav1.ObjectMeta{Namespace: cluster.Namespace, Name: dorisv1.GenerateComponentStatefulSetName(cluster, dorisv1.Component_FE)},
-		Spec:       appv1.StatefulSetSpec{Replicas: resource.GetInt32Pointer(4)},
-	}
-	fc, _ := newFeController(t, st)
-	for _, legacy := range []*dorisv1.AdminUser{nil, {Name: "legacy", Password: "legacy-password"}} {
-		cluster.Spec.AdminUser = legacy
-		err := fc.prepareStatefulsetApply(context.Background(), cluster)
-		if !apierrors.IsNotFound(err) || !strings.Contains(err.Error(), "test/management") || strings.Contains(err.Error(), "legacy-password") {
-			t.Fatalf("expected the missing management Secret to stop scale-down, got %v", err)
-		}
-	}
-}
-
-func TestObserverScaleDownRequiresManagementBinding(t *testing.T) {
-	cluster := rootTestCluster()
-	cluster.Spec.AuthSecretProviderClass = "unbound"
-	fc, _ := newFeController(t)
-	err := fc.dropObserverBySqlClient(context.Background(), fc.K8sclient, cluster)
-	if err == nil || !strings.Contains(err.Error(), "management CSI binding") {
-		t.Fatalf("expected missing CSI binding to stop observer removal, got %v", err)
-	}
-}
-
-func TestObserverScaleDownRequiresConfiguration(t *testing.T) {
-	cluster := rootTestCluster()
-	cluster.Spec.FeSpec.ConfigMapInfo.ConfigMapName = "missing-config"
-	fc, _ := newFeController(t)
-	err := fc.dropObserverBySqlClient(context.Background(), fc.K8sclient, cluster)
-	if err == nil || !strings.Contains(err.Error(), "missing-config") {
-		t.Fatalf("expected the missing ConfigMap to stop observer removal, got %v", err)
+func TestScaleInRequiresManagementCredentials(t *testing.T) {
+	for name, tc := range map[string]struct {
+		edit func(*dorisv1.DorisClusterSpec)
+		want string
+	}{
+		"missing Secret": {func(spec *dorisv1.DorisClusterSpec) { spec.AuthSecret = "management" }, "ns/management"},
+		"missing Secret beside a legacy login": {func(spec *dorisv1.DorisClusterSpec) {
+			spec.AuthSecret = "management"
+			spec.AdminUser = &dorisv1.AdminUser{Name: "legacy", Password: "legacy-password"}
+		}, "ns/management"},
+		"missing CSI binding": {func(spec *dorisv1.DorisClusterSpec) { spec.AuthSecretProviderClass = "unbound" }, "management CSI binding"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cluster := rootTestCluster()
+			tc.edit(&cluster.Spec)
+			live := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "ns", OwnerReferences: []metav1.OwnerReference{{Name: "test", UID: "test-uid"}}},
+				Spec: appv1.StatefulSetSpec{Replicas: ptr.To(int32(4))}}
+			desired := live.DeepCopy()
+			desired.Spec.Replicas = ptr.To(int32(3))
+			fc, _ := newFeController(t, live)
+			err := fc.prepareScaleIn(context.Background(), cluster, desired, nil)
+			if !sc.IsScaleInHeld(err) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "legacy-password") {
+				t.Fatalf("expected the scale-in to wait for %q, got %v", tc.want, err)
+			}
+			if got := *desired.Spec.Replicas; got != 4 {
+				t.Fatalf("got %d replicas, want 4", got)
+			}
+		})
 	}
 }

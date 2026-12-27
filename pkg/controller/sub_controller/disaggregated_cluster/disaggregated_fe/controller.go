@@ -19,6 +19,7 @@ package disaggregated_fe
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -325,21 +326,28 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 		st.Spec.Replicas = &electionNumber
 	}
 
-	// fe scale check and set FEStatus phase
-	willRemovedAmount := replicas - *(est.Spec.Replicas)
-
-	//  if fe scale, drop fe node by http
-	if willRemovedAmount < 0 || cluster.Status.FEStatus.Phase == v1.ScaleDownFailed {
-		if err := dfc.dropFEBySQLClient(ctx, dfc.K8sclient, cluster); err != nil {
-			cluster.Status.FEStatus.Phase = v1.ScaleDownFailed
-			klog.Errorf("ScaleDownFE failed, err:%s ", err.Error())
-			return &sc.Event{Type: sc.EventWarning, Reason: sc.FEHTTPFailed, Message: err.Error()},
-				err
+	var held error
+	if ptr.Deref(st.Spec.Replicas, 1) < ptr.Deref(est.Spec.Replicas, 1) {
+		confMap, err := dfc.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
+		if err != nil {
+			return nil, err
 		}
 		cluster.Status.FEStatus.Phase = v1.Scaling
+		if err := sc.PrepareFrontendScaleIn(ctx, dfc.reader(), &est, st, func() (*mysql.DB, error) { return dfc.masterDB(ctx, cluster, confMap) }); err != nil {
+			cluster.Status.FEStatus.Phase = v1.ScaleDownFailed
+			if !sc.IsScaleInHeld(err) {
+				return nil, err
+			}
+			// This FE counts as unfinished, because the cleanup would delete
+			// the claims of the Pods that stay.
+			held, st = errors.Unwrap(err), keepCount(st, &est)
+		}
 	}
 
-	return dfc.applyStatefulSet(ctx, st, cluster)
+	if event, err := dfc.applyStatefulSet(ctx, st, cluster); err != nil {
+		return event, err
+	}
+	return nil, held
 }
 
 func (dfc *DisaggregatedFEController) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
@@ -403,66 +411,6 @@ func (dfc *DisaggregatedFEController) masterDB(ctx context.Context, cluster *v1.
 		Timeout:  5 * time.Second,
 	}
 	return mysql.NewDorisMasterSqlDB(dbConf, tlsConfig, secret)
-}
-
-// dropFEBySQLClient only delete the fe nodes whose pod number is greater than the expected number (cluster.Spec.FeSpec.Replicas) by calling the drop_node interface
-func (dfc *DisaggregatedFEController) dropFEBySQLClient(ctx context.Context, k8sclient client.Client, cluster *v1.DorisDisaggregatedCluster) error {
-	confMap, err := dfc.GetConfigValuesFromConfigMaps(cluster.Namespace, resource.FE_RESOLVEKEY, cluster.Spec.FeSpec.ConfigMaps)
-	if err != nil {
-		return err
-	}
-	masterDBClient, err := dfc.masterDB(ctx, cluster, confMap)
-	if err != nil {
-		klog.Errorf("NewDorisMasterSqlDB failed, get fe node connection err:%s", err.Error())
-		return err
-	}
-	defer masterDBClient.Close()
-
-	allObserves, err := masterDBClient.GetObservers()
-	if err != nil {
-		klog.Errorf("dropFEFromSQLClient failed, GetObservers err:%s", err.Error())
-		return err
-	}
-
-	// means: needRemovedAmount = allobservers - (replicas - election)
-	electionNumber := cluster.GetElectionNumber()
-	needRemovedAmount := int32(len(allObserves)) - *(cluster.Spec.FeSpec.Replicas) + electionNumber
-	if needRemovedAmount <= 0 {
-		klog.Errorf("dropFEFromSQLClient failed, Observers number(%d) is not larger than scale number(%d) ", len(allObserves), *(cluster.Spec.FeSpec.Replicas)-electionNumber)
-		return nil
-	}
-
-	// get will delete Observes
-	var frontendMap map[int]*mysql.Frontend // frontendMap key is fe pod index ,value is frontend
-	stsName := cluster.GetFEStatefulsetName()
-
-	if !resource.IsDisaggregatedFEIPMode(confMap) { // use host
-		frontendMap, err = mysql.BuildSeqNumberToFrontendMap(allObserves, nil, stsName)
-		if err != nil {
-			klog.Errorf("dropFEFromSQLClient failed, buildSeqNumberToFrontend err:%s", err.Error())
-			return nil
-		}
-	} else { // use ip, which is deprecated; only clusters that already run in IP mode get here
-		podMap := make(map[string]string) // key is pod ip, value is pod name
-		pods, err := k8s.GetPods(ctx, k8sclient, cluster.Namespace, dfc.newFEPodsSelector(cluster.Name))
-		if err != nil {
-			klog.Errorf("dropFEFromSQLClient failed, GetPods err:%s", err)
-			return nil
-		}
-		for _, item := range pods.Items {
-			if strings.HasPrefix(item.GetName(), stsName) {
-				podMap[item.Status.PodIP] = item.GetName()
-			}
-		}
-		frontendMap, err = mysql.BuildSeqNumberToFrontendMap(allObserves, podMap, stsName)
-		if err != nil {
-			klog.Errorf("dropFEFromSQLClient failed, buildSeqNumberToFrontend err:%s", err.Error())
-			return nil
-		}
-	}
-	observes := mysql.FindNeedDeletedObservers(frontendMap, needRemovedAmount)
-	// drop node and return
-	return masterDBClient.DropObserver(observes)
 }
 
 // feConfigMapName returns the ConfigMap whose fe.conf the FE uses.

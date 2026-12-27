@@ -50,6 +50,33 @@ func TestFQDNModeValue(t *testing.T) {
 	}
 }
 
+func TestFEStartMode(t *testing.T) {
+	tls := map[string]interface{}{}
+	httpGet := &corev1.Probe{ProbeHandler: corev1.ProbeHandler{HTTPGet: &corev1.HTTPGetAction{Path: "/api/health"}}}
+	envs := []corev1.EnvVar{{Name: "TZ", Value: "UTC"}, {Name: DNS_READY_TIMEOUT, Value: "120"}}
+	for _, tc := range []struct {
+		name  string
+		probe *corev1.Probe
+		envs  []corev1.EnvVar
+		want  string
+	}{
+		{"FQDN mode", buildFQDNReadinessExecProbe("", nil, 8030, "/api/health"), envs, START_MODEL_FQDN},
+		{"FQDN mode with TLS", buildFQDNReadinessExecProbe("true", tls, 8030, "/api/health"), envs, START_MODEL_FQDN},
+		{"FQDN mode of release 26.0.1", newReadinessExecProbe([]string{"bash", "-c", `host=$(hostname -f); (getent hosts "$host" >/dev/null 2>&1 || nslookup "$host" >/dev/null 2>&1) && curl --fail --silent --output /dev/null http://$host:8030/api/health`}), envs, START_MODEL_FQDN},
+		{"IP mode", httpGet, envs, START_MODEL_IP},
+		{"IP mode with TLS", buildTLSReadinessExecProbe(tls, 8030, "/api/health"), envs, START_MODEL_IP},
+		{"either mode of release 25.8.0", httpGet, envs[:1], ""},
+		{"no probe", nil, envs, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pod := &corev1.PodSpec{Containers: []corev1.Container{{Name: "sidecar", ReadinessProbe: httpGet, Env: envs}, {Name: "fe", ReadinessProbe: tc.probe, Env: tc.envs}}}
+			if got := FEStartMode(pod); got != tc.want {
+				t.Fatalf("FEStartMode = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestHostTypeIP(t *testing.T) {
 	env := func(pairs ...string) []corev1.EnvVar {
 		var envs []corev1.EnvVar

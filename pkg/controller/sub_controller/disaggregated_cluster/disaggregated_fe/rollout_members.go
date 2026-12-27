@@ -24,6 +24,7 @@ import (
 
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
@@ -40,18 +41,6 @@ type feMember struct {
 type feGroup struct {
 	members []feMember
 	master  *feMember
-}
-
-func feHostMatches(host string, pod *corev1.Pod, service string) bool {
-	if host == "" {
-		return false
-	}
-	if host == pod.Status.PodIP || host == pod.Name {
-		return true
-	}
-	// Accept custom cluster domains but not a different Service or namespace.
-	base := pod.Name + "." + service + "." + pod.Namespace
-	return host == base || host == base+".svc" || strings.HasPrefix(host, base+".svc.")
 }
 
 func feStart(row *mysql.Frontend) string {
@@ -78,7 +67,7 @@ func frontendGroup(pods []*corev1.Pod, rows []*mysql.Frontend, service string, v
 		}
 		idx := -1
 		for i, pod := range pods {
-			if feHostMatches(row.Host, pod, service) {
+			if sc.FrontendInPod(row.Host, pod, service) {
 				if idx >= 0 {
 					return nil, fmt.Errorf("ambiguous FE address for %s", pod.Name)
 				}
@@ -92,14 +81,12 @@ func frontendGroup(pods []*corev1.Pod, rows []*mysql.Frontend, service string, v
 			return nil, fmt.Errorf("unmapped voting member or master in SHOW FRONTENDS")
 		}
 		m := &g.members[idx]
-		expectedRole := mysql.FE_FOLLOWER_ROLE
-		if idx >= int(voters) {
-			expectedRole = mysql.FE_OBSERVE_ROLE
-		}
-		if m.row != nil || row.Role != expectedRole || row.EditLogPort != editLogPort(m.pod) {
+		if m.row != nil || row.EditLogPort != editLogPort(m.pod) {
 			return nil, fmt.Errorf("duplicate or unexpected membership for %s", m.pod.Name)
 		}
-		if !row.Alive || !row.Join || feStart(row) == "" {
+		// Doris can list a running observer as not joined, for as long as it runs.
+		joined := row.Join || row.Role == mysql.FE_OBSERVE_ROLE
+		if !row.Alive || !joined || feStart(row) == "" {
 			return nil, fmt.Errorf("waiting for %s to be alive and joined with a start time", m.pod.Name)
 		}
 		id, err := strconv.ParseInt(row.ReplayedJournalId, 10, 64)
@@ -114,9 +101,13 @@ func frontendGroup(pods []*corev1.Pod, rows []*mysql.Frontend, service string, v
 			g.master = m
 		}
 	}
-	for _, m := range g.members {
+	for i, m := range g.members {
 		if m.row == nil {
 			return nil, fmt.Errorf("waiting for %s in SHOW FRONTENDS", m.pod.Name)
+		}
+		if votes := m.row.Role == mysql.FE_FOLLOWER_ROLE; votes != (i < int(voters)) {
+			return nil, blockFE("%s is registered as %s, which does not match electionNumber = %d. electionNumber does not change the role of an FE that has joined. "+
+				"Set it to the number of FEs with Role FOLLOWER in SHOW FRONTENDS", m.pod.Name, m.row.Role, voters)
 		}
 	}
 	if g.master == nil {

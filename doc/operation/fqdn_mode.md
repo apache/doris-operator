@@ -48,16 +48,32 @@ cannot find itself among the frontends, which are registered by hostname.
 
 Some clusters already run in IP mode: they have static Pod IPs, as earlier
 documentation described, or their `fe.conf` leaves out `enable_fqdn_mode`. The
-Operator manages them as before and does not restart them. When the `fe.conf`
-of FE does not set `enable_fqdn_mode = true`, the Operator runs
-`SHOW FRONTENDS` through the FE Service to see how the frontends are registered:
+Operator manages them as before and does not restart them.
+
+An FE that starts in another mode than the one in which it is registered cannot
+join. When the `fe.conf` of FE does not set `enable_fqdn_mode = true`, or when it sets
+`true` while the FE Pods run in IP mode, the Operator therefore runs `SHOW FRONTENDS`
+through the FE Service to see how the frontends are registered:
 
 | Frontends are registered by | `fe.conf` of FE | Result |
 | --- | --- | --- |
 | Pod IP | `enable_fqdn_mode = false`, or no `enable_fqdn_mode` | Reconciled, with Warning event `IPModeDeprecated` |
+| Pod IP | `enable_fqdn_mode = true` | Blocked (`AddressModeMismatch`) |
 | Hostname | `enable_fqdn_mode = false`, or no `enable_fqdn_mode` | Blocked (`FQDNModeRequired`) |
-| Unknown: FE does not answer, or the cluster has only PVCs left | `enable_fqdn_mode = false` | Reconciled, with Warning event `IPModeDeprecated` |
-| Unknown | No `enable_fqdn_mode` | Blocked (`FQDNModeRequired`) |
+| Hostname | `enable_fqdn_mode = true` | Reconciled |
+
+If FE does not answer or rejects the management login, the Operator cannot see this:
+
+| FE Pods | `fe.conf` of FE | Result |
+| --- | --- | --- |
+| Any | `enable_fqdn_mode = false` | Reconciled, with Warning event `IPModeDeprecated` |
+| Run in IP mode | No `enable_fqdn_mode` | Reconciled, with Warning event `IPModeDeprecated` |
+| Run in FQDN mode, were created by a release before 26.0.0, or only their PVCs are left | No `enable_fqdn_mode` | Blocked (`FQDNModeRequired`) |
+| Run in IP mode | `enable_fqdn_mode = true` | Blocked (`AddressModeMismatch`), unless FE keeps failing in IP mode |
+
+If the Operator blocks FE, set the mode that the cluster has used so far: `false` if
+`Host` in `SHOW FRONTENDS` is an IP, and `true` if it is a hostname. The Operator then
+continues by itself.
 
 BE, CN and Broker may set `HOST_TYPE=IP` only when FE passes this check. A
 component whose frontends are outside the cluster (`feAddress`) is not checked,
@@ -71,3 +87,4 @@ frontends are registered.
 
 IP mode is deprecated. Migrate these clusters to FQDN mode as described in
 [Migrate to FQDN mode](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/migrate-to-fqdn).
+Setting `enable_fqdn_mode = true` alone does not migrate a cluster.

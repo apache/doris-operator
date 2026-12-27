@@ -194,32 +194,6 @@ func Test_DropObserver(t *testing.T) {
 	}
 }
 
-func Test_GetObservers(t *testing.T) {
-	mysql_db, mock, err := sqlmock.New()
-	if err != nil {
-		t.Errorf("sqlmock new failed %s", err.Error())
-	}
-
-	columns := []string{"Name", "Host", "EditLogPort", "HttpPort", "QueryPort", "RpcPort", "ArrowFlightSqlPort", "Role", "IsMaster",
-		"ClusterId", "Join", "Alive", "ReplayedJournalId", "LastStartTime", "LastHeartbeat", "IsHelper", "ErrMsg", "Version", "CurrentConnected"}
-	values := []driver.Value{"fe_36d7bccc_d358_4dfd_ad4c_6e988f94f12d", "doriscluster-sample-fe-0.doriscluster-sample-fe-internal.default.svc.cluster.local", 9010, 8030, 9030, 9020, -1, "OBSERVER", true, "1807668748", true, true, "15443", "2024-08-21 10:04:29",
-		"2024-08-22 07:29:55", true, "", "doris-2.1.5-rc02-d5a02e095d", "Yes"}
-	mock.ExpectQuery("show frontends").WillReturnRows(sqlmock.NewRows(columns).AddRows(values))
-	dorisdb := sqlx.NewDb(mysql_db, "mysql")
-	db := &DB{
-		DB: dorisdb,
-	}
-	defer db.Close()
-
-	fts, err := db.GetObservers()
-	if err != nil {
-		t.Errorf("get observers failed, err=%s", err.Error())
-	}
-	if len(fts) != 1 {
-		t.Errorf("get observers failed, not observer")
-	}
-}
-
 func Test_GetFollowers(t *testing.T) {
 	mysql_db, mock, err := sqlmock.New()
 	if err != nil {

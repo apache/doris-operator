@@ -278,9 +278,11 @@ func TestFERejoinBeforeNextDelete(t *testing.T) {
 		row.Alive = false
 		checkHeld()
 		row.Alive = true
-		row.Join = false
-		checkHeld()
-		row.Join = true
+		row.Join = false // Doris can list a running observer like this
+		if row.Role == mysql.FE_FOLLOWER_ROLE {
+			checkHeld()
+			row.Join = true
+		}
 		row.ReplayedJournalId = "99"
 		checkHeld()
 		row.ReplayedJournalId = "100"

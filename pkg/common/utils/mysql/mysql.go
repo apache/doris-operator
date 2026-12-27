@@ -264,21 +264,6 @@ func (db *DB) DropObserver(nodes []*Frontend) error {
 	return nil
 }
 
-func (db *DB) GetObservers() ([]*Frontend, error) {
-	frontends, err := db.ShowFrontends()
-	if err != nil {
-		klog.Errorf("GetObservers show frontends failed, err: %s\n", err.Error())
-		return nil, err
-	}
-	var res []*Frontend
-	for _, fe := range frontends {
-		if fe.Role == FE_OBSERVE_ROLE {
-			res = append(res, fe)
-		}
-	}
-	return res, nil
-}
-
 func (db *DB) GetBackendsByComputeGroupId(cgid string) ([]*Backend, error) {
 	backends, err := db.ShowBackends()
 	if err != nil {
