@@ -13,10 +13,16 @@ Choose the resource for each cluster based on where Doris stores its data.
 
 ## Integrated storage and compute
 
-For a test deployment, follow the [sample installation](../../README.md#installation).
-The sample uses ephemeral storage. For a persistent cluster, configure
-[separate volumes](persistent_volume.md) for FE metadata and BE data before
-creating the cluster. See the [StorageClass example](../examples/doriscluster-sample-storageclass.yaml).
+Follow the [sample installation](../../README.md#installation). Keep the FE metadata
+and the BE data on [persistent volumes](persistent_volume.md), in test and production
+environments alike. The [examples](../examples/example_guide.md#doriscluster) do so.
+The Helm chart has no volumes by default. Set `metaPersistentVolume` and
+`logsPersistentVolume` in `feSpec.persistentVolumeClaim`, and `dataPersistentVolume` and
+`logsPersistentVolume` in `beSpec.persistentVolumeClaim`. The chart needs both of each.
+
+Configure the volumes before you create the cluster, because Kubernetes cannot add
+them to an existing StatefulSet. The PVCs
+[stay when you delete the cluster](persistent_volume.md#when-a-pvc-is-deleted-and-when-it-stays).
 
 ## Separate storage and compute
 

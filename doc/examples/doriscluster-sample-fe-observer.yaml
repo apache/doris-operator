@@ -37,6 +37,19 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
+    # We recommend a persistent volume for the FE metadata, in test and production environments alike.
+    # The metadata holds all databases, tables and users. Without a volume, an FE loses it with its Pod.
+    persistentVolumes:
+    - mountPath: /opt/apache-doris/fe/doris-meta
+      name: fe-meta
+      persistentVolumeClaimSpec:
+        # Set this if the Kubernetes cluster has no default StorageClass.
+        # storageClassName: ${storageclass_name}
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Gi
   beSpec:
     replicas: 3
     image: apache/doris:be-4.1.6
@@ -46,3 +59,16 @@ spec:
     requests:
       cpu: 8
       memory: 16Gi
+    # We recommend a persistent volume for the BE data, in test and production environments alike.
+    # Without a volume, a BE loses the data of its tables with its Pod.
+    persistentVolumes:
+    - mountPath: /opt/apache-doris/be/storage
+      name: be-storage
+      persistentVolumeClaimSpec:
+        # Set this if the Kubernetes cluster has no default StorageClass.
+        # storageClassName: ${storageclass_name}
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Gi
