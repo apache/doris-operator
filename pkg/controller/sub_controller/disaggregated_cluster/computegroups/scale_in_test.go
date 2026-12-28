@@ -20,6 +20,7 @@ package computegroups_test
 import (
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -117,6 +118,19 @@ func TestDecommissionIsSentUntilItTakesEffect(t *testing.T) {
 		w.scale(2)
 		w.finish()
 		w.expectStatements(decommission, drop)
+	})
+	t.Run("the StatefulSet changes all the time", func(t *testing.T) {
+		w := newWorld(t, group("cg1", 3))
+		w.expectEvents("", 0)
+		w.conflicts = true
+		w.scale(2)
+		w.finish()
+		w.expectStatements(decommission, drop)
+		for len(w.events.Events) != 0 {
+			if event := <-w.events.Events; strings.HasPrefix(event, "Warning") {
+				t.Errorf("a retry is enough, but there is the event %q", event)
+			}
+		}
 	})
 	t.Run("the removal is refused", func(t *testing.T) {
 		w := newWorld(t, group("cg1", 3))

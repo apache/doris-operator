@@ -263,6 +263,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown
 		return hold("Doris needs a running backend to take over the work", err)
 	}
 	done, err := advanceDecommission(&action, snapshot, now, sqlClient, save)
+	if condition.Transient(err) {
+		return true, err // Not a problem of Doris: the StatefulSet has changed since it was read.
+	}
 	if err != nil {
 		return hold("Doris has not decommissioned a backend", err)
 	}

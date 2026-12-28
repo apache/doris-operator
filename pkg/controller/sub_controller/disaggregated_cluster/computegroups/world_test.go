@@ -282,6 +282,9 @@ type world struct {
 	hold    bool
 	// least is the least number of usable backends of each group.
 	least map[string]int
+	// While conflicts is set, every other write of a hand-over is refused, as if
+	// the StatefulSet had changed since the Operator read it.
+	conflicts, refused bool
 }
 
 const oldImage, newImage = "doris:1", "doris:2"
@@ -315,6 +318,11 @@ func newWorld(t *testing.T, groups ...dv1.ComputeGroup) *world {
 			return countGenerations(ctx, c, obj, func() error { return c.Update(ctx, obj, opts...) })
 		},
 		Patch: func(ctx context.Context, c client.WithWatch, obj client.Object, patch client.Patch, opts ...client.PatchOption) error {
+			if obj.GetAnnotations()[computegroups.DecommissionAnnotation] != "" && w.conflicts {
+				if w.refused = !w.refused; w.refused {
+					return apierrors.NewConflict(appsv1.Resource("statefulsets"), obj.GetName(), errors.New("the object has been modified"))
+				}
+			}
 			return countGenerations(ctx, c, obj, func() error { return c.Patch(ctx, obj, patch, opts...) })
 		},
 	}).Build()

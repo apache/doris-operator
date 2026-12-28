@@ -374,6 +374,8 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		held = holdForGracefulAction(st, &est)
 	} else if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); sc.IsScaleInHeld(err) {
 		held = err
+	} else if condition.Transient(err) {
+		return nil, err // It is only tried again.
 	} else if err != nil {
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
 	} else if pending {
