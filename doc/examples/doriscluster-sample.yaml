@@ -15,9 +15,8 @@
 # specific language governing permissions and limitations
 # under the License.
 
-# this yaml is the simplest mode to deploy doris with fe and be.
-# the log and be storage use `EmptyDir` mode as disk. when the pod restart the log and storage will lost.
-# This yaml only for experience deploy and usability on k8s about doris.
+# This is the simplest DorisCluster with FE and BE. It keeps the FE metadata and the BE data on persistent volumes.
+# The log files are lost with the Pod. doriscluster-sample-storageclass.yaml also has volumes for them.
 apiVersion: doris.selectdb.com/v1
 kind: DorisCluster
 metadata:
@@ -36,6 +35,19 @@ spec:
       cpu: 6
       memory: 12Gi
     image: apache/doris:fe-4.1.6
+    # We recommend a persistent volume for the FE metadata, in test and production environments alike.
+    # The metadata holds all databases, tables and users. Without a volume, an FE loses it with its Pod.
+    persistentVolumes:
+    - mountPath: /opt/apache-doris/fe/doris-meta
+      name: fe-meta
+      persistentVolumeClaimSpec:
+        # Set this if the Kubernetes cluster has no default StorageClass.
+        # storageClassName: ${storageclass_name}
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Gi
   beSpec:
     replicas: 3
     limits:
@@ -45,3 +57,16 @@ spec:
       cpu: 8
       memory: 16Gi
     image: apache/doris:be-4.1.6
+    # We recommend a persistent volume for the BE data, in test and production environments alike.
+    # Without a volume, a BE loses the data of its tables with its Pod.
+    persistentVolumes:
+    - mountPath: /opt/apache-doris/be/storage
+      name: be-storage
+      persistentVolumeClaimSpec:
+        # Set this if the Kubernetes cluster has no default StorageClass.
+        # storageClassName: ${storageclass_name}
+        accessModes:
+        - ReadWriteOnce
+        resources:
+          requests:
+            storage: 100Gi

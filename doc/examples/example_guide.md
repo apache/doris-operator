@@ -8,8 +8,13 @@ credentials, storage and placeholders before running
 
 ## DorisCluster
 
-- [FE and BE test cluster](doriscluster-sample.yaml) with ephemeral storage
-- [Persistent volumes with a StorageClass](doriscluster-sample-storageclass.yaml)
+All of these manifests keep the FE metadata and the BE data on persistent volumes, which
+we recommend in test and production environments alike. Set `storageClassName` if your
+Kubernetes cluster has no default StorageClass. Compute nodes and Brokers have no volume,
+because they store no data.
+
+- [FE and BE cluster](doriscluster-sample.yaml)
+- [Persistent volumes also for the log files](doriscluster-sample-storageclass.yaml)
 - [ConfigMaps](doriscluster-sample-configmap.yaml) with [fe.conf](fe.conf) and [be.conf](be.conf)
 - [BE node initialization](doriscluster-sample-system-params.yaml)
 - [FE Observers](doriscluster-sample-fe-observer.yaml) and [Brokers](doriscluster-sample-broker.yaml)
