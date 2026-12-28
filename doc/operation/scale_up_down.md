@@ -356,29 +356,87 @@ the cluster and start with step 3.
 
 ## Disaggregated compute group decommission
 
-With `spec.enableDecommission: true`, lowering a compute group's `replicas`
-starts a persistent scale-down task. The operator uses MS `get_cluster` node
-states to decide when decommission has finished. `SystemDecommissioned` and
-`TabletNum` alone are not completion signals across SelectDB Cloud versions.
+To remove BEs from a compute group of a `DorisDisaggregatedCluster`, lower its
+`replicas`. The Pods with the highest numbers leave. The Operator also removes their
+BEs from Doris, so the management account needs `NODE_PRIV`, as in the
+[management account guide](initial_password.md).
 
-The operator adopts manual decommission SQL for nodes in the requested scale-down
-range. On legacy kernels, FE may already report `SystemDecommissioned=true`
-while MS still reports `RUNNING`; the operator waits instead of submitting again.
-Manual decommission without a CR replica change does not remove Kubernetes pods.
+| `spec.enableDecommission` | How the BEs leave |
+| --- | --- |
+| `false`, the default | One BE after the other finishes its running work and stops. |
+| `true` | The BEs first [hand their work over](#hand-the-work-over) to the BEs that stay. This takes about 90 seconds for idle BEs. |
 
-After MS reports `DECOMMISSIONED`, the operator waits two FE synchronization
-periods (at least 20 seconds), using both configured and effective FE settings.
-Every registered FE, including observers, must be reachable. The operator checks
-FE decommission state before DROP and waits until both MS and all FE views have
-removed each target across a further synchronization wait before lowering StatefulSet replicas. MS API errors, unknown
-states, changed node identities and DROP failures block scale-down.
+With `replicas: 0`, all BEs leave in the default way, because none stays to take over
+the work.
 
-Progress is stored in the StatefulSet annotation
-`doris.disaggregated.cluster/decommission-action`. No CRD update is needed.
-Inspect it and cluster warning events if a task stalls. Keep the replica target
-and `enableDecommission` unchanged until the task finishes. A SQL submission
-whose outcome is uncertain is not automatically retried; verify the target's
-MS/FE state and complete the decommission manually if necessary. Do not clear
-an active task annotation to force a retry without checking its recorded targets.
-The operator requires network access to the MS administrative HTTP port and each
-FE query port, plus permission to inspect FE configuration.
+### Hand the work over
+
+With `enableDecommission: true`, the Operator does these steps:
+
+1. It waits until a BE that stays is ready.
+2. It runs `ALTER SYSTEM DECOMMISSION BACKEND` for the BEs that leave. Doris moves
+   their tablets, and waits for the loads that began before.
+3. When the meta service reports `DECOMMISSIONED`, the Operator waits for two
+   synchronization periods of the FE, and runs `ALTER SYSTEM DROPP BACKEND`.
+4. When the BEs have been gone from Doris for two periods, it lowers the count of the
+   StatefulSet.
+
+Two periods are at least 20 seconds. If you change `cloud_cluster_check_interval_second`,
+set it in `fe.conf`, because the Operator reads the period there. The Operator needs
+access to the query port of the FEs and to the `brpc_listen_port` of the meta service.
+
+If a statement has no effect after two periods, the Operator sends it again. If you
+decommissioned the BEs yourself before you lowered the count, the Operator continues
+from there.
+
+You can change the cluster during a scale-in:
+
+- **Another count.** Doris cannot take back a decommission. If you raise the count
+  again, a BE whose decommission has begun leaves first. Then the Operator adds a new
+  one. The event `ScaleInFinishesFirst` tells you about it.
+- **Another change of the group, such as a new image.** It waits for the end of the
+  decommission. It goes first if the decommission cannot continue, or takes more than
+  ten minutes.
+
+### If the count does not change
+
+The `Reconciled` condition says what the Operator waits for:
+
+```sh
+kubectl -n default get dorisdisaggregatedcluster test-disaggregated-cluster \
+  -o jsonpath='{.status.conditions[?(@.type=="Reconciled")].message}'
+```
+
+The Operator applies the other changes of the group, and continues with the count when
+the cause is gone. You can also set the old count again.
+
+| The message contains | What to do |
+| --- | --- |
+| `cannot ask Doris about its backends` | Correct the login or the connection. The message has the answer of Doris. No BE has stopped. |
+| `the FE does not list any of them yet` | Wait about ten seconds. If the message stays, restart the Pods of the group, so that the BEs join Doris. |
+| `needs a running backend to take over the work` | Repair the Pod that the message names, for example with more memory for the group. |
+| `has not decommissioned a backend` | Read the answer of Doris in the message, such as a missing privilege. The Operator sends the statement again. |
+| `still moves the work of a backend` | Wait. The message says how many tablets are left, or that earlier loads have not ended. |
+| `does not report the end of a decommission` | The BE has no tablets left. If no load writes to it any more, run the `DROPP` statement in the message. |
+
+### After an upgrade from Operator 26.0.1
+
+With `enableDecommission: true`, Operator 26.0.1 did not always finish a scale-in. If
+the count was then set back, the Pods are ready, but Doris gives no work to some of
+them.
+
+When the new Operator starts, it looks once for such BEs in the groups that have
+`enableDecommission: true`. It removes them from Doris and restarts their Pods, so that
+they join again. The event `RetiredBackendRejoins` names the Pods. The Operator treats
+BEs that you decommissioned by hand in the same way. To remove a BE, lower the count.
+
+Without decommission, earlier releases could leave a ready Pod whose BE is missing in
+`SHOW BACKENDS`, if the count was set back during a scale-in. Delete such a Pod. Its BE
+joins Doris when the new Pod starts.
+
+### Spelling of a compute group ID
+
+A `uniqueId` with a hyphen and one with an underscore, such as `cg-1` and `cg_1`, name
+the same compute group in Kubernetes and in Doris. Do not use both, and do not change
+the spelling of a group that runs. If it changes, the Operator leaves the group as it is,
+and the `Reconciled` condition says which `uniqueId` to set.

@@ -55,6 +55,29 @@ func IsScaleInHeld(err error) bool {
 	return errors.As(err, &held)
 }
 
+// NewScaleInHeld returns the ScaleInHeld error for a text and its cause. A cause
+// that is classified keeps its reason.
+func NewScaleInHeld(text string, cause error) *ScaleInHeld {
+	held := &condition.Error{Reason: condition.ReasonScaleInBlocked, Err: fmt.Errorf("%s: %w", text, cause)}
+	if classified, ok := condition.From(cause); ok {
+		held.Reason, held.Waiting = classified.Reason, classified.Waiting
+	}
+	return &ScaleInHeld{held}
+}
+
+// HoldScaleIn keeps the Pods of live in desired, so that the other changes can be
+// applied, and returns the ScaleInHeld error that says why. The target is the
+// current count if the user has taken back a scale-in that must end first.
+func HoldScaleIn(live, desired *appv1.StatefulSet, problem string, err error) error {
+	current, target := ptr.Deref(live.Spec.Replicas, 1), ptr.Deref(desired.Spec.Replicas, 1)
+	desired.Spec.Replicas = ptr.To(current)
+	text := fmt.Sprintf("%s stays at %d replicas instead of %d", live.Name, current, target)
+	if target == current {
+		text = fmt.Sprintf("%s cannot finish a scale-in that has begun", live.Name)
+	}
+	return NewScaleInHeld(text+", because "+problem, err)
+}
+
 // PrepareFrontendScaleIn removes the observers from Doris that have no Pod
 // with the smaller replica count of desired, and deletes their claims. It
 // returns a Block error if a voting FE would stop. If the observers cannot be
@@ -65,14 +88,7 @@ func PrepareFrontendScaleIn(ctx context.Context, c client.Client, reader client.
 	if target >= current {
 		return nil
 	}
-	hold := func(problem string, err error) error {
-		desired.Spec.Replicas = ptr.To(current)
-		reason := condition.ReasonScaleInBlocked
-		if classified, ok := condition.From(err); ok {
-			reason = classified.Reason
-		}
-		return &ScaleInHeld{condition.Block(reason, fmt.Errorf("%s stays at %d replicas instead of %d, because %s: %w", live.Name, current, target, problem, err))}
-	}
+	hold := func(problem string, err error) error { return HoldScaleIn(live, desired, problem, err) }
 
 	const cannotAsk = "the Operator cannot ask Doris which FEs vote"
 	db, err := connect()

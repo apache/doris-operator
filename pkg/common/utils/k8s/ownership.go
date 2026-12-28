@@ -112,7 +112,8 @@ func ValidateServiceOwnership(desired, existing *corev1.Service) error {
 	key := dv1.DorisDisaggregatedComputeGroupUniqueId
 	want := desired.Spec.Selector[key]
 	for _, id := range []string{existing.Labels[key], existing.Spec.Selector[key]} {
-		if id != "" && id != want {
+		// Earlier Operators let two spellings of one group write the same Service.
+		if id != "" && !dv1.SameCGName(id, want) {
 			return fmt.Errorf("Service %s/%s belongs to compute group %q, refusing to repurpose it", desired.Namespace, desired.Name, id)
 		}
 	}

@@ -25,6 +25,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
+	"maps"
 	"regexp"
 	"slices"
 	"strconv"
@@ -65,6 +66,9 @@ type DisaggregatedComputeGroupsController struct {
 	// reconcile does not send DROPP again while FE still lists them. A pointer,
 	// because live() copies the controller.
 	dropped *sync.Map
+	// nextLook has the time, by the UID of a StatefulSet, before which the Operator
+	// does not look for backends that Doris has retired. A pointer like dropped.
+	nextLook *sync.Map
 }
 
 // The tests of removed compute groups have no Doris and replace these.
@@ -75,7 +79,7 @@ const queryTimeout = 10 * time.Second
 
 func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 	return &DisaggregatedComputeGroupsController{
-		dropped: &sync.Map{},
+		dropped: &sync.Map{}, nextLook: &sync.Map{},
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
 			K8sclient:      mgr.GetClient(),
 			APIReader:      mgr.GetAPIReader(),
@@ -88,6 +92,9 @@ func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 
 func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj client.Object, volumes *sc.ExpansionReport) error {
 	ddc := obj.(*dv1.DorisDisaggregatedCluster)
+	if err := dcgs.releaseServiceNames(ctx, ddc); err != nil {
+		return err
+	}
 	if len(ddc.Spec.ComputeGroups) == 0 {
 		klog.Errorf("disaggregatedComputeGroupsController sync disaggregatedDorisCluster namespace=%s,name=%s have not compute group spec.", ddc.Namespace, ddc.Name)
 		dcgs.K8srecorder.Event(ddc, string(sc.EventWarning), string(sc.ComputeGroupsEmpty), "compute group empty, the cluster will not work normal.")
@@ -117,6 +124,9 @@ func (dcgs *DisaggregatedComputeGroupsController) Sync(ctx context.Context, obj 
 	for i := range cgs {
 		group := &cgs[i]
 		if err := errors.Join(conflicts[ddc.GetCGServiceName(group)], conflicts[ddc.GetCGExternalServiceName(group)]); err != nil {
+			if id, _ := dcgs.liveUniqueId(ctx, ddc, group); id != "" {
+				err = fmt.Errorf("%w. The running StatefulSet %s belongs to compute group %q", err, ddc.GetCGStatefulsetName(group), id)
+			}
 			errs = append(errs, &sc.ComponentError{Label: fmt.Sprintf("spec.computeGroups[%s]", group.UniqueId),
 				Err: condition.Block(condition.ReasonInvalidConfiguration, err)})
 			continue
@@ -178,6 +188,14 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	if err != nil {
 		return nil, err
 	}
+	if id, err := dcgs.liveUniqueId(ctx, ddc, cg); err != nil {
+		return nil, err
+	} else if id != "" && id != cg.UniqueId {
+		// The labels of the running pods are immutable, so a Service for the other
+		// spelling would find none of them.
+		return nil, condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("uniqueId %q is another spelling of %q, which the running StatefulSet %s belongs to. "+
+			"Both are the same compute group in Doris. Set uniqueId to %q", cg.UniqueId, id, ddc.GetCGStatefulsetName(cg), id))
+	}
 	st, err := dcgs.RenderStatefulSet(ctx, ddc, cg, cvs)
 	if err != nil {
 		return nil, err
@@ -203,6 +221,17 @@ func (dcgs *DisaggregatedComputeGroupsController) computeGroupSync(ctx context.C
 	return dcgs.reconcileStatefulset(ctx, st, ddc, cg)
 }
 
+// liveUniqueId returns the unique id that the StatefulSet of a compute group was
+// created with, or "" if there is none.
+func (dcgs *DisaggregatedComputeGroupsController) liveUniqueId(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (string, error) {
+	var sts appv1.StatefulSet
+	err := dcgs.K8sclient.Get(ctx, types.NamespacedName{Namespace: ddc.Namespace, Name: ddc.GetCGStatefulsetName(cg)}, &sts)
+	if err != nil || sts.Spec.Selector == nil || !ownerReference2ddc(&sts, ddc) {
+		return "", client.IgnoreNotFound(err)
+	}
+	return sts.Spec.Selector.MatchLabels[dv1.DorisDisaggregatedComputeGroupUniqueId], nil
+}
+
 // A pre-split compute group has a single non-headless Service. Its ClusterIP
 // is immutable. Only replace a positively identified legacy Service.
 func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster, internal, external *corev1.Service) error {
@@ -222,8 +251,10 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.
 	if err := k8s.ValidateServiceOwnership(internal, &old); err != nil {
 		return err
 	}
-	if getUniqueIdFromClientObject(&old) != getUniqueIdFromClientObject(internal) ||
-		old.Labels[dv1.ServiceRoleForCluster] != "" || !equality.Semantic.DeepEqual(old.Spec.Selector, internal.Spec.Selector) {
+	// The check above allows another spelling of the id.
+	selector := maps.Clone(internal.Spec.Selector)
+	selector[dv1.DorisDisaggregatedComputeGroupUniqueId] = old.Spec.Selector[dv1.DorisDisaggregatedComputeGroupUniqueId]
+	if getUniqueIdFromClientObject(&old) == "" || old.Labels[dv1.ServiceRoleForCluster] != "" || !equality.Semantic.DeepEqual(old.Spec.Selector, selector) {
 		return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("cannot identify Service %s/%s as the legacy Service for compute group %q, refusing to delete it", old.Namespace, old.Name, getUniqueIdFromClientObject(internal)))
 	}
 
@@ -295,6 +326,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		//	return &sc.Event{Type: sc.EventWarning, Reason: sc.CGCreateResourceFailed, Message: err.Error()}, err
 		//}
 
+		if held := dcgs.waitForRemoval(ctx, cluster, st.Name, 0, *st.Spec.Replicas); held != nil {
+			return nil, held
+		}
 		resource.AdoptAffinityPolicy(st)
 		// Apply also records the hash used for later comparisons.
 		if err = k8s.ApplyStatefulSetWithReader(ctx, dcgs.K8sclient, dcgs.APIReader, st, func(new, est *appv1.StatefulSet) bool {
@@ -332,40 +366,37 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGStorageTemplateImmutable, Message: msg}, condition.Block(condition.ReasonInvalidConfiguration, errors.New(msg))
 	}
 
-	// Finish an existing graceful action before starting SQL decommission. Keep
-	// replicas unchanged while that action owns the pod lifecycle.
-	if cluster.Spec.EnableDecommission && hasGracefulAction(&est) {
-		replicas := *est.Spec.Replicas
-		st.Spec.Replicas = &replicas
-	}
-	if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); pending || err != nil {
-		if err != nil {
-			return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
-		}
+	// held says why the replica count stays. The other changes are applied.
+	var held error
+	handOver := handsOver(cluster, cg)
+	if handOver && hasGracefulAction(&est) {
+		// Finish an existing graceful action before starting SQL decommission.
+		held = holdForGracefulAction(st, &est)
+	} else if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); sc.IsScaleInHeld(err) {
+		held = err
+	} else if err != nil {
+		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
+	} else if pending {
 		return nil, nil
+	} else if held, err = dcgs.holdReplicas(ctx, st, &est, cluster, cg); err != nil {
+		return nil, err
 	}
 
 	// Direct-drop scale-down is owned by the graceful state machine when the image
 	// supports it. SQL decommission is handled above before applying resources.
 	gracefulInProgress := false
-	if !cluster.Spec.EnableDecommission {
+	if !handOver {
 		gracefulInProgress = dcgs.reconcileGracefulStatefulSet(ctx, st, &est, cluster, cg)
 	}
 
 	if !gracefulInProgress {
-		err := dcgs.preApplyStatefulSet(ctx, st, &est, cluster, cg)
-		if err != nil {
+		if err := dcgs.preApplyStatefulSet(ctx, st, &est, cluster, cg); err != nil {
 			klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset preApplyStatefulSet namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
-			return &sc.Event{Type: sc.EventWarning, Reason: sc.CGSqlExecFailed, Message: err.Error()}, err
-		}
-
-		// be decommission processing, skip apply statefulset.
-		if skipApplyStatefulset(cluster, cg) {
-			return nil, nil
+			held = sc.HoldScaleIn(&est, st, "Doris has not removed a backend", err)
 		}
 	}
 
-	if cluster.Spec.EnableDecommission {
+	if handOver {
 		dcgs.reconcileGracefulStatefulSet(ctx, st, &est, cluster, cg)
 	}
 
@@ -396,7 +427,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset apply statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGApplyResourceFailed, Message: err.Error()}, err
 	}
-	return nil, nil
+	return nil, held
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) reconcileGracefulStatefulSet(
@@ -545,16 +576,14 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 	idKnown := map[string]bool{}
 	for i, cgs := range ddc.Status.ComputeGroupStatuses {
 		idKnown[cgs.UniqueId] = cgs.ComputeGroupId != ""
-		exist := false
 		for _, cg := range ddc.Spec.ComputeGroups {
 			if cgs.UniqueId == cg.UniqueId {
 				eCGs = append(eCGs, ddc.Status.ComputeGroupStatuses[i])
-				exist = true
 				break
 			}
 		}
 
-		if !exist {
+		if !specHasGroup(ddc, cgs.UniqueId) {
 			delComputeGroupIds = append(delComputeGroupIds, cgs.ComputeGroupId)
 		}
 	}
@@ -652,6 +681,29 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 	return true, nil
 }
 
+// specHasGroup reports whether the cluster definition has a compute group, maybe
+// with another spelling of its id. That is the same group in Kubernetes and Doris.
+func specHasGroup(ddc *dv1.DorisDisaggregatedCluster, id string) bool {
+	return slices.ContainsFunc(ddc.Spec.ComputeGroups, func(cg dv1.ComputeGroup) bool { return dv1.SameCGName(cg.UniqueId, id) })
+}
+
+// releaseServiceNames deletes the Services of removed compute groups whose names
+// another component needs now. The cleanup runs only after all components have
+// been applied, and they cannot be applied while the name is taken.
+func (dcgs *DisaggregatedComputeGroupsController) releaseServiceNames(ctx context.Context, ddc *dv1.DorisDisaggregatedCluster) error {
+	needed := []string{ddc.GetFEServiceName(), ddc.GetFEInternalServiceName(), ddc.GetMSServiceName()}
+	for i := range ddc.Spec.ComputeGroups {
+		cg := &ddc.Spec.ComputeGroups[i]
+		needed = append(needed, ddc.GetCGServiceName(cg), ddc.GetCGExternalServiceName(cg))
+	}
+	svcs, err := k8s.ListServicesInNamespace(ctx, dcgs.K8sclient, ddc.Namespace, dcgs.GetCG2LayerCommonSchedulerLabels(ddc.Name))
+	if err != nil {
+		return err
+	}
+	names := slices.DeleteFunc(dcgs.findUnusedSvcs(svcs, ddc), func(name string) bool { return !slices.Contains(needed, name) })
+	return dcgs.clearSvcs(ctx, names, ddc)
+}
+
 func (dcgs *DisaggregatedComputeGroupsController) clearStatefulsets(ctx context.Context, stsNames []string, ddc *dv1.DorisDisaggregatedCluster) error {
 	for _, name := range stsNames {
 		if err := k8s.DeleteStatefulset(ctx, dcgs.K8sclient, ddc.Namespace, name); err != nil {
@@ -707,16 +759,7 @@ func (dcgs *DisaggregatedComputeGroupsController) findUnusedSvcs(svcs []corev1.S
 			continue
 		}
 
-		svcUniqueId := getUniqueIdFromClientObject(&svcs[i])
-		exist := false
-		for j := 0; j < len(ddc.Spec.ComputeGroups); j++ {
-			if ddc.Spec.ComputeGroups[j].UniqueId == svcUniqueId {
-				exist = true
-				break
-			}
-		}
-
-		if !exist {
+		if !specHasGroup(ddc, getUniqueIdFromClientObject(&svcs[i])) {
 			unusedSvcNames = append(unusedSvcNames, svcs[i].Name)
 		}
 	}
@@ -735,14 +778,7 @@ func (dcgs *DisaggregatedComputeGroupsController) findUnusedStssAndUniqueIds(sts
 		}
 
 		stsUniqueId := getUniqueIdFromClientObject(&stss[i])
-		exist := false
-		for j := 0; j < len(ddc.Spec.ComputeGroups); j++ {
-			if ddc.Spec.ComputeGroups[j].UniqueId == stsUniqueId {
-				exist = true
-				break
-			}
-		}
-		if !exist {
+		if !specHasGroup(ddc, stsUniqueId) {
 			unusedStsNames = append(unusedStsNames, stss[i].Name)
 			unusedUniqueIds = append(unusedUniqueIds, stsUniqueId)
 		}
@@ -1073,6 +1109,8 @@ func (dcgs *DisaggregatedComputeGroupsController) updateCGStatus(ddc *dv1.DorisD
 		cgs.Phase = dv1.Decommissioning
 	} else if rollout.Pending == "" {
 		cgs.Phase = dv1.Ready
+	} else if cgs.Phase == dv1.Decommissioning {
+		cgs.Phase = dv1.Reconciling // That scale-in has ended.
 	}
 	return nil
 }

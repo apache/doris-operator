@@ -108,8 +108,11 @@ const (
 	// while the frontends are registered by IP.
 	ReasonAddressModeMismatch = "AddressModeMismatch"
 	// ReasonScaleInBlocked means that a smaller replica count would stop voting
-	// FEs, or that the Operator cannot remove the observers that leave from Doris.
+	// FEs, or that the Operator cannot remove the nodes that leave from Doris.
 	ReasonScaleInBlocked = "ScaleInBlocked"
+	// ReasonWaitReplicas is a normal wait of a new replica count for the end of
+	// an earlier change, such as a rolling update.
+	ReasonWaitReplicas = "WaitReplicas"
 	// ReasonPVCDeleted means that a PVC was deleted while its Pod runs. The Pod
 	// keeps the volume, and the data on it are lost when the Pod stops.
 	ReasonPVCDeleted = "PVCDeleted"

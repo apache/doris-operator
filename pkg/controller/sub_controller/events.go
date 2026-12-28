@@ -85,6 +85,12 @@ var (
 	GracefulActionCompleted         EventReason = "GracefulActionCompleted"
 	GracefulActionFailed            EventReason = "GracefulActionFailed"
 	GracefulActionDisabled          EventReason = "GracefulActionDisabled"
+	// ScaleInFinishesFirst reports that the number of backends that the user wants
+	// now waits for the end of a scale-in, because Doris cannot take it back.
+	ScaleInFinishesFirst EventReason = "ScaleInFinishesFirst"
+	// RetiredBackendRejoins reports that Doris had retired a backend that its
+	// compute group needs, and that the backend joins again.
+	RetiredBackendRejoins EventReason = "RetiredBackendRejoins"
 	// ComponentRemoved warns that the Operator deletes a component that is no
 	// longer in the cluster definition.
 	ComponentRemoved EventReason = "ComponentRemoved"

@@ -206,6 +206,7 @@ func TestDecommissionBlocksUnsafeTransitions(t *testing.T) {
 		{name: "no FE observations", prepare: func(a *decommissionAction, s *decommissionSnapshot) { s.FEViews = nil }},
 		{name: "persistence failed", saveErr: true},
 		{name: "SQL submission uncertain", sqlErr: true},
+		{name: "automatic SQL submission uncertain", sqlErr: true, prepare: func(a *decommissionAction, s *decommissionSnapshot) { a.Source = "Auto" }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -231,12 +232,15 @@ func TestDecommissionBlocksUnsafeTransitions(t *testing.T) {
 				t.Fatal("SQL sent after persistence failure")
 			}
 			if tt.sqlErr {
+				// MS shows no effect. Only a manual scale-in sends the statement again,
+				// and not before MS must have shown one.
 				sql.decommissionErr = nil
-				if _, err := advanceDecommission(action, snapshot, time.Now(), sql, save); err != nil {
-					t.Fatal(err)
+				auto := action.Source == "Auto"
+				if _, err := advanceDecommission(action, snapshot, time.Now(), sql, save); (err == nil) != auto || sql.decommissionCalls != 1 {
+					t.Fatalf("uncertain SQL was retried at once: err=%v SQL=%+v", err, sql)
 				}
-				if sql.decommissionCalls != 1 {
-					t.Fatal("uncertain SQL was retried")
+				if _, err := advanceDecommission(action, snapshot, time.Now().Add(snapshot.SyncWait), sql, save); err != nil || (sql.decommissionCalls == 1) != auto {
+					t.Fatalf("err=%v SQL=%+v", err, sql)
 				}
 			}
 		})

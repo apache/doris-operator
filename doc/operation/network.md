@@ -340,11 +340,13 @@ Also avoid collisions with `demo-fe`, `demo-fe-internal` and `demo-ms`.
   affected components. It leaves their Services and Pods in place. Other
   groups can still reconcile when their dependencies are ready. Cleanup
   waits for the conflict to be resolved.
-- Inspect the Service owner, group label and selector before moving traffic.
-  Migrate workloads to a distinct group before retiring an old group.
-  Changing a group ID can remove the old group and its storage. If a retired
-  group's Service still occupies a required name, verify the old endpoint
-  is unused before retiring it. The Operator refuses to take it over.
+- To resolve a conflict, remove one of the groups from the resource. The Operator
+  deletes the Services of that group first, and then the other group gets the name.
+  Migrate the workloads to a distinct group before you remove a group that has BEs.
+  Changing a group ID can remove the old group and its storage.
+- `cg-1` and `cg_1` are [the same group](scale_up_down.md#spelling-of-a-compute-group-id),
+  so removing one of them removes no BE. Keep the ID that the message names as the
+  one of the running StatefulSet.
 
 When upgrading from a single-Service release, plan a client cutover. The
 Operator checks the access Service before replacing the old ClusterIP
