@@ -38,6 +38,7 @@ somebody edited the objects by hand, the Operator corrects it at once:
 | The ports, the file cache directory or the path of `krb5.conf` are the default ones, because the earlier release [could not read a line](persistent_volume.md#lines-that-the-operator-cannot-read) of the configuration file | Uses the values from the file. This replaces each Pod once. | |
 | The StatefulSets and Services have lost their owner, for example in a restored backup | Manages them again. The Pods stay. | `OwnerRestored` |
 | PVCs with `provisioner: operator` are left of a compute group that was removed | Deletes them. They hold the file cache and the logs of the group. | |
+| Doris has retired a BE that its compute group needs, after a scale-in with [`enableDecommission: true`](scale_up_down.md#after-an-upgrade-from-operator-2601) | Removes the BE from Doris and restarts its Pod, so that it joins again | `RetiredBackendRejoins` |
 | The earlier release has not applied a change of the resource yet | Applies the change | |
 
 Before the upgrade, compare the StatefulSets of each cluster with its resource:

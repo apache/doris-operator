@@ -254,6 +254,8 @@ names each affected component by its field, such as `spec.beSpec` or
 | `Reconciled` | `False`, `InvalidConfiguration` | The Operator rejects a field or an annotation of the CR, such as an invalid `doris.apache.org/fe-heap-policy`. |
 | `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | Runtime configuration persistence cannot be prepared as requested. |
 | `Reconciled` | `False`, `PVCDeleted` | A PVC was deleted while its Pod runs. The data on it are lost when the Pod stops. See [Replace the volume of a Pod](operation/persistent_volume.md#replace-the-volume-of-a-pod). |
+| `Reconciled` | `False`, `ScaleInBlocked` | The number of FEs or of BEs in a compute group cannot get smaller now. The other changes are applied. See [Remove FE Observers](operation/scale_up_down.md#remove-fe-observers) and [compute groups](operation/scale_up_down.md#if-the-count-does-not-change). |
+| `Reconciled` | `False`, `WaitReplicas` | A new number of BEs in a compute group waits for the end of an earlier change, such as a rolling update. This is a normal step. |
 | `Reconciled` | `False`, `WaitFEAvailable` | A BE, CN or Broker in a `DorisCluster` is waiting for a ready address on the FE access Service. The Operator watches the FE endpoints and also retries the check. |
 | `Reconciled` | `False`, `WaitBackendUpgrade` | An FE image update waits for the backends to finish their update. |
 | `Reconciled` | `False`, `ReconcileFailed` | Another error. The message gives only the error category, and the Operator log has the error. |

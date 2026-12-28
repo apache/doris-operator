@@ -413,7 +413,7 @@ func rolloutCondition(ddc *dv1.DorisDisaggregatedCluster, reconciled *metav1.Con
 	case reconciled != nil && reconciled.Status == metav1.ConditionFalse:
 		c.Message = reconciled.Message
 		switch reconciled.Reason {
-		case condition.ReasonWaitBackendUpgrade, condition.ReasonWaitFERollout, condition.ReasonWaitFEAvailable, condition.ReasonImageIdentityPending:
+		case condition.ReasonWaitBackendUpgrade, condition.ReasonWaitFERollout, condition.ReasonWaitFEAvailable, condition.ReasonImageIdentityPending, condition.ReasonWaitReplicas:
 		default:
 			c.Reason = "Blocked"
 		}

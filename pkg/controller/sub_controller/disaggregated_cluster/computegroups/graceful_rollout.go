@@ -217,6 +217,13 @@ func (dcgs *DisaggregatedComputeGroupsController) gracefulRolloutReconcile(
 	}
 
 	if ga.Type == dv1.GracefulActionRollingUpdate {
+		if est.Status.ObservedGeneration < est.Generation {
+			// The status still describes the previous template, for which no pod is
+			// outdated.
+			prepareGracefulStatefulSet(st, est, ga)
+			setGracefulAction(st, ga)
+			return true, nil
+		}
 		dcgs.refreshRollingUpdateTargetRevision(est, ga)
 	}
 
@@ -1007,6 +1014,9 @@ func (dcgs *DisaggregatedComputeGroupsController) selectNextRollingUpdatePod(
 	// Sort pods by ordinal descending (process highest ordinal first).
 	var outdatedPods []corev1.Pod
 	for _, pod := range podList.Items {
+		if int32(extractOrdinal(pod.Name)) >= ptr.Deref(est.Spec.Replicas, 1) {
+			continue // A scale-in has removed this pod. It does not come back.
+		}
 		podRevision := pod.Labels[resource.POD_CONTROLLER_REVISION_HASH_KEY]
 		if podRevision != targetRevision {
 			outdatedPods = append(outdatedPods, pod)

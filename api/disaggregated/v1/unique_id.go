@@ -27,6 +27,12 @@ import (
 please use get function to replace new function.
 */
 
+// SameCGName reports whether two unique ids are spellings of one compute group,
+// such as cg-1 and cg_1. They get the same names in Kubernetes and in Doris.
+func SameCGName(a, b string) bool {
+	return strings.ReplaceAll(a, "_", "-") == strings.ReplaceAll(b, "_", "-")
+}
+
 func (ddc *DorisDisaggregatedCluster) GetCGStatefulsetName(cg *ComputeGroup) string {
 	//uniqueID use "_", but name in kubernetes object use "-"
 	stName := ddc.Name + "-" + cg.UniqueId

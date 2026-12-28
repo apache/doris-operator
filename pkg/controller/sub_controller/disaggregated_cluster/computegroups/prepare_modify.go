@@ -18,6 +18,7 @@
 package computegroups
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -26,12 +27,127 @@ import (
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// holdReplicas keeps the count of est in st if it cannot change yet, and returns
+// the ScaleInHeld error that says why.
+func (dcgs *DisaggregatedComputeGroupsController) holdReplicas(ctx context.Context, st, est *appv1.StatefulSet, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (held, err error) {
+	current, want := *est.Spec.Replicas, *st.Spec.Replicas
+	if want > current {
+		// A pod whose backend has left Doris does not join again while it runs. The
+		// StatefulSet must stop it before the same ordinal can start anew.
+		var pods corev1.PodList
+		if err := dcgs.K8sclient.List(ctx, &pods, client.InNamespace(est.Namespace), client.MatchingLabels(dcgs.newCGPodsSelector(cluster.Name, cg.UniqueId))); err != nil {
+			return nil, err
+		}
+		for _, pod := range pods.Items {
+			if int32(extractOrdinal(pod.Name)) >= current && pod.DeletionTimestamp.IsZero() {
+				st.Spec.Replicas = ptr.To(current)
+				return &sc.ScaleInHeld{Err: condition.Wait(condition.ReasonWaitReplicas,
+					fmt.Errorf("%s gets %d replicas after Pod %s of the last scale-in has stopped", est.Name, want, pod.Name))}, nil
+			}
+		}
+		if held := dcgs.waitForRemoval(ctx, cluster, est.Name, current, want); held != nil {
+			st.Spec.Replicas = ptr.To(current)
+			return held, nil
+		}
+		return nil, nil
+	}
+	if action, err := getGracefulAction(est); want == current || err != nil || gracefulScaleDownPodStarted(action) {
+		return nil, err
+	}
+	// Ask Doris before a backend stops. Its registration can then be removed, and
+	// until then the user can still take the scale-in back.
+	for i := range cluster.Status.ComputeGroupStatuses {
+		if status := &cluster.Status.ComputeGroupStatuses[i]; status.UniqueId == cg.UniqueId {
+			if err := dcgs.findComputeGroupId(ctx, cluster, est, status); err != nil {
+				return sc.HoldScaleIn(est, st, cannotAskDoris, err), nil
+			}
+		}
+	}
+	return nil, nil
+}
+
+// findComputeGroupId asks Doris for the id of a compute group, and stores it if
+// the status has none. It stays empty if none of the backends has joined Doris.
+func (dcgs *DisaggregatedComputeGroupsController) findComputeGroupId(ctx context.Context, cluster *dv1.DorisDisaggregatedCluster, est *appv1.StatefulSet, status *dv1.ComputeGroupStatus) error {
+	ids, err := dcgs.computeGroupIds(ctx, cluster)
+	if err != nil {
+		return err
+	}
+	if status.ComputeGroupId = cmp.Or(status.ComputeGroupId, ids[est.Name]); status.ComputeGroupId == "" && est.Status.ReadyReplicas != 0 {
+		// An FE that has just started lists no backends yet.
+		return condition.Wait(condition.ReasonWaitReplicas, errors.New("the FE does not list any of them yet, although some of the Pods are ready"))
+	}
+	return nil
+}
+
+// holdForGracefulAction keeps the count of est in st while a graceful action owns
+// the pod lifecycle.
+func holdForGracefulAction(st, est *appv1.StatefulSet) error {
+	if *st.Spec.Replicas == *est.Spec.Replicas {
+		return nil
+	}
+	action, err := getGracefulAction(est)
+	if err != nil {
+		return err
+	}
+	problem := "its rolling update goes first"
+	if action.Type == dv1.GracefulActionScaleDown {
+		problem = "its last scale-in goes first"
+	}
+	return sc.HoldScaleIn(est, st, problem, condition.Wait(condition.ReasonWaitReplicas, errors.New(cmp.Or(action.LastMessage, string(action.Phase)))))
+}
+
+// waitForRemoval returns a ScaleInHeld error while FE still lists a backend of
+// the pods from ordinal first up to end that has just been dropped. A pod that
+// starts now would find itself in that list and not join Doris.
+func (dcgs *DisaggregatedComputeGroupsController) waitForRemoval(ctx context.Context, cluster *dv1.DorisDisaggregatedCluster, sts string, first, end int32) error {
+	returns := func(host string) bool {
+		pod, _, _ := strings.Cut(host, ".")
+		ordinal := int32(extractOrdinal(pod))
+		return pod == fmt.Sprintf("%s-%d", sts, ordinal) && first <= ordinal && ordinal < end
+	}
+	recent := false
+	if dcgs.dropped != nil {
+		dcgs.dropped.Range(func(key, at any) bool {
+			recent = returns(key.(string)) && time.Since(at.(time.Time)) < droppedTTL
+			return !recent
+		})
+	}
+	if !recent {
+		return nil
+	}
+	wait := func(err error) error {
+		return &sc.ScaleInHeld{Err: condition.Wait(condition.ReasonWaitReplicas,
+			fmt.Errorf("%s gets %d replicas after the backends of the last scale-in are gone from Doris: %w", sts, end, err))}
+	}
+	db, err := dcgs.getMasterSqlClient(ctx, cluster)
+	if err != nil {
+		return wait(err)
+	}
+	defer db.Close()
+	nodes, err := db.ShowBackends()
+	if err != nil {
+		return wait(err)
+	}
+	for _, node := range nodes {
+		if returns(node.Host) && dcgs.droppedRecently(node) {
+			return wait(fmt.Errorf("the master FE still lists %s", node.Host))
+		}
+	}
+	return nil
+}
 
 func (dcgs *DisaggregatedComputeGroupsController) preApplyStatefulSet(ctx context.Context, st, est *appv1.StatefulSet, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) error {
 	var cgStatus *dv1.ComputeGroupStatus
@@ -46,7 +162,7 @@ func (dcgs *DisaggregatedComputeGroupsController) preApplyStatefulSet(ctx contex
 
 	switch optType {
 	case "scaleDown":
-		if cluster.Spec.EnableDecommission {
+		if handsOver(cluster, cg) {
 			return nil // The persistent MS-driven state machine owns this operation.
 		}
 		err := dcgs.scaleOut(ctx, cgStatus, cluster, cg)
@@ -267,21 +383,4 @@ func getScaledOutBENode(
 		}
 	}
 	return dropNodes, nil
-}
-
-// if in decommission, skip apply statefulset.
-func skipApplyStatefulset(ddc *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) bool {
-	var cgStatus *dv1.ComputeGroupStatus
-	uniqueId := cg.UniqueId
-	for i := range ddc.Status.ComputeGroupStatuses {
-		if ddc.Status.ComputeGroupStatuses[i].UniqueId == uniqueId {
-			cgStatus = &ddc.Status.ComputeGroupStatuses[i]
-			break
-		}
-	}
-
-	if cgStatus.Phase == dv1.Decommissioning {
-		return true
-	}
-	return false
 }

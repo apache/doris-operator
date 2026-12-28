@@ -18,6 +18,7 @@ package k8s_test
 
 import (
 	"context"
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -77,6 +78,21 @@ func TestApplyRejectsForeignOwnedResource(t *testing.T) {
 					}
 				}
 			})
+		}
+	}
+}
+
+// cg-1 and cg_1 are one compute group, and both could write the same Service. A
+// Service of any other group is refused.
+func TestServiceOfAnotherComputeGroup(t *testing.T) {
+	service := func(id string) *corev1.Service {
+		labels := map[string]string{dv1.DorisDisaggregatedClusterName: "d", dv1.DorisDisaggregatedComputeGroupUniqueId: id}
+		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "d-cg-1", Namespace: "test", Labels: labels,
+			OwnerReferences: []metav1.OwnerReference{{Kind: "DorisDisaggregatedCluster", Name: "d", UID: "d"}}}, Spec: corev1.ServiceSpec{Selector: labels}}
+	}
+	for id, ok := range map[string]bool{"cg-1": true, "cg_1": true, "cg1": false, "cg-2": false} {
+		if err := k8s.ValidateServiceOwnership(service("cg_1"), service(id)); (err == nil) != ok {
+			t.Errorf("Service of %s for cg_1: got %v", id, err)
 		}
 	}
 }
