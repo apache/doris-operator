@@ -866,7 +866,7 @@ func ReadMigrationStatus(ctx context.Context, c client.Client, cluster client.Ob
 		if !status.Migrating && !permissionCheckFailed(pod) {
 			continue
 		}
-		if reason := stuckPodReason(pod); reason != "" {
+		if reason := StuckPodReason(pod); reason != "" {
 			if stuck++; stuck <= maxWaitingPods {
 				// The first Pod with a failed check says how to resolve it.
 				if hint := checkFailureHint(pod, state.Attempt, token, passed); hint != "" && !hinted {
@@ -887,16 +887,16 @@ func ReadMigrationStatus(ctx context.Context, c client.Client, cluster client.Ob
 
 func permissionCheckFailed(pod *corev1.Pod) bool {
 	return slices.ContainsFunc(pod.Status.InitContainerStatuses, func(s corev1.ContainerStatus) bool {
-		return s.Name == permissionCheckName && inBackOff(s)
+		return s.Name == permissionCheckName && InBackOff(s)
 	})
 }
 
 const crashLoopBackOff = "CrashLoopBackOff"
 
-// inBackOff reports whether a container failed and waits for its next start. Since
+// InBackOff reports whether a container failed and waits for its next start. Since
 // Kubernetes 1.35, its state stays Terminated until that start, or for a minute if
 // the start is further away, and only then becomes Waiting.
-func inBackOff(s corev1.ContainerStatus) bool {
+func InBackOff(s corev1.ContainerStatus) bool {
 	if w := s.State.Waiting; w != nil {
 		return w.Reason == crashLoopBackOff
 	}
@@ -941,9 +941,9 @@ func checkFailureHint(pod *corev1.Pod, attempt *migrationAttempt, token string, 
 	return hint
 }
 
-// stuckPodReason describes why a Pod that is not Ready cannot start without a
+// StuckPodReason describes why a Pod that is not Ready cannot start without a
 // change, or returns "" when it is Ready or still starting normally.
-func stuckPodReason(pod *corev1.Pod) string {
+func StuckPodReason(pod *corev1.Pod) string {
 	if slices.ContainsFunc(pod.Status.Conditions, func(c corev1.PodCondition) bool {
 		return c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue
 	}) || !pod.DeletionTimestamp.IsZero() {
@@ -961,7 +961,7 @@ func stuckPodReason(pod *corev1.Pod) string {
 	}{{"init container", pod.Status.InitContainerStatuses}, {"container", pod.Status.ContainerStatuses}} {
 		for _, s := range statuses.list {
 			reason := ""
-			if inBackOff(s) {
+			if InBackOff(s) {
 				reason = crashLoopBackOff
 			} else if s.State.Waiting != nil {
 				reason = s.State.Waiting.Reason

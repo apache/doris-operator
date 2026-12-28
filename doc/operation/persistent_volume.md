@@ -9,6 +9,8 @@ PV provides a variety of storage types, mainly divided into two categories: netw
 
 By default, the Operator uses `emptyDir` for metadata, data files and logs when no PVC is configured. These files survive a container restart but are lost when Kubernetes removes the Pod.
 
+We recommend a PVC for the FE metadata in test and production environments alike. The metadata holds all databases, tables and users. Configure it before you create the cluster, because Kubernetes cannot add a volume to the Pods of an existing cluster. In a `DorisDisaggregatedCluster`, the Operator [does not replace FEs without one](upgrade_order.md#fes-without-a-persistent-volume).
+
 Recommended node directory type for persistent storage:
 * FE: doris-meta, log
 * BE: storage, log

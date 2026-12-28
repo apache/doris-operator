@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
-	"strconv"
+	"slices"
+	"strings"
+	"time"
 
 	v1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -40,18 +42,22 @@ import (
 
 const feActionKey = resource.FrontendActionAnnotation
 
+// These guides describe what the Operator leaves to the user.
+const (
+	guides       = "https://github.com/apache/doris-operator/blob/master/doc/operation/"
+	noVolumeHelp = guides + "upgrade_order.md#fes-without-a-persistent-volume"
+	roleHelp     = guides + "scale_up_down.md#change-the-role-of-an-fe"
+)
+
 // The UID is the durable boundary between selecting and waiting for rejoin.
 // A successful delete never needs a second write to record its outcome.
 type feAction struct {
 	Pod       string    `json:"pod"`
 	UID       types.UID `json:"uid"`
-	Revision  string    `json:"revision"`
 	Master    string    `json:"master"`
 	ClusterID string    `json:"clusterId"`
 	Start     string    `json:"start"`
 	Journal   int64     `json:"journal"`
-	// The failed replacement UID, or the removed UID if admission prevented creation.
-	RetryUID types.UID `json:"retryUID,omitempty"`
 }
 
 func (dfc *DisaggregatedFEController) reader() client.Reader {
@@ -77,11 +83,8 @@ func loadAction(sts *appsv1.StatefulSet) (*feAction, error) {
 	a := &feAction{Journal: -1}
 	if err := json.Unmarshal([]byte(raw), a); err != nil ||
 		a.UID == "" || a.Pod == "" || a.Start == "" || a.ClusterID == "" ||
-		a.Master == "" || a.Journal < 0 || a.Revision == "" {
+		a.Master == "" || a.Journal < 0 {
 		return nil, blockFE("invalid %s annotation on %s, restore its last valid value", feActionKey, sts.Name)
-	}
-	if a.Revision != sts.Status.UpdateRevision && a.RetryUID == "" {
-		return nil, blockFE("FE target revision changed unexpectedly during replacement of %s", a.Pod)
 	}
 	return a, nil
 }
@@ -122,49 +125,26 @@ func (dfc *DisaggregatedFEController) readFrontends(ctx context.Context, ddc *v1
 	return db.ShowFrontends()
 }
 
-// Use the live topology, even when the user has queued a scale or election
-// change. The metadata path may use a generated persistentVolumes claim name.
-func rolloutTopology(sts *appsv1.StatefulSet, metaPath string) (int32, error) {
-	var voters int64
-	persistent := false
+// persistentMetadata reports whether the metadata of an FE outlives its Pod. The
+// volume can also hold a parent of metaPath.
+func persistentMetadata(sts *appsv1.StatefulSet, metaPath string) bool {
+	claims := resource.ClaimNames(sts.Spec.VolumeClaimTemplates)
 	for _, c := range sts.Spec.Template.Spec.Containers {
 		if c.Name != resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME {
 			continue
 		}
-		for _, env := range c.Env {
-			if env.Name == resource.ENV_FE_ELECT_NUMBER {
-				voters, _ = strconv.ParseInt(env.Value, 10, 32)
-			}
-		}
 		for _, m := range c.VolumeMounts {
-			if m.MountPath != metaPath || m.ReadOnly {
-				continue
-			}
-			for _, claim := range sts.Spec.VolumeClaimTemplates {
-				if claim.Name == m.Name {
-					persistent = true
-				}
+			if !m.ReadOnly && slices.Contains(claims, m.Name) && resource.InsideAny(metaPath, []string{m.MountPath}) {
+				return true
 			}
 		}
 	}
-	if !persistent {
-		return 0, blockFE("automatic FE replacement requires a PVC mounted at meta_dir (%s)", metaPath)
-	}
-	if voters < 1 || voters == 2 || int32(voters) > *sts.Spec.Replicas {
-		return 0, blockFE("cannot safely roll %d FEs with electionNumber=%d", *sts.Spec.Replicas, voters)
-	}
-	return int32(voters), nil
+	return false
 }
 
 // Re-read the real Pods for every decision. A matching label alone does
 // not confer ownership, and a missing ordinal is never safe to skip.
 func (dfc *DisaggregatedFEController) rolloutPods(ctx context.Context, sts *appsv1.StatefulSet) ([]*corev1.Pod, error) {
-	return dfc.rolloutPodsExcept(ctx, sts, "")
-}
-
-// The only allowed absence is the selected ordinal during a template repair.
-// All deletion decisions still require the complete set.
-func (dfc *DisaggregatedFEController) rolloutPodsExcept(ctx context.Context, sts *appsv1.StatefulSet, missing string) ([]*corev1.Pod, error) {
 	var list corev1.PodList
 	if err := dfc.reader().List(ctx, &list, client.InNamespace(sts.Namespace), client.MatchingLabels(sts.Spec.Selector.MatchLabels)); err != nil {
 		return nil, err
@@ -176,19 +156,12 @@ func (dfc *DisaggregatedFEController) rolloutPodsExcept(ctx context.Context, sts
 			byName[p.Name] = p
 		}
 	}
-	expected := int(*sts.Spec.Replicas)
-	if missing != "" {
-		expected--
-	}
-	if len(byName) != expected {
-		return nil, waitFE("waiting for exactly %d FE Pods", expected)
+	if len(byName) != int(*sts.Spec.Replicas) {
+		return nil, waitFE("waiting for exactly %d FE Pods", *sts.Spec.Replicas)
 	}
 	pods := make([]*corev1.Pod, 0, len(byName))
 	for i := range *sts.Spec.Replicas {
 		name := fmt.Sprintf("%s-%d", sts.Name, i)
-		if name == missing {
-			continue
-		}
 		pod := byName[name]
 		if pod == nil || pod.UID == "" || !pod.DeletionTimestamp.IsZero() || pod.Labels[appsv1.ControllerRevisionHashLabelKey] == "" {
 			return nil, waitFE("waiting for FE Pod %s and its revision", name)
@@ -234,18 +207,21 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 	if sts.Status.ObservedGeneration < sts.Generation || sts.Status.UpdateRevision == "" {
 		return waitFE("waiting for the FE StatefulSet controller to observe its template")
 	}
-	if !active {
-		// A rollout that an administrator halted waits for the next change.
-		if sts.Status.UpdatedReplicas == *sts.Spec.Replicas || resource.RolloutPaused(sts) {
-			return nil
+	// A rollout that an administrator halted waits for the next change.
+	if !active && (sts.Status.UpdatedReplicas == *sts.Spec.Replicas || resource.RolloutPaused(sts)) {
+		return nil
+	}
+	// The rollout goes on with the newest template, which can be the correction of
+	// the one that it began with. Only the number of FEs waits for its end.
+	dfc.RestrictConditionsEqual(desired, sts)
+	if kept := keepCount(desired, sts); !resource.StatefulsetDeepEqualWithKey(kept, sts, v1.DisaggregatedSpecHashValueAnnotation, false) {
+		if !active {
+			return nil // the ordinary path applies it, even if a scale-in has to wait
 		}
-		// No delete has been authorized yet. A template correction or
-		// revert can resolve a blocked preflight without touching a Pod.
-		// Only a change of the FE count alone waits for the rollout.
-		dfc.RestrictConditionsEqual(desired, sts)
-		if !resource.StatefulsetDeepEqualWithKey(keepCount(desired, sts), sts, v1.DisaggregatedSpecHashValueAnnotation, false) {
-			return nil
+		if _, err := dfc.applyStatefulSet(ctx, kept, ddc); err != nil {
+			return err
 		}
+		return waitFE("waiting for the FE StatefulSet controller to observe its template")
 	}
 	action, err := loadAction(sts)
 	if err != nil {
@@ -253,9 +229,6 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 	}
 	pods, err := dfc.rolloutPods(ctx, sts)
 	if err != nil {
-		if action != nil && sts.Spec.Template.Spec.PriorityClassName != "" && desired.Spec.Template.Spec.PriorityClassName != sts.Spec.Template.Spec.PriorityClassName {
-			return dfc.correctMissingPriority(ctx, ddc, sts, action, desired.Spec.Template.Spec.PriorityClassName)
-		}
 		return err
 	}
 	rev := sts.Status.UpdateRevision
@@ -273,28 +246,32 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 		return nil
 	}
 	if active && current == nil {
-		return blockFE("selected FE is outside the StatefulSet")
-	}
-	// A class can disappear after selection. When the original Pod is
-	// still present, discard only that selection before applying a correction.
-	if active && current.UID == action.UID && desired.Spec.Template.Spec.PriorityClassName != sts.Spec.Template.Spec.PriorityClassName {
-		return dfc.saveAction(ctx, sts, nil)
+		return dfc.saveAction(ctx, sts, nil) // scaled in
 	}
 	config, err := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
 	if err != nil {
 		return err
 	}
-	voters, err := rolloutTopology(sts, dfc.GetFEMetaPath(config))
-	if err != nil {
+	metaPath := dfc.GetFEMetaPath(config)
+	persistent := persistentMetadata(sts, metaPath)
+	// An FE that a scale-in removes does not have to start again.
+	staying := pods[:min(len(pods), int(*desired.Spec.Replicas))]
+	if p := brokenFE(staying, rev, persistent); p != nil {
+		return dfc.removePod(ctx, ddc, sts, p)
+	}
+	if err := failedFE(staying, rev); err != nil {
 		return err
 	}
-	for _, p := range pods {
-		if !sc.PodReadyForService(p) && p != current {
-			return waitFE("waiting for %s to be Ready", p.Name)
-		}
+	waiting := unreadyFEs(staying)
+	if *desired.Spec.Replicas != *sts.Spec.Replicas && len(waiting) == 0 && (!persistent || len(unreadyFEs(pods)) != 0) {
+		return nil // the rollout cannot go on before the number of FEs changes
 	}
-	if active && !sc.PodReadyForService(current) {
-		return dfc.recoverReplacement(ctx, ddc, desired, sts, current, action, voters)
+	if !persistent {
+		return blockFE("the FE metadata (meta_dir = %s) is not on a persistent volume. An FE loses it with its Pod, and can then start a new, empty cluster. "+
+			"The Operator therefore does not replace the FEs. Do not delete their Pods. For the steps of this change, see %s", metaPath, noVolumeHelp)
+	}
+	if len(waiting) != 0 {
+		return waitFE("waiting for %s to be Ready", strings.Join(waiting, ", "))
 	}
 	rows, err := dfc.readFrontends(ctx, ddc, config)
 	if err != nil {
@@ -304,9 +281,12 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 		klog.Warningf("Cannot read FE membership for %s/%s: %v", ddc.Namespace, ddc.Name, err)
 		return waitFE("cannot read SHOW FRONTENDS from the current master, check FE connectivity and credentials")
 	}
-	g, err := frontendGroup(pods, rows, sts.Spec.ServiceName, voters)
+	g, err := frontendGroup(pods, rows, sts.Spec.ServiceName, ddc.GetElectionNumber())
 	if err != nil {
 		if _, held := condition.From(err); held {
+			if *desired.Spec.Replicas > *sts.Spec.Replicas {
+				return nil // the new FEs can be the ones that have to vote
+			}
 			return err
 		}
 		return condition.Wait(condition.ReasonWaitFERollout, err)
@@ -324,9 +304,7 @@ func (dfc *DisaggregatedFEController) advanceRollout(ctx context.Context, ddc *v
 		if current.UID != a.UID {
 			// The original may have been replaced by an administrator, or
 			// the controller may have restarted immediately after Delete.
-			if current.Labels[appsv1.ControllerRevisionHashLabelKey] != rev && current.UID != a.RetryUID {
-				return waitFE("waiting for %s on revision %s", a.Pod, rev)
-			}
+			// If the template changed since, this Pod is selected again below.
 			for _, m := range g.members {
 				if m.pod.Name == a.Pod && (feStart(m.row) == a.Start || m.journal < a.Journal) {
 					return waitFE("waiting for a new %s process to replay journal %d", a.Pod, a.Journal)
@@ -350,7 +328,7 @@ func (dfc *DisaggregatedFEController) advanceRollout(ctx context.Context, ddc *v
 		return dfc.saveAction(ctx, sts, nil)
 	}
 	return dfc.saveAction(ctx, sts, &feAction{
-		Pod: next.pod.Name, UID: next.pod.UID, Revision: rev, Master: g.master.pod.Name,
+		Pod: next.pod.Name, UID: next.pod.UID, Master: g.master.pod.Name,
 		Start: feStart(next.row), ClusterID: g.master.row.ClusterId, Journal: g.master.journal,
 	})
 }
@@ -372,10 +350,14 @@ func (dfc *DisaggregatedFEController) deleteFE(ctx context.Context, ddc *v1.Dori
 		return err
 	}
 	for i, p := range pods {
-		if p.Name != pod.Name && (!sc.PodReadyForService(p) || (g != nil && p.UID != g.members[i].pod.UID)) {
+		if p.Name != pod.Name && (!sc.PodReadyForService(p) || p.UID != g.members[i].pod.UID) {
 			return waitFE("FE Pod %s changed, rechecking before deletion", p.Name)
 		}
 	}
+	return dfc.removePod(ctx, ddc, sts, pod)
+}
+
+func (dfc *DisaggregatedFEController) removePod(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, sts *appsv1.StatefulSet, pod *corev1.Pod) error {
 	// The class may have been deleted since the template was published.
 	if err := runtimeuser.AdmitPriorityClass(ctx, dfc.K8sclient, ddc, sts, sts); err != nil {
 		return err
@@ -387,93 +369,94 @@ func (dfc *DisaggregatedFEController) deleteFE(ctx context.Context, ddc *v1.Dori
 	return waitFE("waiting for replacement of %s", pod.Name)
 }
 
-// A rejected replacement has no Pod UID to pass to recoverReplacement.
-// Change only the priority on the live template. Preserve the selected
-// ordinal's SQL and journal baseline and require a full rejoin before deletion.
-func (dfc *DisaggregatedFEController) correctMissingPriority(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, sts *appsv1.StatefulSet, a *feAction, name string) error {
-	others, err := dfc.rolloutPodsExcept(ctx, sts, a.Pod)
-	if err != nil {
-		return err
-	}
-	for _, other := range others {
-		if !sc.PodReadyForService(other) {
-			return waitFE("waiting for %s to be Ready", other.Name)
-		}
-	}
-	next := sts.DeepCopy()
-	next.Spec.Template.Spec.PriorityClassName = name
-	if err := runtimeuser.AdmitPriorityClass(ctx, dfc.K8sclient, ddc, sts, next); err != nil {
-		return err
-	}
-	// The removed UID identifies this retry until the new revision is observed.
-	a.RetryUID = a.UID
-	if err := a.annotate(next); err != nil {
-		return err
-	}
-	if err := dfc.K8sclient.Patch(ctx, next, client.MergeFromWithOptions(sts, client.MergeFromWithOptimisticLock{})); err != nil {
-		return err
-	}
-	return waitFE("waiting for %s with the corrected priority class", a.Pod)
-}
+type feProcess int
 
-// A bad image cannot become Ready to complete the pinned rollout. Accept
-// a correction for this ordinal only when its FE container is not running.
-// Keep the original SQL baseline and record the failed UID before retrying.
-func (dfc *DisaggregatedFEController) recoverReplacement(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, desired, sts *appsv1.StatefulSet, pod *corev1.Pod, a *feAction, voters int32) error {
-	if pod.UID == a.UID || !failedReplacement(pod) {
-		return waitFE("waiting for %s to be Ready", pod.Name)
-	}
-	if a.RetryUID == pod.UID && pod.Labels[appsv1.ControllerRevisionHashLabelKey] != sts.Status.UpdateRevision {
-		return dfc.deleteFE(ctx, ddc, sts, pod, nil)
-	}
-	if ddc.GetElectionNumber() != voters {
-		return blockFE("restore electionNumber=%d before correcting the failed FE template", voters)
-	}
-	desired.Spec.Replicas = sts.Spec.Replicas
-	desired.Spec.UpdateStrategy = sts.Spec.UpdateStrategy
-	dfc.RestrictConditionsEqual(desired, sts)
-	if resource.StatefulsetDeepEqualWithKey(desired, sts, v1.DisaggregatedSpecHashValueAnnotation, false) {
-		return blockFE("%s failed to start, correct or roll back the FE template", pod.Name)
-	}
-	a.RetryUID = pod.UID
-	if err := a.annotate(desired); err != nil {
-		return err
-	}
-	if _, err := dfc.applyStatefulSet(ctx, desired, ddc); err != nil {
-		return err
-	}
-	return waitFE("waiting for corrected FE template for %s", pod.Name)
-}
+const (
+	feNew      feProcess = iota // it has not run in this Pod, so there is no metadata yet without a volume
+	feDown                      // it does not run
+	feStarting                  // it runs, but its port has never opened
+	feUp                        // it can vote, even if it is not Ready
+)
 
-// Init containers such as check-volume-permissions also use the FE image.
-// A failed sidecar alone must never trigger a restart of a running FE.
-func failedReplacement(pod *corev1.Pod) bool {
-	failed := func(cs corev1.ContainerStatus) bool {
-		if cs.State.Waiting == nil {
-			return false
+// backoffReset is how long a container has to run until kubelet starts it again
+// without a delay.
+const backoffReset = 10 * time.Minute
+
+// processOf tells the state of the FE process of a Pod. One that exits for the first
+// time or after a long run is starting, because kubelet starts it again at once. A
+// master exits like this when it loses the majority.
+func processOf(pod *corev1.Pod) feProcess {
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name != resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME {
+			continue
 		}
-		switch cs.State.Waiting.Reason {
-		case "ErrImagePull", "ImagePullBackOff", "InvalidImageName", "CrashLoopBackOff", "CreateContainerConfigError", "CreateContainerError":
-			return true
-		}
-		return false
-	}
-	for _, cs := range pod.Status.ContainerStatuses {
-		if cs.Name == resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME {
-			if cs.State.Running != nil {
-				return false
-			}
-			if failed(cs) {
-				return true
-			}
+		exit := c.State.Terminated
+		switch {
+		case c.State.Running != nil && ptr.Deref(c.Started, true):
+			return feUp
+		case c.State.Running != nil,
+			exit != nil && (c.RestartCount == 0 || exit.StartedAt.Unix() > 0 && exit.FinishedAt.Sub(exit.StartedAt.Time) > backoffReset):
+			return feStarting
+		case exit != nil, c.RestartCount != 0, c.LastTerminationState.Terminated != nil:
+			return feDown
 		}
 	}
 	if pod.Status.Phase == corev1.PodPending {
-		for _, cs := range pod.Status.InitContainerStatuses {
-			if failed(cs) {
-				return true
-			}
+		return feNew
+	}
+	return feDown
+}
+
+func outdatedFE(pod *corev1.Pod, revision string) bool {
+	return pod.Labels[appsv1.ControllerRevisionHashLabelKey] != revision
+}
+
+func unreadyFEs(pods []*corev1.Pod) []string {
+	var names []string
+	for _, p := range pods {
+		if !sc.PodReadyForService(p) {
+			names = append(names, p.Name)
 		}
 	}
-	return false
+	return names
+}
+
+// brokenFE returns the outdated FE to replace although not every FE is Ready, as
+// after the correction of a template with which FEs failed. An FE that is down does
+// not vote. All of these go first, without waiting for each other, because they can
+// need each other for a majority. An FE that runs can vote without being Ready, so
+// it goes only when no other FE is on its way up. Without a persistent volume, only
+// an FE that has never run can go.
+func brokenFE(pods []*corev1.Pod, revision string, persistent bool) *corev1.Pod {
+	var running *corev1.Pod
+	starting := false
+	for _, p := range slices.Backward(pods) {
+		if sc.PodReadyForService(p) {
+			continue
+		}
+		process := processOf(p)
+		switch {
+		case process == feStarting || !outdatedFE(p, revision):
+			starting = true
+		case process == feNew || process == feDown && persistent:
+			return p
+		case running == nil:
+			running = p
+		}
+	}
+	if starting || !persistent {
+		return nil
+	}
+	return running
+}
+
+// failedFE returns an error for an FE that cannot start with the newest template.
+func failedFE(pods []*corev1.Pod, revision string) error {
+	for _, p := range pods {
+		if reason := runtimeuser.StuckPodReason(p); reason != "" && !outdatedFE(p, revision) {
+			return blockFE("%s does not start: %s. The rollout goes on when it starts, or when you correct feSpec or its ConfigMaps. The other FEs keep running until then",
+				p.Name, strings.TrimSuffix(strings.TrimPrefix(reason, "is "), "."))
+		}
+	}
+	return nil
 }

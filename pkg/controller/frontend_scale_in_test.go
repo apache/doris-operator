@@ -184,7 +184,7 @@ func TestDisaggregatedElectionNumberAlone(t *testing.T) {
 	for range 3 {
 		w.reconcile()
 	}
-	w.expectBlocked(condition.ReasonFERolloutBlocked, "d-fe-1 is registered as FOLLOWER, which does not match electionNumber = 1", "Set it to the number of FEs with Role FOLLOWER in SHOW FRONTENDS")
+	w.expectBlocked(condition.ReasonFERolloutBlocked, "electionNumber = 1, but in Doris 3 FEs vote (d-fe-0, d-fe-1, d-fe-2). ", "Set it to 3, or first change the roles")
 	w.expectFE(3, 0)
 	w.change(func() { w.setFE(3, 3) })
 	for range 3 {
@@ -226,7 +226,7 @@ func TestDisaggregatedCorrectionDuringScaleIn(t *testing.T) {
 	for range 3 {
 		w.reconcile()
 	}
-	w.expectBlocked(condition.ReasonFERolloutBlocked, "d-fe-1 is registered as FOLLOWER, which does not match electionNumber = 1")
+	w.expectBlocked(condition.ReasonFERolloutBlocked, "electionNumber = 1, but in Doris 3 FEs vote (d-fe-0, d-fe-1, d-fe-2), and d-fe-3 does not")
 	w.change(func() { w.setFE(3, 3) })
 	w.reconcile()
 	w.expectBlocked(condition.ReasonScaleInBlocked, "d-fe stays at 4 replicas instead of 3, because Doris did not remove an observer")

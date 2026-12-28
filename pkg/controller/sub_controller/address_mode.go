@@ -31,6 +31,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -285,7 +286,7 @@ func needIPMode(pods []corev1.Pod) bool {
 			works = true
 		}
 		for _, c := range pod.Status.ContainerStatuses {
-			fails = fails || c.State.Waiting != nil && c.State.Waiting.Reason == "CrashLoopBackOff"
+			fails = fails || runtimeuser.InBackOff(c)
 		}
 	}
 	return !works && !fails

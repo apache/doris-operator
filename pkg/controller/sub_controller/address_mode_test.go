@@ -278,6 +278,12 @@ func TestCheckFQDNMigration(t *testing.T) {
 		return corev1.Pod{Spec: corev1.PodSpec{Containers: []corev1.Container{feContainer(mode)}}, Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{status}}}
 	}
 	const ip, fqdn = resource.START_MODEL_IP, resource.START_MODEL_FQDN
+	exited := func(restarts int32) corev1.Pod {
+		p := pod(ip, false, "")
+		p.Status.ContainerStatuses[0].RestartCount = restarts
+		p.Status.ContainerStatuses[0].State.Terminated = &corev1.ContainerStateTerminated{ExitCode: 1}
+		return p
+	}
 	unreachable := errors.New("connection refused")
 	loginFailed := condition.Block(condition.ReasonManagementLoginFailed, errors.New("FE rejected the management login"))
 	for _, tc := range []struct {
@@ -304,6 +310,8 @@ func TestCheckFQDNMigration(t *testing.T) {
 		{name: "FE has no Pod and lists no frontend", reason: condition.ReasonAddressModeMismatch, message: cannot},
 		{name: "FE works in FQDN mode and rejects the login", err: loginFailed, pods: []corev1.Pod{pod(fqdn, true, ""), pod(ip, false, "")}},
 		{name: "FE keeps failing in IP mode", err: unreachable, pods: []corev1.Pod{pod(ip, false, ""), pod(ip, false, "CrashLoopBackOff")}},
+		{name: "FE keeps failing in IP mode, Kubernetes 1.35", err: unreachable, pods: []corev1.Pod{pod(ip, false, ""), exited(1)}},
+		{name: "FE failed once in IP mode", err: unreachable, pods: []corev1.Pod{exited(0)}, reason: condition.ReasonAddressModeMismatch, message: cannot},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAddressModeFixture("enable_fqdn_mode = true\n")

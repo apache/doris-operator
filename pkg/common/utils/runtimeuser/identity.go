@@ -350,7 +350,7 @@ func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet
 				}
 			}
 		}
-		starting = starting || (pod.DeletionTimestamp.IsZero() && stuckPodReason(&pod) == "")
+		starting = starting || (pod.DeletionTimestamp.IsZero() && StuckPodReason(&pod) == "")
 		for _, status := range pod.Status.ContainerStatuses {
 			if status.Name != main.Name || status.ImageID == "" {
 				continue
