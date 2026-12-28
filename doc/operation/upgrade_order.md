@@ -223,7 +223,8 @@ than half of the voting FEs have to be alive, so this needs three voting FEs. Th
    Go on with the next FE when `SHOW FRONTENDS` lists this one again with `Alive` and
    `Join` `true`, and its Pod is Ready.
 4. The master is the last one. Stop its FE process, for example in `fe-0`. The container
-   starts again and keeps the metadata, and another FE becomes the master.
+   starts again and keeps the metadata, and another FE becomes the master. The command ends
+   with `exit code 137`, because the container stops with the process.
 
    ```sh
    kubectl -n default exec test-disaggregated-cluster-fe-0 -c fe -- /opt/apache-doris/fe/bin/stop_fe.sh
