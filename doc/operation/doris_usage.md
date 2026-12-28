@@ -1,16 +1,17 @@
 # Connect to Doris and check the cluster
 
 The [sample installation](../../README.md#installation) creates a
-`DorisCluster` named `doriscluster-sample` in your current namespace.
-Run the following commands in that namespace, or add `-n <namespace>`
-to each `kubectl` command.
+`DorisCluster` named `doriscluster-sample-storageclass1` in your current
+namespace. Set `cluster` to the name of your cluster. Run the following
+commands in its namespace, or add `-n <namespace>` to each `kubectl` command.
 
 ## Check Kubernetes resources
 
 ```sh
-kubectl get doriscluster doriscluster-sample
+cluster=doriscluster-sample-storageclass1
+kubectl get doriscluster "$cluster"
 kubectl get pods -o wide
-kubectl get service doriscluster-sample-fe-service
+kubectl get service "${cluster}-fe-service"
 ```
 
 Check that the expected FE and BE Pods are ready. If a Pod stays pending
@@ -27,7 +28,7 @@ Forward a local port to the FE Service's MySQL query port. The default
 query port is 9030. Adjust the right side of the mapping if you changed it.
 
 ```sh
-kubectl port-forward service/doriscluster-sample-fe-service 19030:9030
+kubectl port-forward "service/${cluster}-fe-service" 19030:9030
 ```
 
 Keep the forwarding session open. In another terminal, replace `monitor`
