@@ -100,8 +100,8 @@ outdated Pod at a time in this order.
 2. Voting followers, highest ordinal first.
 3. The current master, if it still needs an update.
 
-For example, with four FEs, `electionNumber: 3` and `fe-1` as master, the
-order is `fe-3 → fe-2 → fe-0 → fe-1`. An election can change the order.
+For example, with four FEs, of which `fe-3` is an observer and `fe-1` the
+master, the order is `fe-3 → fe-2 → fe-0 → fe-1`. An election can change the order.
 The operator reads `SHOW FRONTENDS` on the master again before deleting
 each Pod. It checks Pod ownership, readiness, membership and voting roles.
 The delete is conditional on the original Pod UID and resource version.
@@ -114,13 +114,16 @@ Verify the outcome of an interrupted operation before retrying it.
 ### Before updating
 
 - Persist the configured FE `meta_dir` with `persistentVolume` or
-  `persistentVolumes`. A log PVC alone is insufficient. For an existing
-  `emptyDir` deployment, plan a metadata migration before updating. The
-  operator pauses automatic replacement to avoid discarding metadata.
-- Use at least three voters for a highly available rollout. Two voters cannot
-  retain a majority when one stops, so the operator blocks automatic replacement.
-  With one voter and any number of observers, expect downtime when the sole
-  voter restarts. A single FE Pod retains the native rolling update strategy.
+  `persistentVolumes`. A log PVC alone is insufficient. For FEs that exist
+  without such a volume, see
+  [FEs without a persistent volume](#fes-without-a-persistent-volume).
+- Use at least three voters for a highly available rollout. With one or two
+  voters, Doris has no majority while a voter restarts, so expect downtime. A
+  single FE Pod with a persistent volume retains the native rolling update strategy.
+- Set `electionNumber` to the number of FEs with the Role `FOLLOWER` in
+  `SHOW FRONTENDS`. It does not change the role of an FE that has joined. If the
+  numbers differ, the operator names the FEs and waits. See
+  [Change the role of an FE](scale_up_down.md#change-the-role-of-an-fe).
 - The operator needs SQL access to the FE Service and the elected master.
   The management user must be able to run `SHOW FRONTENDS`.
 - The default Pod termination grace period is 330 seconds. A shorter positive
@@ -130,14 +133,14 @@ Verify the outcome of an interrupted operation before retrying it.
 
 ### Tracking progress and recovery
 
-The operator records the selected Pod UID, revision, master, cluster ID,
-start time and a fixed master journal position in the StatefulSet annotation
+The operator records the selected Pod UID, master, cluster ID, start time
+and a fixed master journal position in the StatefulSet annotation
 `doris.disaggregated.cluster/fe-graceful-action`. This survives an operator
 restart. Before stopping a voter, the operator waits for voters to reach
 the recorded position. It takes a fresh position for each selection,
 including the final handoff. Writes can continue during catch-up.
 
-The replacement must have a new UID, the target revision and a Ready Pod.
+The replacement must have a new UID and a Ready Pod.
 The master must report a different FE start time, `Alive=true`, `Join=true`
 and replay through the saved position. `Join` does not matter for an observer,
 because Doris can list a running observer with `Join=false`. This check includes
@@ -153,9 +156,80 @@ kubectl -n <namespace> get events --field-selector reason=GracefulPodDeleted
 ```
 
 Missing or ambiguous membership, SQL failures or a lagging voter pause
-progress. There is no timeout that skips an unhealthy member. Scale and
-template changes normally wait for the current revision to finish. If a
-replacement fails to start, for example due to an image pull error, correct
-or revert the FE image in the cluster spec. The operator can retry that
-failed ordinal while retaining its original rejoin checks. A running FE
-that fails to rejoin needs diagnosis before the rollout can proceed.
+progress. There is no timeout that skips an unhealthy member.
+
+You can change the FE settings again during an update, for example to undo the
+change. The operator goes on with the newest settings, and replaces an FE a second
+time if needed. Only a change of `replicas` waits until the update is complete.
+
+If an FE cannot start with the new settings, for example due to an image pull
+error, the operator does not touch the FEs that work. The message of the
+`Reconciled` condition names the FE and the reason. Correct or revert the setting in
+the cluster spec or the ConfigMap. The operator then first replaces all FEs that do
+not run. It does not wait for `SHOW FRONTENDS` in between, because these FEs can need
+each other for a majority. A running FE that fails to rejoin needs diagnosis before
+the rollout can proceed.
+
+### FEs without a persistent volume
+
+Without a persistent volume at `meta_dir`, an FE loses its metadata with its Pod: the
+databases, tables and users. The new Pod has to copy them from the master. If `fe-0` does not
+find a master within 30 seconds, it starts a new, empty cluster, and clients that reach it
+miss all databases. The operator therefore does not replace an FE that runs without a
+volume, also if it is the only one, and `Reconciled` has the reason `FERolloutBlocked`. Do
+not delete such Pods without the steps below. Undo the change before you go back to
+Operator 26.0.1, which replaces the Pods at once. An FE that has never started has no
+metadata, and the operator replaces it as usual.
+
+We recommend a volume in test and production environments alike. Kubernetes cannot add
+one to the FEs of an existing cluster. Create a new cluster with `persistentVolume`, copy
+your data to it, and delete the old one.
+
+To apply a change to a cluster without volumes, replace its FEs yourself. At any time, more
+than half of the voting FEs have to be alive, so this needs three voting FEs. The steps use
+`test-disaggregated-cluster` in `default`.
+
+1. Compare the revision of each FE Pod with the newest one. Only FEs with another revision
+   need the following steps.
+
+   ```sh
+   kubectl -n default get sts test-disaggregated-cluster-fe -o jsonpath='{.status.updateRevision}{"\n"}'
+   kubectl -n default get pods -L controller-revision-hash
+   ```
+
+2. Check in `SHOW FRONTENDS` that all FEs are alive, and that three have the Role
+   `FOLLOWER`. If fewer have it, set both numbers. The new FEs join without a restart
+   of the others. Then let the observers among the first three FEs vote, with the steps in
+   [Change the role of an FE](scale_up_down.md#change-the-role-of-an-fe). This replaces
+   them too.
+
+   ```sh
+   kubectl -n default patch dorisdisaggregatedcluster test-disaggregated-cluster --type=merge -p '{"spec":{"feSpec":{"replicas":3,"electionNumber":3}}}'
+   ```
+
+3. Replace each FE that is not the master, one after the other. First drop it from Doris,
+   with the `Host` and `EditLogPort` from `SHOW FRONTENDS`. Use `DROP OBSERVER` for an observer.
+
+   ```sql
+   ALTER SYSTEM DROP FOLLOWER "test-disaggregated-cluster-fe-2.test-disaggregated-cluster-fe-internal.default.svc.cluster.local:9010";
+   ```
+
+   Doris refuses this during the first five minutes after the FE joined. Only if the
+   statement succeeds, delete the Pod at once:
+
+   ```sh
+   kubectl -n default delete pod test-disaggregated-cluster-fe-2
+   ```
+
+   Go on with the next FE when `SHOW FRONTENDS` lists this one again with `Alive` and
+   `Join` `true`, and its Pod is Ready.
+4. The master is the last one. Stop its FE process, for example in `fe-0`. The container
+   starts again and keeps the metadata, and another FE becomes the master. The command ends
+   with `exit code 137`, because the container stops with the process.
+
+   ```sh
+   kubectl -n default exec test-disaggregated-cluster-fe-0 -c fe -- /opt/apache-doris/fe/bin/stop_fe.sh
+   ```
+
+   When `SHOW FRONTENDS` lists another FE as the master and all FEs are alive, replace this
+   FE as in step 3.

@@ -244,7 +244,7 @@ func TestFERejoinBeforeNextDelete(t *testing.T) {
 	f.step(0)
 	for i, ordinal := range []int{3, 2, 0, 1} {
 		a := f.action()
-		if a == nil || a.UID != f.pods[ordinal].UID || a.Start != feStart(f.rows[ordinal]) || a.Journal != 100 || a.Revision != "new" {
+		if a == nil || a.UID != f.pods[ordinal].UID || a.Start != feStart(f.rows[ordinal]) || a.Journal != 100 {
 			t.Fatalf("step %d: bad baseline %+v", i, a)
 		}
 		if ordinal == 1 {
@@ -343,11 +343,6 @@ func TestRolloutRejectsDisruptions(t *testing.T) {
 			sts.Annotations[feActionKey] = "{"
 			f.must(f.c.K8sclient.Update(context.Background(), sts))
 		},
-		"revision drift": func(f *rolloutTest) {
-			sts := f.live()
-			sts.Status.UpdateRevision = "unknown"
-			f.must(f.c.K8sclient.Status().Update(context.Background(), sts))
-		},
 		"not observed": func(f *rolloutTest) {
 			sts := f.live()
 			sts.Status.ObservedGeneration--
@@ -378,14 +373,13 @@ func TestPriorityCorrectionForMissingFE(t *testing.T) {
 	f.step(1)
 	selected := f.action()
 	// No Pod exists to carry ImagePullBackOff or another startup error.
-	// A simultaneous image change must wait for the missing ordinal to rejoin.
 	f.ddc.Spec.FeSpec.PriorityClassName = ""
-	f.ddc.Spec.FeSpec.Image = "fe:queued"
+	f.ddc.Spec.FeSpec.Image = "fe:next"
 	f.desired = f.c.NewStatefulset(f.ddc, nil)
 	f.step(1)
 	live = f.live()
-	if live.Spec.Template.Spec.PriorityClassName != "" || live.Spec.Template.Spec.Containers[0].Image != "fe:new" {
-		t.Fatal("expected a priority-only correction")
+	if live.Spec.Template.Spec.PriorityClassName != "" || live.Spec.Template.Spec.Containers[0].Image != "fe:next" {
+		t.Fatal("the correction waits for the FE that cannot come back without it")
 	}
 	a := f.action()
 	if a == nil || a.UID != selected.UID || a.Journal != selected.Journal || a.ClusterID != selected.ClusterID {
@@ -412,17 +406,15 @@ func TestPendingSpecAndFailedImageRollback(t *testing.T) {
 	f.ddc.Spec.FeSpec.Replicas = ptr.To(int32(3))
 	f.ddc.Spec.FeSpec.Image = "fe:corrected"
 	f.desired = f.c.NewStatefulset(f.ddc, nil)
-	f.step(1)
+	f.step(0)
 	sts := f.live()
-	if *sts.Spec.Replicas != 4 || sts.Spec.Template.Spec.Containers[0].Image != "fe:new" {
-		t.Fatal("applied queued scale or image during rollout")
+	if *sts.Spec.Replicas != 4 || sts.Spec.Template.Spec.Containers[0].Image != "fe:corrected" {
+		t.Fatal("only the number of FEs has to wait for the rollout")
 	}
-	bad := f.replace(3, "new", false)
 	f.step(1)
-	sts = f.live()
-	if *sts.Spec.Replicas != 4 || sts.Spec.Template.Spec.Containers[0].Image != "fe:corrected" || f.action().RetryUID != bad.UID {
-		t.Fatal("failed image was not corrected in place")
-	}
+	bad := f.replace(3, "new", false)
+	f.ddc.Spec.FeSpec.Replicas = ptr.To(int32(4))
+	f.desired = f.c.NewStatefulset(f.ddc, nil)
 	sts.Status.UpdateRevision = "corrected"
 	f.must(f.c.K8sclient.Status().Update(context.Background(), sts))
 	f.step(2)
@@ -433,36 +425,8 @@ func TestPendingSpecAndFailedImageRollback(t *testing.T) {
 	f.step(2)
 	f.rows[3].LastStartTime = ptr.To("2026-10-01 10:01:00")
 	f.step(2)
-	if a := f.action(); a == nil || a.Pod != "db-fe-2" || a.Revision != "corrected" {
+	if a := f.action(); a == nil || a.Pod != "db-fe-2" {
 		t.Fatal(a)
-	}
-}
-
-func TestFEStorageAndTopology(t *testing.T) {
-	f := newRollout(t, 3, 1)
-	conf := map[string]interface{}{sc.FEMetaPathKey: "/custom/meta"}
-	f.ddc.Spec.FeSpec.PersistentVolume = nil
-	for name, volumes := range map[string][]v1.PersistentVolume{
-		"emptyDir":  nil,
-		"unrelated": {{MountPaths: []string{"/other"}}},
-		"custom":    {{MountPaths: []string{"/custom/meta"}}},
-	} {
-		f.ddc.Spec.FeSpec.PersistentVolumes = volumes
-		sts := f.c.NewStatefulset(f.ddc, conf)
-		_, err := rolloutTopology(sts, "/custom/meta")
-		if (err == nil) != (name == "custom") {
-			t.Fatalf("%s: %v", name, err)
-		}
-	}
-	f.ddc.Spec.FeSpec.PersistentVolume = &v1.PersistentVolume{}
-	f.ddc.Spec.FeSpec.ElectionNumber = ptr.To(int32(2))
-	if _, err := rolloutTopology(f.c.NewStatefulset(f.ddc, conf), "/custom/meta"); err == nil {
-		t.Fatal("two voters would lose quorum")
-	}
-	f.ddc.Spec.FeSpec.Replicas = ptr.To(int32(1))
-	f.ddc.Spec.FeSpec.ElectionNumber = nil
-	if f.c.NewStatefulset(f.ddc, nil).Spec.UpdateStrategy.Type != appsv1.RollingUpdateStatefulSetStrategyType {
-		t.Fatal("single FE should not require SQL to restart")
 	}
 }
 
@@ -509,17 +473,12 @@ func TestInitImageFailure(t *testing.T) {
 	bad.Status.ContainerStatuses[0].State.Waiting.Reason = "PodInitializing"
 	f.must(f.api.Status().Update(context.Background(), bad))
 	f.step(1)
-	if f.action().RetryUID != "" {
-		t.Fatal("retried without a corrected template")
-	}
 	f.desired.Spec.Template.Spec.Containers[0].Image = "fe:previous"
 	f.step(1)
-	if f.action().RetryUID != bad.UID {
+	f.observe("previous")
+	f.step(2)
+	if f.deleted[1] != bad.UID {
 		t.Fatal("stuck on init container image pull failure")
-	}
-	bad.Status.ContainerStatuses[0].State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
-	if failedReplacement(bad) {
-		t.Fatal("must not retry a running FE")
 	}
 }
 

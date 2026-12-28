@@ -285,13 +285,13 @@ func TestStuckPodReason(t *testing.T) {
 			"container be is waiting (CreateContainerConfigError)"},
 	} {
 		pod := &corev1.Pod{Status: tc.status}
-		if got := stuckPodReason(pod); got != tc.want {
+		if got := StuckPodReason(pod); got != tc.want {
 			t.Errorf("%s: got %q, want %q", tc.name, got, tc.want)
 		}
 	}
 	terminating := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{DeletionTimestamp: ptr.To(metav1.Now())}, Status: corev1.PodStatus{
 		ContainerStatuses: []corev1.ContainerStatus{{Name: "be", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}}}
-	if got := stuckPodReason(terminating); got != "" {
+	if got := StuckPodReason(terminating); got != "" {
 		t.Errorf("a terminating Pod is reported as stuck: %q", got)
 	}
 }

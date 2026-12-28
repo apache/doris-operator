@@ -198,7 +198,7 @@ Also decommission all of them before you remove `spec.cnSpec`.
 ### Remove FE Observers
 
 This section and the next one apply to `DorisCluster` and
-`DorisDisaggregatedCluster`. The first `electionNumber` FEs of a cluster vote: they
+`DorisDisaggregatedCluster`. The first `electionNumber` FEs of a new cluster vote: they
 have the Role `FOLLOWER` in `SHOW FRONTENDS`. All others have the Role `OBSERVER`.
 When you reduce `spec.feSpec.replicas`, the Operator asks Doris for the role of each
 FE that would stop:
@@ -212,8 +212,8 @@ FE that would stop:
 In the last two cases, the `Reconciled` condition is `False`, and its message and a
 Warning event name the reason. The Operator continues by itself as soon as the
 reason is gone. A `DorisDisaggregatedCluster` with several FEs also needs an answer of
-Doris before each FE is replaced. Until then, a new image or new resources are saved,
-but do not reach the FE Pods.
+Doris before it replaces an FE that works. Until then, a new image or new resources are
+saved, but do not reach the FE Pods.
 
 For example, to remove `fe-3` from a cluster with four FEs:
 
@@ -353,6 +353,43 @@ the cluster and start with step 3.
    kubectl -n default patch doriscluster doriscluster-sample --type=merge -p '{"spec":{"feSpec":{"replicas":1,"electionNumber":1}}}'
    kubectl -n default annotate doriscluster doriscluster-sample apache.org.doris/reconcile-paused-
    ```
+
+### Change the role of an FE
+
+An FE gets its role when it joins: it votes if the number in its Pod name is lower than
+`electionNumber`. A later change of `electionNumber` does not change the role. In a
+`DorisDisaggregatedCluster`, `electionNumber` has to match the number of voting FEs.
+Otherwise, the Operator does not replace FEs, and the message of the `Reconciled`
+condition names the FEs that vote. Either set `electionNumber` to their number, or let the
+FEs join again with the new role.
+
+For example, only `fe-0` votes in a cluster that was created without `electionNumber`. To
+let three FEs vote:
+
+1. Set both numbers. `fe-2` joins as a voting FE if the cluster had only two FEs.
+
+   ```sh
+   kubectl -n default patch dorisdisaggregatedcluster test-disaggregated-cluster --type=merge -p '{"spec":{"feSpec":{"replicas":3,"electionNumber":3}}}'
+   ```
+
+2. When all FEs are alive in `SHOW FRONTENDS`, drop an observer whose number is lower than
+   `electionNumber`, with its `Host` and `EditLogPort`. Doris refuses this during the first
+   five minutes after the FE joined.
+
+   ```sql
+   ALTER SYSTEM DROP OBSERVER "test-disaggregated-cluster-fe-1.test-disaggregated-cluster-fe-internal.default.svc.cluster.local:9010";
+   ```
+
+3. Delete its PVCs, if it has any, and its Pod. `kubectl -n default get pvc` lists them, for
+   example with the volume name `fe-meta`:
+
+   ```sh
+   kubectl -n default delete pvc --wait=false fe-meta-test-disaggregated-cluster-fe-1
+   kubectl -n default delete pod test-disaggregated-cluster-fe-1
+   ```
+
+4. The FE joins again and votes. When `SHOW FRONTENDS` lists it as alive with the Role
+   `FOLLOWER`, repeat steps 2 and 3 for the next observer.
 
 ## Disaggregated compute group decommission
 

@@ -461,5 +461,12 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 	if err := resource.MountManagementCSI(st, ddc); err != nil {
 		return nil, err
 	}
-	return resource.WithPodExtensions(st, &ddc.Spec.FeSpec.PodExtensions, "spec.feSpec")
+	if st, err = resource.WithPodExtensions(st, &ddc.Spec.FeSpec.PodExtensions, "spec.feSpec"); err != nil {
+		return nil, err
+	}
+	// Kubernetes replaces a single FE, but not one that loses its metadata with it.
+	if !persistentMetadata(st, dfc.GetFEMetaPath(confMap)) {
+		st.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.OnDeleteStatefulSetStrategyType}
+	}
+	return st, nil
 }

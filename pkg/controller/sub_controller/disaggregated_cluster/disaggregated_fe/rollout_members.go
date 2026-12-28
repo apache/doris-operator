@@ -18,6 +18,7 @@
 package disaggregated_fe
 
 import (
+	"cmp"
 	"fmt"
 	"strconv"
 	"strings"
@@ -25,13 +26,11 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/utils/ptr"
 )
 
-// The ordinal determines voting eligibility, never leadership. Keep the
-// members in ordinal order regardless of the order of either API response.
+// Keep the members in ordinal order regardless of the order of either API response.
 type feMember struct {
 	pod     *corev1.Pod
 	row     *mysql.Frontend
@@ -54,9 +53,6 @@ func feStart(row *mysql.Frontend) string {
 // Require a complete, unambiguous view from the current master. A stale
 // observer outside the set cannot vote, but an extra voter changes quorum.
 func frontendGroup(pods []*corev1.Pod, rows []*mysql.Frontend, service string, voters int32) (*feGroup, error) {
-	if voters < 1 || int(voters) > len(pods) || voters == 2 {
-		return nil, fmt.Errorf("cannot safely restart a voter with electionNumber=%d and %d FE Pods", voters, len(pods))
-	}
 	g := &feGroup{members: make([]feMember, len(pods))}
 	for i, pod := range pods {
 		g.members[i].pod = pod
@@ -101,14 +97,33 @@ func frontendGroup(pods []*corev1.Pod, rows []*mysql.Frontend, service string, v
 			g.master = m
 		}
 	}
-	for i, m := range g.members {
+	// The roles are the ones that Doris has registered. How many FEs vote has to
+	// match electionNumber, which of them vote does not.
+	var voting, observing []string
+	for _, m := range g.members {
 		if m.row == nil {
 			return nil, fmt.Errorf("waiting for %s in SHOW FRONTENDS", m.pod.Name)
 		}
-		if votes := m.row.Role == mysql.FE_FOLLOWER_ROLE; votes != (i < int(voters)) {
-			return nil, blockFE("%s is registered as %s, which does not match electionNumber = %d. electionNumber does not change the role of an FE that has joined. "+
-				"Set it to the number of FEs with Role FOLLOWER in SHOW FRONTENDS", m.pod.Name, m.row.Role, voters)
+		if m.row.Role == mysql.FE_FOLLOWER_ROLE {
+			voting = append(voting, m.pod.Name)
+		} else {
+			observing = append(observing, m.pod.Name)
 		}
+	}
+	if len(voting) != int(voters) {
+		vote := fmt.Sprintf("%d FEs vote (%s)", len(voting), strings.Join(voting, ", "))
+		if len(voting) == 1 {
+			vote = fmt.Sprintf("only %s votes", voting[0])
+		}
+		switch len(observing) {
+		case 0:
+		case 1:
+			vote += fmt.Sprintf(", and %s does not", observing[0])
+		default:
+			vote += fmt.Sprintf(", and %s do not", strings.Join(observing, ", "))
+		}
+		return nil, blockFE("electionNumber = %d, but in Doris %s. electionNumber does not change the role of an FE that has joined. "+
+			"Set it to %d, or first change the roles as described in %s", voters, vote, len(voting), roleHelp)
 	}
 	if g.master == nil {
 		return nil, fmt.Errorf("waiting for FE master election")
@@ -129,21 +144,23 @@ func editLogPort(pod *corev1.Pod) int {
 	return int(resource.GetDefaultPort(resource.EDIT_LOG_PORT))
 }
 
-// Observers occupy the high ordinals. Among outdated voters, defer the
-// current master even when all the lower ordinals still need an update.
+// next returns the outdated FE to replace: the observers go first, then the voters,
+// and the master last, each group from the highest ordinal down. The roles are the
+// ones in Doris, because electionNumber can have changed since the FEs joined.
 func (g *feGroup) next(revision string) *feMember {
-	var master *feMember
-	for i := len(g.members) - 1; i >= 0; i-- {
-		m := &g.members[i]
-		if m.pod.Labels[appsv1.ControllerRevisionHashLabelKey] == revision {
-			continue
+	var observer, voter, master *feMember
+	for i := range g.members {
+		switch m := &g.members[i]; {
+		case !outdatedFE(m.pod, revision):
+		case m.row.IsMaster:
+			master = m
+		case m.row.Role == mysql.FE_OBSERVE_ROLE:
+			observer = m
+		default:
+			voter = m
 		}
-		if !m.row.IsMaster {
-			return m
-		}
-		master = m
 	}
-	return master
+	return cmp.Or(observer, voter, master)
 }
 
 // Use a fixed point from the master. Its current journal keeps advancing

@@ -20,6 +20,9 @@ creating the cluster. See the [StorageClass example](../examples/doriscluster-sa
 
 ## Separate storage and compute
 
+Keep the FE metadata on [persistent volumes](persistent_volume.md), in test and
+production environments alike. The examples and the Helm chart do so.
+
 Prepare [FoundationDB](../../helm-charts/doris-foundationdb/README.md) for
 the Meta Service. Under `spec.metaService.fdb`, supply the
 [ConfigMap name and namespace](../examples/disaggregated/cluster/ddc-fdb-conf.yaml)

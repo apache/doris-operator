@@ -31,6 +31,19 @@ spec:
   feSpec:
     replicas: 2
     image: apache/doris:fe-4.1.6
+    # We recommend a persistent volume for the FE metadata, in test and production environments alike.
+    # The metadata holds all databases, tables and users. Without a volume, an FE loses it with its Pod.
+    persistentVolume:
+      # logNotStore is true, will not create pv for fe log
+      logNotStore: true
+      persistentVolumeClaimSpec:
+        # Set this if the Kubernetes cluster has no default StorageClass.
+        # storageClassName: ${storageclass_name}
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 120Gi
     configMaps:
       - name: fe-configmap
   computeGroups:
