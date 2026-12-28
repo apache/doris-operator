@@ -50,6 +50,12 @@ func both(edits ...func(*spec)) func(*spec) {
 	}
 }
 
+// prepared reports whether the Operator has recorded what it is going to do with
+// the backends of the first group. The first statement comes one reconcile later.
+func prepared(w *world) bool {
+	return w.statefulSet("d-cg1").Annotations["doris.disaggregated.cluster/decommission-action"] != ""
+}
+
 // The account of the documentation has NODE_PRIV and no more. The master FE
 // answers SHOW BACKENDS for every FE, so the others are not needed.
 func TestScaleInNeedsOnlyTheMaster(t *testing.T) {
@@ -214,9 +220,6 @@ func TestScaleInWhileDorisCannotBeAsked(t *testing.T) {
 // Doris cannot take back a decommission. So the backends that have begun leave
 // first, and then the group gets what the user wants now.
 func TestSpecChangesDuringScaleIn(t *testing.T) {
-	prepared := func(w *world) bool {
-		return w.statefulSet("d-cg1").Annotations["doris.disaggregated.cluster/decommission-action"] != ""
-	}
 	begun := func(w *world) bool { return w.sent("DECOMMISSION d-cg1-2") == 1 }
 	dropped := func(w *world) bool { return w.sent("DROPP d-cg1-2") == 1 }
 	first := []string{"DECOMMISSION d-cg1-2", "DROPP d-cg1-2"}
@@ -235,6 +238,7 @@ func TestSpecChangesDuringScaleIn(t *testing.T) {
 		"3 again, after the removal":     {2, dropped, count(3), first, 2, 1},
 		"5":                              {2, begun, count(5), first, 2, 1},
 		"1":                              {2, begun, count(1), append(slices.Clone(first), "DECOMMISSION d-cg1-1", "DROPP d-cg1-1"), 1, 0},
+		"2, not 1, before a statement":   {1, prepared, count(2), first, 2, 0},
 		"2 instead of 1":                 {1, begun, count(2), []string{"DECOMMISSION d-cg1-2", "DECOMMISSION d-cg1-1", "DROPP d-cg1-2", "DROPP d-cg1-1"}, 1, 1},
 		"0":                              {2, begun, count(0), append(slices.Clone(first), "DROPP d-cg1-1", "DROPP d-cg1-0"), 0, 0},
 		"a new image":                    {2, begun, image(newImage), first, 1, 0},
@@ -415,6 +419,37 @@ func TestRetiredBackendsJoinAgain(t *testing.T) {
 			w.finish()
 			w.expectLeast("cg1", 2)
 		}
+	})
+	t.Run("the count changes before one has left Doris", func(t *testing.T) {
+		// One that the user does not need any more only leaves.
+		for to, starts := range map[int32]int{2: 1, 4: 2} {
+			w := newWorld(t, group("cg1", 3))
+			retire(w, ms.Decommissioned, "d-cg1-2")
+			w.startOperator()
+			w.once(func() bool { return prepared(w) }, func() { w.scale(to) })
+			w.finish()
+			w.expectStatements("DROPP d-cg1-2")
+			w.expectLeast("cg1", 2)
+			if got := w.starts["d-cg1-2"]; got != starts {
+				t.Errorf("with %d replicas, d-cg1-2 started %d times, want %d", to, got, starts)
+			}
+		}
+	})
+	t.Run("Doris cannot be reached any more", func(t *testing.T) {
+		w := newWorld(t, group("cg1", 3))
+		retire(w, ms.Decommissioned, "d-cg1-1", "d-cg1-0")
+		w.startOperator()
+		w.scale(2) // These two stay, so they join again first.
+		w.once(func() bool { return prepared(w) }, func() { w.doris.down = true })
+		w.expectHeld(3, "Doris has retired backends that d-cg1 needs, and they cannot join again now, because the Operator cannot ask Doris about its backends")
+		w.expectStatements()
+		if action := w.statefulSet("d-cg1").Annotations["doris.disaggregated.cluster/graceful-action"]; action != "" {
+			t.Errorf("the scale-in to 2 begins meanwhile: %s", action)
+		}
+		w.doris.down = false
+		w.finish()
+		w.expectStatements("DROPP d-cg1-0", "DROPP d-cg1-1", "DECOMMISSION d-cg1-2", "DROPP d-cg1-2")
+		w.expectLeast("cg1", 1)
 	})
 	t.Run("the whole group, of which the user wants less", func(t *testing.T) {
 		for _, to := range []int32{0, 1, 2, 3} {
