@@ -309,75 +309,81 @@ func pinnedImage(requested, imageID string) string {
 	return repository + "@" + digest
 }
 
-// previousImage returns the image that the Pods of old run by digest. A
-// rollout that was halted before its first Pod leaves them all on an earlier
-// revision, and then the template names an image that never ran.
-func previousImage(ctx context.Context, c client.Client, old *appsv1.StatefulSet, main corev1.Container) (string, error) {
-	paused := operatorresource.RolloutPaused(old)
-	if image := pullableImage(main.Image); image != "" && !paused {
-		return image, nil
+// runningImages returns by digest the images that the Pods of st run: those on the newest
+// revision or, until one of them reports its image, the others. same leaves out the others
+// with another image than main. If no Pod is left, it returns the image of main. ran is
+// false if no Pod reports any image, so that none has written a file.
+func runningImages(ctx context.Context, c client.Client, st *appsv1.StatefulSet, main corev1.Container, same bool) (images []string, ran bool, err error) {
+	blocked := func(err error) error {
+		return condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("cannot identify running Pods for StatefulSet %s: %w", st.Name, err))
 	}
-	blocked := func(format string, args ...any) error {
-		return condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf(format, args...))
+	if st.Spec.Selector == nil || st.UID == "" {
+		return nil, false, blocked(errors.New("it has no selector or UID"))
 	}
-	if old.Spec.Selector == nil || old.UID == "" {
-		return "", blocked("cannot identify running Pods for StatefulSet %s", old.Name)
-	}
-	selector, err := metav1.LabelSelectorAsSelector(old.Spec.Selector)
+	selector, err := metav1.LabelSelectorAsSelector(st.Spec.Selector)
 	if err != nil {
-		return "", blocked("cannot identify running Pods for StatefulSet %s: %w", old.Name, err)
+		return nil, false, blocked(err)
 	}
 	var pods corev1.PodList
-	if err := c.List(ctx, &pods, client.InNamespace(old.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return "", err
+	if err := c.List(ctx, &pods, client.InNamespace(st.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return nil, false, err
 	}
-	updated := func(pod corev1.Pod) bool {
-		return metav1.IsControlledBy(&pod, old) &&
-			(old.Status.UpdateRevision == "" || pod.Labels[appsv1.ControllerRevisionHashLabelKey] == old.Status.UpdateRevision)
-	}
-	unstarted := paused && !slices.ContainsFunc(pods.Items, updated)
-	repository := operatorresource.ImageRepository(main.Image)
-	var digest string
-	starting := false
-	for _, pod := range pods.Items {
-		if !metav1.IsControlledBy(&pod, old) || !unstarted && !updated(pod) {
+	var others []string
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		requested, reported := podImage(pod, main.Name)
+		if reported == "" || !metav1.IsControlledBy(pod, st) {
 			continue
 		}
-		if unstarted {
-			for _, container := range pod.Spec.Containers {
-				if container.Name == main.Name {
-					repository = operatorresource.ImageRepository(container.Image)
-				}
-			}
-		}
-		starting = starting || (pod.DeletionTimestamp.IsZero() && StuckPodReason(&pod) == "")
-		for _, status := range pod.Status.ContainerStatuses {
-			if status.Name != main.Name || status.ImageID == "" {
-				continue
-			}
-			candidate := imageDigest(status.ImageID)
-			if candidate == "" {
-				return "", blocked("no pullable image digest observed for %s", main.Image)
-			}
-			if digest != "" && digest != candidate {
-				return "", blocked("existing Pods have ambiguous image digests for %s", main.Image)
-			}
-			digest = candidate
+		ran = true
+		if st.Status.UpdateRevision == "" || pod.Labels[appsv1.ControllerRevisionHashLabelKey] == st.Status.UpdateRevision {
+			images = append(images, pinnedImage(main.Image, reported)) // admission can have changed requested
+		} else if !same || requested == main.Image {
+			others = append(others, pinnedImage(requested, reported))
 		}
 	}
-	if digest == "" {
-		err := fmt.Errorf("no pullable image digest observed for %s", main.Image)
-		if starting {
-			// A Pod reports its image once its container is created.
-			return "", condition.Wait(condition.ReasonImageIdentityPending, err)
+	if len(images) == 0 {
+		images = others
+	}
+	slices.Sort(images)
+	images = slices.DeleteFunc(slices.Compact(images), func(image string) bool { return image == "" })
+	if len(images) == 0 {
+		images = []string{main.Image}
+	}
+	return images, ran, nil
+}
+
+// podImage returns the image that a container requests, and the one that it reports.
+func podImage(pod *corev1.Pod, name string) (requested, reported string) {
+	for _, container := range pod.Spec.Containers {
+		if container.Name == name {
+			requested = container.Image
 		}
-		// No Pod runs, for example at zero replicas, or none can start.
-		return "", condition.Block(condition.ReasonImageIdentityBlocked, err)
 	}
-	if repository == "" {
-		return "", blocked("no pullable image digest observed for %s", main.Image)
+	for _, status := range pod.Status.ContainerStatuses {
+		if status.Name == name {
+			reported = status.ImageID
+		}
 	}
-	return repository + "@" + digest, nil
+	return requested, reported
+}
+
+// resolveImages resolves the user that all images of a component have.
+func resolveImages(ctx context.Context, c client.Client, owner client.Object, template *corev1.PodSpec, main corev1.Container, images []string) (resolvedIdentity, error) {
+	var common resolvedIdentity
+	for i, image := range images {
+		main.Image = image
+		resolved, err := resolve(ctx, c, owner, template, main)
+		if err != nil {
+			return resolvedIdentity{}, err
+		}
+		if i != 0 && resolved.identity != common.identity {
+			return resolvedIdentity{}, condition.Block(condition.ReasonImageIdentityBlocked, fmt.Errorf("the Pods run images with different users, %d:%d and %d:%d",
+				common.UID, common.GID, resolved.UID, resolved.GID))
+		}
+		common = resolved
+	}
+	return common, nil
 }
 
 func parseIdentity(raw string) (identity, error) {

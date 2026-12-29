@@ -66,6 +66,9 @@ type templateRecord struct {
 	Paused string `json:"paused,omitempty"`
 }
 
+// portsPath is the path of the ports of the component container in Kept.
+const portsPath = "spec.containers.ports"
+
 // templateHashPrefix distinguishes the component hashes of this Operator from
 // those of earlier ones.
 const templateHashPrefix = "v2-"
@@ -134,6 +137,30 @@ func KeptSettings(live *appsv1.StatefulSet) []string {
 		return nil
 	}
 	return slices.Sorted(maps.Keys(record.Kept))
+}
+
+// DeclaredPorts returns by name the ports that the component container of a Pod of
+// live declares. It leaves out those that are recorded as wrong.
+func DeclaredPorts(live *appsv1.StatefulSet, pod *corev1.Pod) map[string]int32 {
+	right, declared := map[string]int32{}, map[string]int32{}
+	if record := readTemplateRecord(live); record != nil {
+		var ports []corev1.ContainerPort
+		convertJSON(record.Kept[portsPath], &ports)
+		for _, port := range ports {
+			right[port.Name] = port.ContainerPort
+		}
+	}
+	for _, container := range pod.Spec.Containers {
+		if container.Name != live.Spec.Template.Spec.Containers[0].Name {
+			continue
+		}
+		for _, port := range container.Ports {
+			if number, ok := right[port.Name]; !ok || number == port.ContainerPort {
+				declared[port.Name] = port.ContainerPort
+			}
+		}
+	}
+	return declared
 }
 
 // RolloutPaused reports a rollout that an administrator halted with a
@@ -270,7 +297,7 @@ func acceptConfigured(asked, found map[string]any, record *templateRecord, kept 
 // configuration file, which sets it by default. The Service has the port, and
 // Kubernetes does not need the declaration in the Pod.
 func acceptMissingPort(asked, found map[string]any, record *templateRecord, kept map[string]any) {
-	const path = "spec.containers.ports"
+	const path = portsPath
 	next, _ := asked["spec"].(map[string]any)["containers"].([]any)
 	live, _ := found["spec"].(map[string]any)["containers"].([]any)
 	if len(next) == 0 || len(live) == 0 {

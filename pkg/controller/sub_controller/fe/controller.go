@@ -134,7 +134,11 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	}
 
 	// Keep Service repair active while an FE image change waits for BE.
-	if err := sub_controller.CheckFrontendUpgrade(ctx, fc.K8sclient, cluster); err != nil {
+	reader := client.Reader(fc.K8sclient)
+	if fc.APIReader != nil {
+		reader = fc.APIReader
+	}
+	if err := sub_controller.CheckFrontendUpgrade(ctx, reader, cluster); err != nil {
 		if sub_controller.IsBackendUpgradePending(err) {
 			fc.K8srecorder.Event(cluster, string(sub_controller.EventNormal), sub_controller.WaitBackendUpgrade, err.Error())
 		}
@@ -172,6 +176,12 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		klog.Errorf("fe controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			st.Name, st.Namespace, cluster.Name, err.Error())
 		return err
+	}
+	// In IP mode a new Pod has another IP, with which its FE cannot join.
+	if resource.GetStartMode(config) == resource.START_MODEL_FQDN {
+		if err := fc.ReplaceFailedFEs(ctx, reader, cluster, st.Name, resource.DataDirectories(config, v1.Component_FE)[0]); err != nil {
+			return err
+		}
 	}
 
 	return scaleIn

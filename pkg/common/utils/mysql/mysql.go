@@ -26,6 +26,7 @@ import (
 	"fmt"
 	"net/url"
 	"slices"
+	"strconv"
 	"time"
 
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -101,6 +102,8 @@ func NewDorisSqlDB(cfg DBConfig, tlsConfig *TLSConfig, secret *corev1.Secret) (*
 			return nil, errors.New("NewDorisSqlDB register tls config failed," + err.Error())
 		}
 		params.Set("tls", registerKey)
+		// An FE offers TLS only after the restart that follows enable_tls.
+		params.Set("allowFallbackToPlaintext", "true")
 	}
 
 	if len(params) > 0 {
@@ -147,12 +150,13 @@ func NewDorisMasterSqlDB(dbConf DBConfig, tlsConfig *TLSConfig, secret *corev1.S
 	} else {
 		// loadBalanceDBClient should be closed
 		defer loadBalanceDBClient.Close()
-		// Get the connection to the master
+		// Get the connection to the master. Until its restart it listens on the port that it
+		// had before a change.
 		masterDBClient, err = NewDorisSqlDB(DBConfig{
 			User:     dbConf.User,
 			Password: dbConf.Password,
 			Host:     master.Host,
-			Port:     dbConf.Port,
+			Port:     strconv.Itoa(master.QueryPort),
 			Database: "mysql",
 			Timeout:  dbConf.Timeout,
 		}, tlsConfig, secret)

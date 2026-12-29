@@ -930,10 +930,8 @@ func checkFailureHint(pod *corev1.Pod, attempt *migrationAttempt, token string, 
 	case passed:
 		hint += "Grant the access. The check runs again by itself"
 	default:
-		// No Pod runs, so FE cannot elect a master, and a changed image alone
-		// would not replace its Pods.
-		return hint + "Grant the access. The check runs again by itself. If an image that runs as root wrote the files, you can instead delete the cluster, " +
-			"which keeps the PVCs, create it again with that image, and change the image when all Pods are ready. The Operator then changes the owner of the files"
+		return hint + "Grant the access. The check runs again by itself. If an image that runs as root wrote the files, you can instead set that image, " +
+			"and change it when all Pods are ready. The Operator then changes the owner of the files"
 	}
 	if passed {
 		hint += ". If you do not need the data on the PVCs of this Pod, you can instead delete these PVCs and then the Pod"

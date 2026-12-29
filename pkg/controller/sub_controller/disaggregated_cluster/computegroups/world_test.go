@@ -99,6 +99,8 @@ type fakeDoris struct {
 	nodePriv bool // the account has no more than NODE_PRIV
 	feDown   bool // another FE does not run
 	stale    bool // FE does not read the meta service
+	noStarts bool // FE does not report when a backend has started
+	noGroups bool // FE does not report the compute group of a backend
 	refuse   int  // FE refuses this many statements
 	lose     int  // FE runs this many to decommission, but its answer is lost
 }
@@ -141,7 +143,14 @@ func (c connection) QueryContext(_ context.Context, query string, _ []driver.Nam
 				continue
 			}
 			tag := fmt.Sprintf(`{"compute_group_id":"id-%s","cloud_unique_id":"%s"}`, b.group, b.uniqueID())
-			result.add(strconv.Itoa(b.id), b.host, int64(9050), b.process != 0, fmt.Sprintf("start %d", b.process), b.listed == ms.Decommissioned,
+			if c.noGroups {
+				tag = "{}"
+			}
+			start := fmt.Sprintf("start %d", b.process)
+			if c.noStarts {
+				start = "N/A"
+			}
+			result.add(strconv.Itoa(b.id), b.host, int64(9050), b.process != 0, start, b.listed == ms.Decommissioned,
 				int64(b.tablets), fmt.Sprintf(`{"isActive":%t}`, b.loads || b.tablets != 0), tag)
 		}
 	case c.nodePriv:
@@ -269,11 +278,19 @@ type world struct {
 	legacy bool
 	// sick maps a Pod that is never ready to its revision. Another one helps.
 	sick map[string]string
+	// fails says how the BE of a Pod fails. It can be nil.
+	fails func(pod *corev1.Pod) failure
+	// ages counts the steps since the start of each Pod, and drains how often the
+	// Operator told a Pod to finish its loads.
+	ages   map[types.UID]int
+	drains map[string]int
 	// starts counts the starts of each Pod, and stopped has the Pods that
 	// were told to finish their loads.
 	starts  map[string]int
 	stopped map[string]bool
 	created int
+	// requeue is when the Operator wants to look at the cluster again.
+	requeue time.Duration
 	// afterReconcile runs before Kubernetes and Doris react to the Operator.
 	afterReconcile func()
 	// pending has the Pods whose containers have not started. While hold is set,
@@ -289,6 +306,51 @@ type world struct {
 
 const oldImage, newImage = "doris:1", "doris:2"
 
+// failure is how the BE of a Pod fails.
+type failure string
+
+const (
+	refused     failure = "the cluster does not admit its Pod"
+	cannotPull  failure = "ImagePullBackOff"
+	exitsAtOnce failure = "CrashLoopBackOff"
+	exitsSoon   failure = "exits 20 seconds after each start"
+	exitsLater  failure = "exits a minute after each start"
+	noProcess   failure = "its container waits, and runs no BE"
+	unreachable failure = "is ready, but FE cannot reach it"
+)
+
+// run returns what kubelet reports about the container of a failing BE.
+func (f failure) run(age int) (state corev1.ContainerState, ready bool, restarts int32) {
+	running := corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+	backOff := corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: string(exitsAtOnce)}}
+	switch f {
+	case cannotPull:
+		return corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: string(cannotPull)}}, false, 0
+	case exitsAtOnce:
+		if age == 0 {
+			return running, false, 0
+		}
+		return backOff, false, int32(min(age, 5))
+	case noProcess:
+		return running, false, 0
+	case exitsSoon, exitsLater:
+		life := 2
+		if f == exitsLater {
+			life = 6
+		}
+		for wait := 0; ; wait = min(max(1, 2*wait), 30) { // Kubelet waits longer and longer.
+			if age < life {
+				return running, age > 0, restarts
+			} else if age < life+wait {
+				return backOff, false, restarts
+			}
+			age -= life + wait
+			restarts++
+		}
+	}
+	return running, true, 0
+}
+
 func group(id string, replicas int32) dv1.ComputeGroup {
 	root := ptr.To(int64(0))
 	return dv1.ComputeGroup{UniqueId: id, CommonSpec: dv1.CommonSpec{Replicas: &replicas, Image: oldImage,
@@ -299,7 +361,8 @@ func group(id string, replicas int32) dv1.ComputeGroup {
 func newWorld(t *testing.T, groups ...dv1.ComputeGroup) *world {
 	t.Helper()
 	w := &world{t: t, doris: &fakeDoris{t: t, moves: 5}, events: record.NewFakeRecorder(10000),
-		sick: map[string]string{}, starts: map[string]int{}, stopped: map[string]bool{}, pending: map[string]bool{}, least: map[string]int{}}
+		sick: map[string]string{}, starts: map[string]int{}, stopped: map[string]bool{}, pending: map[string]bool{}, least: map[string]int{},
+		ages: map[types.UID]int{}, drains: map[string]int{}}
 	transport := http.DefaultTransport
 	t.Cleanup(func() { http.DefaultTransport = transport })
 	http.DefaultTransport = w.doris
@@ -371,7 +434,14 @@ func (w *world) exec(_ context.Context, _ *rest.Config, _, pod, _ string, comman
 	if w.legacy && strings.Contains(script, "grep") {
 		return "", "", errors.New("command terminated with exit code 1")
 	}
+	if p := w.pod(pod); p == nil || p.Status.ContainerStatuses[0].State.Running == nil {
+		return "", "", errors.New(`container not found ("compute")`)
+	}
 	if strings.Contains(script, "stop_be.sh") {
+		w.drains[pod]++
+		if w.failure(w.pod(pod)) == noProcess {
+			return "ERROR: be process with PID 42 does not exist", "", errors.New("command terminated with exit code 1")
+		}
 		w.stopped[pod] = true
 	}
 	return "", "", nil
@@ -436,17 +506,38 @@ func (w *world) step() {
 
 func (w *world) reconcile() {
 	w.t.Helper()
-	if _, err := w.operator.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "test", Name: "d"}}); err != nil {
+	result, err := w.operator.Reconcile(ctx, ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "test", Name: "d"}})
+	if err != nil {
 		w.t.Logf("reconcile: %v", err)
 	}
+	w.requeue = result.RequeueAfter
 }
 
 // pass makes the times that the Operator has stored older.
 func (w *world) pass(d time.Duration) {
 	w.t.Helper()
 	var sets appsv1.StatefulSetList
-	w.must(w.api.List(ctx, &sets))
+	var pods corev1.PodList
+	w.must(errors.Join(w.api.List(ctx, &sets), w.api.List(ctx, &pods)))
+	for i := range pods.Items {
+		pod := &pods.Items[i]
+		pod.CreationTimestamp.Time = pod.CreationTimestamp.Add(-d)
+		w.must(w.api.Update(ctx, pod))
+		for i := range pod.Status.Conditions {
+			at := &pod.Status.Conditions[i].LastTransitionTime
+			at.Time = at.Add(-d)
+		}
+		w.must(w.api.Status().Update(ctx, pod))
+	}
 	for _, st := range sets.Items {
+		var rollout dv1.GracefulAction
+		if json.Unmarshal([]byte(st.Annotations[resource.ComputeGroupActionAnnotation]), &rollout) == nil && !rollout.DeadlineAt.IsZero() {
+			rollout.StartedAt.Time, rollout.DeadlineAt.Time = rollout.StartedAt.Add(-d), rollout.DeadlineAt.Add(-d)
+			raw, err := json.Marshal(rollout)
+			w.must(err)
+			st.Annotations[resource.ComputeGroupActionAnnotation] = string(raw)
+			w.must(w.api.Update(ctx, &st))
+		}
 		var action map[string]any
 		if json.Unmarshal([]byte(st.Annotations[computegroups.DecommissionAnnotation]), &action) != nil {
 			continue
@@ -507,8 +598,13 @@ func (w *world) runStatefulSet(st *appsv1.StatefulSet) {
 	for n := range *st.Spec.Replicas {
 		name := fmt.Sprintf("%s-%d", st.Name, n)
 		pod := w.pod(name)
-		if pod == nil {
+		if pod == nil && w.failure(&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name}, Spec: st.Spec.Template.Spec}) == refused {
+			status.Replicas, complete = status.Replicas-1, false
+			continue
+		} else if pod == nil {
 			pod, complete = w.startPod(st, name, revision), false
+		} else {
+			w.ages[pod.UID]++
 		}
 		current := pod.Labels[appsv1.StatefulSetRevisionLabel]
 		if current == revision {
@@ -516,7 +612,8 @@ func (w *world) runStatefulSet(st *appsv1.StatefulSet) {
 		} else {
 			outdated = name
 		}
-		ready := !w.stopped[name] && !w.pending[name] && w.sick[name] != current
+		_, works, _ := w.failure(pod).run(w.ages[pod.UID])
+		ready := works && !w.stopped[name] && !w.pending[name] && w.sick[name] != current
 		if complete = complete && ready && pod.DeletionTimestamp == nil; ready {
 			status.ReadyReplicas, status.AvailableReplicas = status.ReadyReplicas+1, status.AvailableReplicas+1
 		}
@@ -541,17 +638,30 @@ func (w *world) runStatefulSet(st *appsv1.StatefulSet) {
 
 func (w *world) setReady(pod *corev1.Pod, ready bool) {
 	w.t.Helper()
-	condition := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse}
-	container := corev1.ContainerStatus{Name: resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME, Ready: ready,
+	state, _, restarts := w.failure(pod).run(w.ages[pod.UID])
+	condition := corev1.PodCondition{Type: corev1.PodReady, Status: corev1.ConditionFalse, LastTransitionTime: metav1.Now()}
+	container := corev1.ContainerStatus{Name: resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME, Ready: ready, State: state, RestartCount: restarts,
 		Image: pod.Spec.Containers[0].Image, ImageID: "doris@sha256:" + strings.Repeat("a", 64)}
 	if ready {
 		condition.Status = corev1.ConditionTrue
 	}
-	if w.stopped[pod.Name] {
-		container.State.Terminated = &corev1.ContainerStateTerminated{}
+	if len(pod.Status.Conditions) != 0 && pod.Status.Conditions[0].Status == condition.Status {
+		condition.LastTransitionTime = pod.Status.Conditions[0].LastTransitionTime
+	}
+	if w.pending[pod.Name] {
+		container.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ContainerCreating"}}
+	} else if w.stopped[pod.Name] {
+		container.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
 	}
 	pod.Status.Conditions, pod.Status.ContainerStatuses = []corev1.PodCondition{condition}, []corev1.ContainerStatus{container}
 	w.must(w.api.Status().Update(ctx, pod))
+}
+
+func (w *world) failure(pod *corev1.Pod) failure {
+	if w.fails == nil {
+		return ""
+	}
+	return w.fails(pod)
 }
 
 func (w *world) startPod(st *appsv1.StatefulSet, name, revision string) *corev1.Pod {
@@ -561,8 +671,9 @@ func (w *world) startPod(st *appsv1.StatefulSet, name, revision string) *corev1.
 	labels := maps.Clone(st.Spec.Template.Labels)
 	labels[appsv1.StatefulSetRevisionLabel] = revision
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "test", UID: types.UID(fmt.Sprintf("%s-%d", name, w.starts[name])), Labels: labels,
-		Finalizers:      []string{"test/runs"},
-		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(st, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+		CreationTimestamp: metav1.Now(),
+		Finalizers:        []string{"test/runs"},
+		OwnerReferences:   []metav1.OwnerReference{*metav1.NewControllerRef(st, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
 		Spec: *st.Spec.Template.Spec.DeepCopy(), Status: corev1.PodStatus{Phase: corev1.PodRunning}}
 	w.must(w.api.Create(ctx, pod))
 	if w.pending[name] = w.hold; !w.hold {
@@ -585,16 +696,25 @@ func (w *world) ready(pod string) bool {
 	return p != nil && sc.PodReadyForService(p)
 }
 
+// process tells the starts of the BE of a Pod apart.
+func (w *world) process(pod string) int {
+	restarts := 0
+	if p := w.pod(pod); p != nil && len(p.Status.ContainerStatuses) != 0 {
+		restarts = int(p.Status.ContainerStatuses[0].RestartCount)
+	}
+	return 1000*w.starts[pod] + restarts
+}
+
 func (w *world) usable(b *backend) bool {
-	return b.status == ms.Running && b.listed != "" && b.process == w.starts[b.pod()] && w.ready(b.pod())
+	return b.status == ms.Running && b.listed != "" && b.process == w.process(b.pod()) && w.ready(b.pod())
 }
 
 // runDoris does what FE does every 10 seconds.
 func (w *world) runDoris() {
 	d := w.doris
 	for _, b := range d.backends {
-		if b.process = 0; w.ready(b.pod()) {
-			b.process = w.starts[b.pod()]
+		if b.process = 0; w.ready(b.pod()) && w.failure(w.pod(b.pod())) != unreachable {
+			b.process = w.process(b.pod())
 		}
 		if !d.stale {
 			b.listed = b.status

@@ -22,14 +22,16 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
+	"slices"
 	"strings"
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -83,6 +85,19 @@ const (
 	// requiredStableBackendObservations is the minimum number of consecutive WaitBEAlive
 	// polls that must observe the same new backend generation before rollout advances.
 	requiredStableBackendObservations int32 = 2
+
+	// steadyReadyTime is how long a replaced pod has to be ready before the next one is
+	// replaced, so that a version whose BE exits after its start does not spread. FE
+	// sends queries to a new BE only after a heartbeat, which it asks for every 10
+	// seconds by default. If the BE has exited before, it has to run for
+	// restartedReadyTime.
+	steadyReadyTime    = 30 * time.Second
+	restartedReadyTime = 2 * time.Minute
+
+	// A rolling update waits quietly for a replaced pod during its first minute, and
+	// while its BE exits once or twice, as that of a new node can before FE knows it.
+	quietStartTime = time.Minute
+	quietRestarts  = 2
 )
 
 var execInPod = k8s.ExecInPod
@@ -368,6 +383,14 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 			ga.Phase = dv1.GracefulPhaseDone
 			return nil
 		}
+		if ga.Type == dv1.GracefulActionRollingUpdate {
+			if unsteady, err := dcgs.unsteadyPod(ctx, est, ga.TargetRevision); err != nil {
+				return err
+			} else if unsteady != "" {
+				ga.LastMessage = fmt.Sprintf("Waiting for pod %s to stay ready before pod %s is replaced", unsteady, podName)
+				return nil
+			}
+		}
 		ga.CurrentPod = podName
 		ga.CurrentOrdinal = ordinal
 		ga.DrainTriggered = false
@@ -388,6 +411,11 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 		}
 		return fmt.Errorf("failed to get pod %s: %w", ga.CurrentPod, err)
 	}
+	if ga.Type == dv1.GracefulActionRollingUpdate && ga.TargetRevision != "" && podRevision(pod) == ga.TargetRevision {
+		// The template has changed back since this pod was to be replaced again.
+		ga.Phase = dv1.GracefulPhaseWaitPodReady
+		return nil
+	}
 
 	// Record the initial restart count of the BE container.
 	ga.InitialRestartCount = getContainerRestartCount(pod, beMainContainerName)
@@ -401,7 +429,7 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 	ga.ReplacementBackendEpoch = ""
 	ga.StableBackendObservations = 0
 
-	if backend, backendErr := dcgs.getBackendByPodName(ctx, cluster, cgStatus, ga.CurrentPod); backendErr == nil {
+	if backend, backendErr := dcgs.getBackendByPodName(ctx, cluster, ga.CurrentPod); backendErr == nil {
 		ga.InitialBackendStartTime = backendLastStartTime(backend)
 		if epoch, ok := backendProcessEpoch(backend); ok {
 			ga.InitialBackendEpoch = epoch
@@ -418,6 +446,12 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 		ga.InitialBackendEpoch = ""
 	}
 
+	if !isContainerRunning(pod, beMainContainerName) {
+		ga.LastMessage = fmt.Sprintf("BE is not running on pod %s, so there is nothing to drain", ga.CurrentPod)
+		ga.Phase = dv1.GracefulPhaseDeletePod
+		return nil
+	}
+
 	// Set drain timeout based on terminationGracePeriodSeconds. A Pod of an
 	// earlier Operator can have a shorter limit than its configuration needs.
 	drainTimeout := max(ptr.Deref(pod.Spec.TerminationGracePeriodSeconds, resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS),
@@ -426,8 +460,10 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 	ga.StartedAt = now
 	ga.DeadlineAt = metav1.NewTime(now.Add(time.Duration(drainTimeout) * time.Second))
 
-	if !ga.DrainTriggered {
-		dcgs.triggerDrain(ctx, restConfig, cluster, ga)
+	if !ga.DrainTriggered && !dcgs.triggerDrain(ctx, restConfig, cluster, ga) && !sc.PodReadyForService(pod) {
+		// The container runs without a BE, for example because it waits for FE.
+		ga.Phase = dv1.GracefulPhaseDeletePod
+		return nil
 	}
 
 	ga.Phase = dv1.GracefulPhaseWaitDrain
@@ -435,13 +471,14 @@ func (dcgs *DisaggregatedComputeGroupsController) handleTriggerDrain(
 }
 
 // triggerDrain writes the terminating sentinel and starts stop_be.sh --grace on
-// the current pod without waiting for the drain.
+// the current pod without waiting for the drain. It reports whether stop_be.sh
+// has started.
 func (dcgs *DisaggregatedComputeGroupsController) triggerDrain(
 	ctx context.Context,
 	restConfig *rest.Config,
 	cluster *dv1.DorisDisaggregatedCluster,
 	ga *dv1.GracefulAction,
-) {
+) bool {
 	// Write the terminating sentinel first, so a kubelet-triggered restart inside the same
 	// terminating pod exits before starting a new BE generation.
 	sentinelStdout, sentinelStderr, sentinelErr := execInPod(ctx, restConfig,
@@ -482,6 +519,7 @@ func (dcgs *DisaggregatedComputeGroupsController) triggerDrain(
 	ga.LastMessage = fmt.Sprintf("Drain triggered on pod %s", ga.CurrentPod)
 	dcgs.K8srecorder.Eventf(cluster, string(sc.EventNormal), string(sc.GracefulDrainStarted),
 		"Triggered graceful drain on pod %s", ga.CurrentPod)
+	return execErr == nil
 }
 
 // handleWaitDrain waits for the BE container to exit or the drain timeout.
@@ -578,6 +616,10 @@ func (dcgs *DisaggregatedComputeGroupsController) handleDeletePod(
 		}
 		return err
 	}
+	if ga.Type == dv1.GracefulActionRollingUpdate && ga.InitialPodUID != "" && string(pod.UID) != ga.InitialPodUID {
+		klog.Infof("handleDeletePod: pod %s uid=%s has already replaced uid=%s", ga.CurrentPod, string(pod.UID), ga.InitialPodUID)
+		return dcgs.afterPodDeleted(ga, cluster, cg, cgStatus, est)
+	}
 
 	// Delete the pod.
 	klog.Infof("handleDeletePod: deleting pod %s uid=%s containerID=%s restartCount=%d deletionTimestamp=%v",
@@ -657,9 +699,7 @@ func (dcgs *DisaggregatedComputeGroupsController) handleWaitPodReady(
 				klog.Warningf("handleWaitPodReady: timeout waiting for replacement pod %s to be created, extending deadline", ga.CurrentPod)
 				dcgs.K8srecorder.Eventf(cluster, string(sc.EventWarning), string(sc.GracefulReplacementReady),
 					"Timed out waiting for replacement pod %s to be created, continuing to wait", ga.CurrentPod)
-				now := metav1.Now()
-				ga.StartedAt = now
-				ga.DeadlineAt = metav1.NewTime(now.Add(time.Duration(waitPodReadyTimeoutFactor*resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS) * time.Second))
+				ga.DeadlineAt = metav1.NewTime(time.Now().Add(time.Duration(waitPodReadyTimeoutFactor*resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS) * time.Second))
 				ga.LastMessage = fmt.Sprintf("Timed out waiting for replacement pod %s to be created, continuing to wait", ga.CurrentPod)
 				return nil
 			}
@@ -667,6 +707,13 @@ func (dcgs *DisaggregatedComputeGroupsController) handleWaitPodReady(
 			return nil
 		}
 		return err
+	}
+	if ga.InitialPodUID != "" && string(pod.UID) == ga.InitialPodUID {
+		ga.LastMessage = fmt.Sprintf("Waiting for the replaced pod %s to be gone", ga.CurrentPod)
+		return nil
+	}
+	if dcgs.replaceAgain(pod, ga) {
+		return nil
 	}
 
 	if k8s.PodIsReady(&pod.Status) {
@@ -687,9 +734,7 @@ func (dcgs *DisaggregatedComputeGroupsController) handleWaitPodReady(
 		klog.Warningf("handleWaitPodReady: timeout waiting for replacement pod %s to become ready, extending deadline", ga.CurrentPod)
 		dcgs.K8srecorder.Eventf(cluster, string(sc.EventWarning), string(sc.GracefulReplacementReady),
 			"Timed out waiting for replacement pod %s to become ready, continuing to wait", ga.CurrentPod)
-		now := metav1.Now()
-		ga.StartedAt = now
-		ga.DeadlineAt = metav1.NewTime(now.Add(time.Duration(waitPodReadyTimeoutFactor*resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS) * time.Second))
+		ga.DeadlineAt = metav1.NewTime(time.Now().Add(time.Duration(waitPodReadyTimeoutFactor*resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS) * time.Second))
 		ga.LastMessage = fmt.Sprintf("Timed out waiting for replacement pod %s to become ready, continuing to wait", ga.CurrentPod)
 		return nil
 	}
@@ -712,7 +757,8 @@ func (dcgs *DisaggregatedComputeGroupsController) refreshRollingUpdateTargetRevi
 	ga.TargetRevision = est.Status.UpdateRevision
 }
 
-// handleWaitBEAlive waits until FE reports the replacement backend as alive.
+// handleWaitBEAlive waits until FE reports the replacement backend as alive, and its
+// pod has stayed ready.
 func (dcgs *DisaggregatedComputeGroupsController) handleWaitBEAlive(
 	ctx context.Context,
 	cluster *dv1.DorisDisaggregatedCluster,
@@ -726,28 +772,52 @@ func (dcgs *DisaggregatedComputeGroupsController) handleWaitBEAlive(
 		ga.DeadlineAt = metav1.NewTime(now.Add(time.Duration(waitBEAliveTimeoutFactor*resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS) * time.Second))
 	}
 
-	backend, err := dcgs.getBackendByPodName(ctx, cluster, cgStatus, ga.CurrentPod)
-	if err != nil {
-		if !ga.DeadlineAt.IsZero() && time.Now().After(ga.DeadlineAt.Time) {
-			klog.Warningf("handleWaitBEAlive: timeout waiting for backend %s to appear in FE, advancing rollout", ga.CurrentPod)
-			ga.LastMessage = fmt.Sprintf("Timed out waiting for backend %s to appear in FE, forcing advance", ga.CurrentPod)
-			dcgs.advanceToNextPod(ga)
-			return nil
-		}
-		ga.LastMessage = fmt.Sprintf("Waiting for backend %s to appear in FE: %v", ga.CurrentPod, err)
+	pod, err := dcgs.getPod(ctx, cluster.Namespace, ga.CurrentPod)
+	if client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	if err == nil && dcgs.replaceAgain(pod, ga) {
 		return nil
+	}
+	if !dcgs.replacementAlive(ctx, cluster, ga) {
+		return nil
+	}
+	if err != nil || !steady(pod) {
+		ga.LastMessage = fmt.Sprintf("Waiting for replacement pod %s to stay ready", ga.CurrentPod)
+		return nil
+	}
+	dcgs.K8srecorder.Eventf(cluster, string(sc.EventNormal), string(sc.GracefulReplacementReady),
+		"Backend %s is alive in FE with new generation", ga.CurrentPod)
+	dcgs.advanceToNextPod(ga)
+	return nil
+}
+
+// replacementAlive reports whether FE has seen the backend of the current pod alive
+// since the pod was replaced. If not, LastMessage says what is missing.
+func (dcgs *DisaggregatedComputeGroupsController) replacementAlive(
+	ctx context.Context,
+	cluster *dv1.DorisDisaggregatedCluster,
+	ga *dv1.GracefulAction,
+) bool {
+	backend, err := dcgs.getBackendByPodName(ctx, cluster, ga.CurrentPod)
+	if errors.Is(err, errBackendNotFound) {
+		ga.LastMessage = fmt.Sprintf("FE does not list the backend of %s", ga.CurrentPod)
+		return false
+	} else if err != nil {
+		ga.LastMessage = fmt.Sprintf("the Operator cannot ask FE about the backend of %s: %v", ga.CurrentPod, err)
+		return false
 	}
 
 	shutdown, err := backendIsShutdown(backend)
+	if time.Now().After(ga.DeadlineAt.Time) && backend.Alive && !shutdown {
+		// Some versions of Doris may not report a new start, or not in this way.
+		klog.Warningf("handleWaitBEAlive: FE reports backend %s as alive, but no new generation of it (startTime=%s status=%s), advancing rollout",
+			ga.CurrentPod, backendLastStartTime(backend), backend.Status)
+		return true
+	}
 	if err != nil {
-		if !ga.DeadlineAt.IsZero() && time.Now().After(ga.DeadlineAt.Time) {
-			klog.Warningf("handleWaitBEAlive: timeout waiting for parseable backend status on %s, advancing rollout", ga.CurrentPod)
-			ga.LastMessage = fmt.Sprintf("Timed out waiting for backend %s status to become parseable, forcing advance", ga.CurrentPod)
-			dcgs.advanceToNextPod(ga)
-			return nil
-		}
-		ga.LastMessage = fmt.Sprintf("Waiting for backend %s status to be parseable: %v", ga.CurrentPod, err)
-		return nil
+		ga.LastMessage = fmt.Sprintf("FE reports a status of the backend of %s that the Operator cannot read: %v", ga.CurrentPod, err)
+		return false
 	}
 
 	currentStartTime := backendLastStartTime(backend)
@@ -763,23 +833,20 @@ func (dcgs *DisaggregatedComputeGroupsController) handleWaitBEAlive(
 			ga.ReplacementBackendStartTime = currentStartTime
 			ga.ReplacementBackendEpoch = currentEpoch
 			ga.StableBackendObservations = 1
-		} else {
+		} else if ga.StableBackendObservations < requiredStableBackendObservations {
 			ga.StableBackendObservations++
 		}
 		if ga.StableBackendObservations >= requiredStableBackendObservations {
 			klog.Infof("handleWaitBEAlive: backend %s accepted new generation oldStartTime=%s newStartTime=%s oldEpoch=%s newEpoch=%s stableObservations=%d restartAnomaly=%t",
 				ga.CurrentPod, ga.InitialBackendStartTime, ga.ReplacementBackendStartTime, ga.InitialBackendEpoch, ga.ReplacementBackendEpoch, ga.StableBackendObservations, ga.RestartAnomalyDetected)
-			dcgs.K8srecorder.Eventf(cluster, string(sc.EventNormal), string(sc.GracefulReplacementReady),
-				"Backend %s is alive in FE with new generation", ga.CurrentPod)
-			dcgs.advanceToNextPod(ga)
-			return nil
+			return true
 		}
 		ga.LastMessage = fmt.Sprintf(
 			"Waiting for backend %s new generation to stabilize in FE (alive=%t shutdown=%t oldStartTime=%s newStartTime=%s oldEpoch=%s newEpoch=%s stableObservations=%d/%d)",
 			ga.CurrentPod, backend.Alive, shutdown, ga.InitialBackendStartTime, currentStartTime, ga.InitialBackendEpoch, currentEpoch, ga.StableBackendObservations, requiredStableBackendObservations)
 		klog.Infof("handleWaitBEAlive: backend %s observed candidate new generation alive=%t shutdown=%t oldStartTime=%s newStartTime=%s oldEpoch=%s newEpoch=%s epochKnown=%t stableObservations=%d/%d",
 			ga.CurrentPod, backend.Alive, shutdown, ga.InitialBackendStartTime, currentStartTime, ga.InitialBackendEpoch, currentEpoch, currentEpochKnown, ga.StableBackendObservations, requiredStableBackendObservations)
-		return nil
+		return false
 	}
 
 	rejectReason := "unknown"
@@ -799,20 +866,117 @@ func (dcgs *DisaggregatedComputeGroupsController) handleWaitBEAlive(
 	}
 	klog.Infof("handleWaitBEAlive: backend %s rejected current generation reason=%s alive=%t shutdown=%t oldStartTime=%s currentStartTime=%s oldEpoch=%s currentEpoch=%s epochKnown=%t heartbeatFailures=%d err=%s",
 		ga.CurrentPod, rejectReason, backend.Alive, shutdown, ga.InitialBackendStartTime, currentStartTime, ga.InitialBackendEpoch, currentEpoch, currentEpochKnown, backend.HeartbeatFailureCounter, backend.ErrMsg)
+	if backend.ErrMsg != "" {
+		rejectReason += ", " + backend.ErrMsg
+	}
+	ga.LastMessage = fmt.Sprintf("FE does not report the backend of %s alive since its pod was replaced (%s)", ga.CurrentPod, rejectReason)
+	return false
+}
 
-	if !ga.DeadlineAt.IsZero() && time.Now().After(ga.DeadlineAt.Time) {
-		klog.Warningf("handleWaitBEAlive: timeout waiting for backend %s to become alive in FE with new generation, lastRejectReason=%s", ga.CurrentPod, rejectReason)
-		ga.LastMessage = fmt.Sprintf(
-			"Timed out waiting for backend %s to become alive in FE (alive=%t shutdown=%t heartbeatFailures=%d err=%s), forcing advance",
-			ga.CurrentPod, backend.Alive, shutdown, backend.HeartbeatFailureCounter, backend.ErrMsg)
-		dcgs.advanceToNextPod(ga)
+// replaceAgain starts anew with the current pod if the template has changed since this
+// pod was created, for example because the user has corrected it.
+func (dcgs *DisaggregatedComputeGroupsController) replaceAgain(pod *corev1.Pod, ga *dv1.GracefulAction) bool {
+	if !pod.DeletionTimestamp.IsZero() || ga.TargetRevision == "" || podRevision(pod) == ga.TargetRevision {
+		return false
+	}
+	klog.Infof("replaceAgain: pod %s uid=%s is not on the newest revision %s", pod.Name, string(pod.UID), ga.TargetRevision)
+	name, ordinal := ga.CurrentPod, ga.CurrentOrdinal
+	dcgs.advanceToNextPod(ga)
+	ga.CurrentPod, ga.CurrentOrdinal = name, ordinal
+	return true
+}
+
+// unsteadyPod returns a replaced pod that has to stay ready before the next pod of a
+// rolling update stops serving.
+func (dcgs *DisaggregatedComputeGroupsController) unsteadyPod(ctx context.Context, est *appv1.StatefulSet, revision string) (string, error) {
+	updated, outdated, err := dcgs.rolloutPods(ctx, est, revision)
+	if err != nil || len(outdated) == 0 || !sc.PodReadyForService(&outdated[0]) {
+		return "", err
+	}
+	for i := range updated {
+		if !steady(&updated[i]) {
+			return updated[i].Name, nil
+		}
+	}
+	return "", nil
+}
+
+func podRevision(pod *corev1.Pod) string {
+	return pod.Labels[resource.POD_CONTROLLER_REVISION_HASH_KEY]
+}
+
+// steady reports whether a replaced pod has stayed ready for long enough.
+func steady(pod *corev1.Pod) bool {
+	ready, since := readiness(pod)
+	return ready && (since >= restartedReadyTime || since >= steadyReadyTime && getContainerRestartCount(pod, beMainContainerName) == 0)
+}
+
+// readiness reports whether a pod is ready, and for how long it has been so or not.
+func readiness(pod *corev1.Pod) (bool, time.Duration) {
+	since := pod.CreationTimestamp
+	for _, c := range pod.Status.Conditions {
+		if c.Type == corev1.PodReady {
+			since = c.LastTransitionTime
+		}
+	}
+	return sc.PodReadyForService(pod), time.Since(since.Time)
+}
+
+// whyNotUp says why a replaced pod does not stay up. It returns "" if the pod does, or
+// if this is too early to say.
+func whyNotUp(pod *corev1.Pod) string {
+	if time.Since(pod.CreationTimestamp.Time) < quietStartTime || steady(pod) {
+		return ""
+	}
+	if reason := runtimeuser.StuckPodReason(pod); reason != "" {
+		return strings.TrimPrefix(reason, "is ")
+	}
+	if restarts := getContainerRestartCount(pod, beMainContainerName); restarts > quietRestarts {
+		return fmt.Sprintf("its container has exited %d times", restarts)
+	}
+	limit := time.Duration(waitPodReadyTimeoutFactor*resource.DEFAULT_BE_TERMINATION_GRACE_PERIOD_SECONDS) * time.Second
+	if ready, since := readiness(pod); !ready && since > limit {
+		return fmt.Sprintf("it has not been ready for more than %s", limit)
+	}
+	return ""
+}
+
+// stoppedRollout returns an error while a pod that the rolling update of st has
+// replaced does not stay up. The update does not go on to the other pods then.
+func (dcgs *DisaggregatedComputeGroupsController) stoppedRollout(ctx context.Context, st *appv1.StatefulSet) error {
+	ga, err := getGracefulAction(st)
+	if err != nil || ga == nil || ga.Type != dv1.GracefulActionRollingUpdate {
 		return nil
 	}
-
-	ga.LastMessage = fmt.Sprintf(
-		"Waiting for backend %s to become alive in FE with new generation (alive=%t shutdown=%t oldStartTime=%s currentStartTime=%s oldEpoch=%s currentEpoch=%s heartbeatFailures=%d err=%s)",
-		ga.CurrentPod, backend.Alive, shutdown, ga.InitialBackendStartTime, currentStartTime, ga.InitialBackendEpoch, currentEpoch, backend.HeartbeatFailureCounter, backend.ErrMsg)
-	return nil
+	updated, outdated, err := dcgs.rolloutPods(ctx, st, ga.TargetRevision)
+	if err != nil {
+		return err
+	}
+	name, reason := "", ""
+	for i := range updated {
+		if updated[i].Name == ga.CurrentPod && (ga.Phase == dv1.GracefulPhaseWaitDrain || ga.Phase == dv1.GracefulPhaseDeletePod) {
+			continue // It was told to stop.
+		}
+		if reason = whyNotUp(&updated[i]); reason != "" {
+			name = updated[i].Name
+			break
+		}
+	}
+	if reason == "" {
+		name = ga.CurrentPod
+		exists := slices.ContainsFunc(slices.Concat(updated, outdated), func(pod corev1.Pod) bool { return pod.Name == name })
+		switch {
+		case ga.Phase == dv1.GracefulPhaseWaitPodReady && !exists && !ga.StartedAt.IsZero() && time.Since(ga.StartedAt.Time) > quietStartTime:
+			reason = fmt.Sprintf("Kubernetes has not created it. The events of StatefulSet %s say why", st.Name)
+		case ga.Phase == dv1.GracefulPhaseWaitBEAlive && !ga.DeadlineAt.IsZero() && time.Now().After(ga.DeadlineAt.Time):
+			reason = ga.LastMessage
+		default:
+			return nil
+		}
+	}
+	return condition.Block(condition.ReasonComputeGroupRolloutBlocked, fmt.Errorf(
+		"%s does not come up: %s. The rollout goes on when it does, or when you correct the compute group or its ConfigMaps. The other nodes keep running until then",
+		name, strings.TrimSuffix(reason, ".")))
 }
 
 func (dcgs *DisaggregatedComputeGroupsController) shouldFinalizeGracefulAction(
@@ -846,6 +1010,17 @@ func (dcgs *DisaggregatedComputeGroupsController) supportsTerminatingSentinel(
 	ga *dv1.GracefulAction,
 ) (bool, string) {
 	podName, _, found := dcgs.selectNextPod(ctx, cluster, cg, cgStatus, est, ga)
+	if found && ga.Type == dv1.GracefulActionRollingUpdate {
+		// The next pod may be one that does not run. Such a pod needs no drain.
+		_, outdated, err := dcgs.rolloutPods(ctx, est, ga.TargetRevision)
+		if err != nil {
+			return false, err.Error()
+		}
+		running := slices.IndexFunc(outdated, func(pod corev1.Pod) bool { return isContainerRunning(&pod, beMainContainerName) })
+		if found = running >= 0; found {
+			podName = outdated[running].Name
+		}
+	}
 	if !found {
 		return true, "no pod needs graceful action"
 	}
@@ -864,7 +1039,6 @@ grep -q "exit_if_terminating_sentinel_exists" /opt/apache-doris/be_disaggregated
 func (dcgs *DisaggregatedComputeGroupsController) getBackendByPodName(
 	ctx context.Context,
 	cluster *dv1.DorisDisaggregatedCluster,
-	cgStatus *dv1.ComputeGroupStatus,
 	podName string,
 ) (*mysql.Backend, error) {
 	sqlClient, err := dcgs.getMasterSqlClient(ctx, cluster)
@@ -873,7 +1047,7 @@ func (dcgs *DisaggregatedComputeGroupsController) getBackendByPodName(
 	}
 	defer sqlClient.Close()
 
-	backends, err := sqlClient.GetBackendsByComputeGroupId(cgStatus.ComputeGroupId)
+	backends, err := sqlClient.ShowBackends()
 	if err != nil {
 		return nil, err
 	}
@@ -995,48 +1169,53 @@ func (dcgs *DisaggregatedComputeGroupsController) selectNextRollingUpdatePod(
 	est *appv1.StatefulSet,
 	ga *dv1.GracefulAction,
 ) (string, int32, bool) {
-	targetRevision := ga.TargetRevision
-	if targetRevision == "" {
-		targetRevision = est.Status.UpdateRevision
+	_, outdated, err := dcgs.rolloutPods(ctx, est, ga.TargetRevision)
+	if err != nil {
+		klog.Errorf("selectNextRollingUpdatePod: failed to list the pods of statefulset %s/%s: %v", est.Namespace, est.Name, err)
+		return "", 0, false
 	}
+	if len(outdated) == 0 {
+		return "", 0, false
+	}
+	return outdated[0].Name, int32(extractOrdinal(outdated[0].Name)), true
+}
 
+// rolloutPods returns the pods of a rolling update to a revision, or to the update
+// revision of the StatefulSet if it is empty. Pods that do not serve come first, and
+// then the highest ordinal, so that the update never takes a node out of service while
+// another one waits for its replacement.
+func (dcgs *DisaggregatedComputeGroupsController) rolloutPods(ctx context.Context, est *appv1.StatefulSet, revision string) (updated, outdated []corev1.Pod, err error) {
+	if revision == "" {
+		revision = est.Status.UpdateRevision
+	}
 	selector, err := metav1.LabelSelectorAsSelector(est.Spec.Selector)
 	if err != nil {
-		klog.Errorf("selectNextRollingUpdatePod: failed to build selector for statefulset %s/%s: %v", est.Namespace, est.Name, err)
-		return "", 0, false
+		return nil, nil, err
 	}
-	var podList corev1.PodList
-	if err := dcgs.K8sclient.List(ctx, &podList, client.InNamespace(est.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		klog.Errorf("selectNextRollingUpdatePod: failed to list pods: %v", err)
-		return "", 0, false
+	var pods corev1.PodList
+	if err := dcgs.K8sclient.List(ctx, &pods, client.InNamespace(est.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return nil, nil, err
 	}
-
-	// Sort pods by ordinal descending (process highest ordinal first).
-	var outdatedPods []corev1.Pod
-	for _, pod := range podList.Items {
-		if int32(extractOrdinal(pod.Name)) >= ptr.Deref(est.Spec.Replicas, 1) {
-			continue // A scale-in has removed this pod. It does not come back.
+	slices.SortFunc(pods.Items, func(a, b corev1.Pod) int {
+		if serves := sc.PodReadyForService(&a); serves != sc.PodReadyForService(&b) {
+			if serves {
+				return 1
+			}
+			return -1
 		}
-		podRevision := pod.Labels[resource.POD_CONTROLLER_REVISION_HASH_KEY]
-		if podRevision != targetRevision {
-			outdatedPods = append(outdatedPods, pod)
-		}
-	}
-
-	if len(outdatedPods) == 0 {
-		return "", 0, false
-	}
-
-	// Sort by ordinal descending.
-	sort.Slice(outdatedPods, func(i, j int) bool {
-		oi := extractOrdinal(outdatedPods[i].Name)
-		oj := extractOrdinal(outdatedPods[j].Name)
-		return oi > oj
+		return extractOrdinal(b.Name) - extractOrdinal(a.Name)
 	})
-
-	pod := outdatedPods[0]
-	ordinal := extractOrdinal(pod.Name)
-	return pod.Name, int32(ordinal), true
+	for _, pod := range pods.Items {
+		switch {
+		case int32(extractOrdinal(pod.Name)) >= ptr.Deref(est.Spec.Replicas, 1):
+			// A scale-in has removed this pod. It does not come back.
+		case podRevision(&pod) == revision:
+			updated = append(updated, pod)
+		default:
+			outdated = append(outdated, pod)
+		}
+	}
+	return updated, outdated, nil
 }
 
 // advanceToNextPod resets current pod state and goes back to TriggerDrain for the next pod,
@@ -1085,6 +1264,16 @@ func isContainerTerminated(pod *corev1.Pod, containerName string) bool {
 	for _, cs := range pod.Status.ContainerStatuses {
 		if cs.Name == containerName {
 			return cs.State.Terminated != nil
+		}
+	}
+	return false
+}
+
+// isContainerRunning checks if the named container in the pod runs.
+func isContainerRunning(pod *corev1.Pod, containerName string) bool {
+	for _, cs := range pod.Status.ContainerStatuses {
+		if cs.Name == containerName {
+			return cs.State.Running != nil
 		}
 	}
 	return false

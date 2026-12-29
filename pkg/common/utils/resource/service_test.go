@@ -51,6 +51,26 @@ func Test_BuildExternalService(t *testing.T) {
 	}
 }
 
+// While a port changes, a Service finds the port of each Pod by its name.
+func Test_ServicePortsAreContainerPorts(t *testing.T) {
+	config := map[string]interface{}{HTTP_PORT: "8031", QUERY_PORT: "9031", BE_PORT: "9061", BRPC_PORT: "8061", ARROW_FLIGHT_SQL_PORT: "9999"}
+	for _, ct := range []v1.ComponentType{v1.Component_FE, v1.Component_BE} {
+		declared := map[string]int32{}
+		for _, port := range GetContainerPorts(config, ct) {
+			declared[port.Name] = port.ContainerPort
+		}
+		svc := BuildExternalService(dcr, ct, config)
+		if len(svc.Spec.Ports) != 5 {
+			t.Errorf("the Service of %s has %d ports, want 5", ct, len(svc.Spec.Ports))
+		}
+		for _, port := range svc.Spec.Ports {
+			if declared[port.Name] != port.Port {
+				t.Errorf("the container of %s declares port %s as %d, and the Service as %d", ct, port.Name, declared[port.Name], port.Port)
+			}
+		}
+	}
+}
+
 func Test_GetDisaggregatedContainerPorts(t *testing.T) {
 	fcps := []corev1.ContainerPort{
 		{

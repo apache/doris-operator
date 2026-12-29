@@ -45,3 +45,19 @@ func TestFindSecretTLSConfigTrimsPaths(t *testing.T) {
 	disaggregated := &dv1.DorisDisaggregatedCluster{Spec: dv1.DorisDisaggregatedClusterSpec{FeSpec: dv1.FeSpec{CommonSpec: dv1.CommonSpec{Secrets: []dv1.Secret{{SecretName: "certificates", MountPath: "/etc/tls"}}}}}}
 	check((&DisaggregatedSubDefaultController{}).FindSecretTLSConfig(config, disaggregated))
 }
+
+// The certificates can stay in fe.conf while TLS is off. Doris reads the switch without
+// regard to its case.
+func TestFindSecretTLSConfigNeedsTheSwitch(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "enable_tls = false\n": false, "enable_tls = FALSE \n": false, "enable_tls = true\n": true, "enable_tls = True \n": true} {
+		config, err := resource.ParseDorisConfig([]byte(value+"tls_ca_certificate_path = /etc/tls/ca.crt\ntls_certificate_path = /etc/tls/tls.crt\ntls_private_key_path = /etc/tls/tls.key\n"), "", false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		integrated, _ := (&SubDefaultController{}).FindSecretTLSConfig(config, &v1.DorisCluster{})
+		disaggregated, _ := (&DisaggregatedSubDefaultController{}).FindSecretTLSConfig(config, &dv1.DorisDisaggregatedCluster{})
+		if integrated != nil != want || disaggregated != nil != want {
+			t.Errorf("%q: got %v and %v, want TLS: %t", value, integrated, disaggregated, want)
+		}
+	}
+}

@@ -123,6 +123,11 @@ const (
 	fqdnReadinessScript    = fqdnDNSCheck + `curl --fail --silent --output /dev/null "http://${host}:${1}${2}"`
 )
 
+// TLSEnabled reports whether a Doris configuration turns TLS on.
+func TLSEnabled(config map[string]interface{}) bool {
+	return strings.EqualFold(strings.TrimSpace(GetString(config, ENABLE_TLS_KEY)), "true")
+}
+
 // TLSPaths returns the paths of the CA certificate, the certificate and the
 // private key in a Doris configuration. Doris ignores spaces around them.
 func TLSPaths(config map[string]interface{}) (ca, cert, key string) {
@@ -617,7 +622,7 @@ func NewBaseMainContainer(dcr *v1.DorisCluster, config map[string]interface{}, c
 	// In mTLS mode (tls_verify_mode=verify_fail_if_no_peer_cert), the HTTPS endpoint requires
 	// client certificates. Kubernetes HTTPGet probes cannot provide client certs, so we use
 	// an Exec probe with curl instead. This is compatible with both TLS and mTLS modes.
-	enableTLS := GetString(config, ENABLE_TLS_KEY)
+	enableTLS := strconv.FormatBool(TLSEnabled(config))
 	if c.ReadinessProbe != nil && c.ReadinessProbe.HTTPGet != nil &&
 		GetStartMode(config) == START_MODEL_FQDN &&
 		(componentType == v1.Component_FE || componentType == v1.Component_BE || componentType == v1.Component_CN) {

@@ -126,6 +126,24 @@ func TestNewExternalService(t *testing.T) {
 	}
 }
 
+// While a port changes, the Service finds the port of each pod by its name.
+func TestServicePortsAreContainerPorts(t *testing.T) {
+	config := map[string]interface{}{resource.BE_PORT: "9061", resource.WEBSERVER_PORT: "8041", resource.ARROW_FLIGHT_SQL_PORT: "9999"}
+	declared := map[string]int32{}
+	for _, port := range resource.GetDisaggregatedContainerPorts(config, dv1.DisaggregatedBE) {
+		declared[port.Name] = port.ContainerPort
+	}
+	ports := newComputeServicePorts(config, nil)
+	if len(ports) != 5 {
+		t.Errorf("the Service has %d ports, want 5", len(ports))
+	}
+	for _, port := range ports {
+		if declared[port.Name] != port.Port {
+			t.Errorf("the container declares port %s as %d, and the Service as %d", port.Name, declared[port.Name], port.Port)
+		}
+	}
+}
+
 func TestNewExternalServiceWithNodePortConfig(t *testing.T) {
 	dcgs := &DisaggregatedComputeGroupsController{}
 	ddc := newServiceTestDDC()

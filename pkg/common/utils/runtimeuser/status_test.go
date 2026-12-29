@@ -150,45 +150,45 @@ func TestProbeRejectedByWebhookBlocks(t *testing.T) {
 	}
 }
 
-// The identity of a running image is read from its Pods. A Pod that starts
-// and has not reported its image yet is a wait. Without a Pod that can start,
-// for example at zero replicas, or with an image that the nodes cannot pull by
-// digest, the component needs VerifyOnly.
-func TestPreviousImageWaitsForPodsToReportTheirImage(t *testing.T) {
+// The identity of a running image is read from its Pods. Without a Pod that reports
+// an image that the nodes can pull by digest, for example at zero replicas, only the
+// tag is known. An image that a Pod reports can have written files.
+func TestRunningImagesFallBackToTheTag(t *testing.T) {
 	ctx := context.Background()
 	_, st, c := fixture(t, 10001)
 	old := st.DeepCopy()
 	old.UID = "old"
 	old.Spec.Selector = &metav1.LabelSelector{MatchLabels: map[string]string{"app": "doris-be"}}
 	main := old.Spec.Template.Spec.Containers[0]
-	expect := func(what, reason string, waiting bool) {
+	expect := func(what string, wantRan bool) {
 		t.Helper()
-		_, err := previousImage(ctx, c, old, main)
-		if got, gotWaiting := classification(t, err); got != reason || gotWaiting != waiting {
-			t.Fatalf("%s: %v", what, err)
+		images, ran, err := runningImages(ctx, c, old, main, false)
+		if err != nil || ran != wantRan || !slices.Equal(images, []string{main.Image}) {
+			t.Fatalf("%s: images %v, ran %t, %v", what, images, ran, err)
 		}
 	}
-	expect("no Pod", condition.ReasonImageIdentityBlocked, false)
+	expect("no Pod", false)
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "doris-be-0", Namespace: old.Namespace, Labels: map[string]string{"app": "doris-be"},
 		OwnerReferences: []metav1.OwnerReference{{Name: old.Name, UID: old.UID, Controller: ptr.To(true)}}}}
 	if err := c.Create(ctx, pod); err != nil {
 		t.Fatal(err)
 	}
-	expect("a starting Pod", condition.ReasonImageIdentityPending, true)
+	expect("a starting Pod", false)
 	for _, tc := range []struct {
 		what   string
 		status corev1.ContainerStatus
+		ran    bool
 	}{
 		{"a Pod that cannot pull its image", corev1.ContainerStatus{Name: main.Name,
-			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}},
+			State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}, false},
 		{"an image imported on the node", corev1.ContainerStatus{Name: main.Name,
-			ImageID: "docker.io/library/import-2026-12-08@sha256:" + strings.Repeat("a", 64)}},
+			ImageID: "docker.io/library/import-2026-12-08@sha256:" + strings.Repeat("a", 64)}, true},
 	} {
 		pod.Status.ContainerStatuses = []corev1.ContainerStatus{tc.status}
 		if err := c.Status().Update(ctx, pod); err != nil {
 			t.Fatal(err)
 		}
-		expect(tc.what, condition.ReasonImageIdentityBlocked, false)
+		expect(tc.what, tc.ran)
 	}
 }
 
@@ -315,8 +315,8 @@ func TestReadMigrationStatusWithoutAMigration(t *testing.T) {
 		{what: "one Pod", first: true,
 			want: []string{"Pod doris-be-1" + failed + hint + "If you do not need the data on the PVCs of this Pod, you can instead delete these PVCs and then the Pod"}},
 		{what: "all Pods",
-			want: []string{"Pod doris-be-0" + failed + hint + "If an image that runs as root wrote the files, you can instead delete the cluster, which keeps the PVCs, " +
-				"create it again with that image, and change the image when all Pods are ready. The Operator then changes the owner of the files", "Pod doris-be-1" + failed}},
+			want: []string{"Pod doris-be-0" + failed + hint + "If an image that runs as root wrote the files, you can instead set that image, " +
+				"and change it when all Pods are ready. The Operator then changes the owner of the files", "Pod doris-be-1" + failed}},
 	} {
 		w.check(0, tc.first)
 		w.check(1, tc.second)

@@ -29,6 +29,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
@@ -181,6 +182,10 @@ func TestDrainDeadlineFollowsTheConfiguration(t *testing.T) {
 		if err := dcgs.K8sclient.Update(ctx, pod); err != nil {
 			t.Fatal(err)
 		}
+		pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: beMainContainerName, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}
+		if err := dcgs.K8sclient.Status().Update(ctx, pod); err != nil {
+			t.Fatal(err)
+		}
 		existing.Spec.Template.Spec.TerminationGracePeriodSeconds = &tc.pod
 		desired.Spec.Template.Spec.TerminationGracePeriodSeconds = &tc.configured
 		replicas := int32(1)
@@ -214,5 +219,57 @@ func TestHaltedComputeGroupKeepsItsStrategy(t *testing.T) {
 	halted.Status.UpdatedReplicas = 2
 	if gracefulStatefulSetControlEqual(desired, halted) {
 		t.Error("the finished rollout must return to the strategy of the Operator")
+	}
+}
+
+// The cache can lag behind, and something else can replace a pod. The rolling update
+// must neither delete a new pod nor take the old one for its replacement.
+func TestRollingUpdateTellsPodsApart(t *testing.T) {
+	const old, updated = "uid-old", "uid-new"
+	for _, tc := range []struct {
+		name          string
+		phase         dv1.GracefulActionPhase
+		initial       string
+		pod, revision string
+		want          dv1.GracefulActionPhase
+		deleted       bool
+	}{
+		{"delete the drained pod", dv1.GracefulPhaseDeletePod, old, old, "v1", dv1.GracefulPhaseWaitPodReady, true},
+		{"already replaced", dv1.GracefulPhaseDeletePod, old, updated, "v2", dv1.GracefulPhaseWaitPodReady, false},
+		{"still in the cache", dv1.GracefulPhaseWaitPodReady, old, old, "v1", dv1.GracefulPhaseWaitPodReady, false},
+		{"replaced", dv1.GracefulPhaseWaitPodReady, old, updated, "v2", dv1.GracefulPhaseWaitBEAlive, false},
+		{"template changed since", dv1.GracefulPhaseWaitPodReady, old, updated, "v1", dv1.GracefulPhaseTriggerDrain, false},
+		{"template changed since, waiting for FE", dv1.GracefulPhaseWaitBEAlive, old, updated, "v1", dv1.GracefulPhaseTriggerDrain, false},
+		{"template changed back", dv1.GracefulPhaseTriggerDrain, "", updated, "v2", dv1.GracefulPhaseWaitPodReady, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dcgs, cluster, cg, cgStatus, desired, existing := newGracefulScaleDownTestObjects(t)
+			calls := stubExecInPod(t, "", nil)
+			ctx := context.Background()
+			key := client.ObjectKey{Namespace: cluster.Namespace, Name: existing.Name + "-1"}
+			if err := dcgs.K8sclient.Delete(ctx, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name}}); err != nil {
+				t.Fatal(err)
+			}
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: key.Namespace, Name: key.Name, UID: types.UID(tc.pod), Labels: map[string]string{appv1.StatefulSetRevisionLabel: tc.revision}},
+				Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}},
+					ContainerStatuses: []corev1.ContainerStatus{{Name: beMainContainerName, Ready: true, State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}}}}}
+			if err := dcgs.K8sclient.Create(ctx, pod); err != nil {
+				t.Fatal(err)
+			}
+			existing.Status.UpdateRevision = "v2"
+			ga := &dv1.GracefulAction{Type: dv1.GracefulActionRollingUpdate, Phase: tc.phase, TargetRevision: "v2", CurrentPod: key.Name, CurrentOrdinal: 1, InitialPodUID: tc.initial}
+			if err := dcgs.runGracefulStateMachine(ctx, &rest.Config{}, cluster, cg, cgStatus, desired, existing, ga); err != nil {
+				t.Fatal(err)
+			}
+			if ga.Phase != tc.want || ga.CurrentPod != key.Name || ga.CurrentOrdinal != 1 {
+				t.Errorf("got phase %s of pod %q, want %s", ga.Phase, ga.CurrentPod, tc.want)
+			}
+			if gone := apierrors.IsNotFound(dcgs.K8sclient.Get(ctx, key, &corev1.Pod{})); gone != tc.deleted {
+				t.Errorf("deleted=%t, want %t", gone, tc.deleted)
+			}
+			if len(*calls) != 0 {
+				t.Errorf("a command ran in the pod: %v", *calls)
+			}
+		})
 	}
 }
