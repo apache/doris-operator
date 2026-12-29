@@ -46,7 +46,6 @@ import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
@@ -164,10 +163,6 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 
 	if err := feheap.EnsurePolicy(ctx, r.Client, dcr); err != nil {
 		return r.stop(ctx, dcr, []componentResult{{err: err}})
-	}
-
-	if err := runtimeconfig.EnsurePolicy(ctx, r.Client, dcr); err != nil {
-		return r.stop(ctx, dcr, []componentResult{{err: runtimeConfigError(err)}})
 	}
 
 	active, err := r.elasticity.Sync(ctx, dcr)
@@ -495,10 +490,10 @@ func feEndpointsToDorisCluster(ctx context.Context, endpoints client.Object) []r
 func (r *DorisClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
 	subcs := make(map[string]sub_controller.SubController)
 	fc := fe.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(feControllerName)))
-	fc.APIReader = mgr.GetAPIReader()
+	fc.APIReader, fc.RestConfig = mgr.GetAPIReader(), mgr.GetConfig()
 	subcs[feControllerName] = fc
 	be := be.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(beControllerName)))
-	be.APIReader = mgr.GetAPIReader()
+	be.APIReader, be.RestConfig = mgr.GetAPIReader(), mgr.GetConfig()
 	subcs[beControllerName] = be
 	cn := cn.New(mgr.GetClient(), k8s.NewDedupRecorder(mgr.GetEventRecorderFor(cnControllerName)))
 	cn.Reader = mgr.GetAPIReader()

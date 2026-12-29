@@ -20,7 +20,6 @@ package controller
 import (
 	"cmp"
 	"context"
-	"errors"
 	"fmt"
 	"slices"
 	"strings"
@@ -34,7 +33,6 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/tools/record"
@@ -178,18 +176,6 @@ func failedResult(results []componentResult) error {
 		}
 	}
 	return nil
-}
-
-// runtimeConfigError classifies an error of runtime configuration
-// persistence. A rejected configuration blocks the cluster, while an API
-// error is retried.
-func runtimeConfigError(err error) error {
-	var status apierrors.APIStatus
-	if _, ok := condition.From(err); ok || errors.As(err, &status) ||
-		errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
-		return err
-	}
-	return condition.Block(condition.ReasonRuntimeConfigPersistenceBlocked, err)
 }
 
 // heldStates remembers the state of each waiting or blocked component, so

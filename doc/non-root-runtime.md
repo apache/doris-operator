@@ -251,7 +251,7 @@ names each affected component by its field, such as `spec.beSpec` or
 | `Reconciled` | `False`, `VolumePermissionMigrationBlocked` | The PVC permission migration rejects the requested change, or admission would reject the Pods of a new migration revision. |
 | `Reconciled` | `False`, `WorkloadGroupHelperBlocked` | The CPU helper cannot be added, or admission rejects or changes it. |
 | `Reconciled` | `False`, `InvalidConfiguration` | The Operator rejects a field or an annotation of the CR, such as an invalid `doris.apache.org/fe-heap-policy`. |
-| `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | Runtime configuration persistence cannot be prepared as requested. |
+| `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | The settings that are changed online cannot be kept as requested. The message says what is missing. See [Runtime configuration persistence](operation/runtime_config_persistence.md#if-there-is-no-place-for-the-values). |
 | `Reconciled` | `False`, `PVCDeleted` | A PVC was deleted while its Pod runs. The data on it are lost when the Pod stops. See [Replace the volume of a Pod](operation/persistent_volume.md#replace-the-volume-of-a-pod). |
 | `Reconciled` | `False`, `ScaleInBlocked` | The number of FEs or of BEs in a compute group cannot get smaller now. The other changes are applied. See [Remove FE Observers](operation/scale_up_down.md#remove-fe-observers) and [compute groups](operation/scale_up_down.md#if-the-count-does-not-change). |
 | `Reconciled` | `False`, `ComputeGroupRolloutBlocked` | The update of a compute group has stopped at a BE that does not come up. The other BEs keep running. See [Updates of a compute group](operation/upgrade_order.md#updates-of-a-compute-group-in-dorisdisaggregatedcluster). |

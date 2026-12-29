@@ -246,15 +246,16 @@ func TestPrepareLimitsAndIdempotentRendering(t *testing.T) {
 }
 
 func TestComposesWithRuntimePersistence(t *testing.T) {
-	owner := testOwner(false)
-	owner.SetAnnotations(map[string]string{PolicyAnnotation: Auto, runtimeconfig.PolicyAnnotation: runtimeconfig.Auto})
+	owner := testOwner(false).(*v1.DorisCluster)
+	owner.SetAnnotations(map[string]string{PolicyAnnotation: Auto})
+	owner.Spec.RuntimeConfigPersistence = &v1.RuntimeConfigPersistenceSpec{Enabled: true}
 	st := testWorkload("8Gi")
 	st.Spec.Template.Spec.Containers[0].VolumeMounts = append(st.Spec.Template.Spec.Containers[0].VolumeMounts, corev1.VolumeMount{Name: "log", MountPath: feHome + "/log"})
 	st.Spec.Template.Spec.Volumes = append(st.Spec.Template.Spec.Volumes, corev1.Volume{Name: "log", VolumeSource: corev1.VolumeSource{PersistentVolumeClaim: &corev1.PersistentVolumeClaimVolumeSource{ClaimName: "logs"}}})
 	if err := Prepare(owner, st, nil, nil); err != nil {
 		t.Fatal(err)
 	}
-	if err := runtimeconfig.Prepare(context.Background(), testClient(), nil, owner, st, nil); err != nil {
+	if err := runtimeconfig.Prepare(context.Background(), testClient(), owner, st, nil); err != nil {
 		t.Fatal(err)
 	}
 	pod := st.Spec.Template.Spec

@@ -36,6 +36,7 @@ import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/controller/internal/testclient"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	gomysql "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
@@ -276,8 +277,8 @@ func newFrontendWorld(t *testing.T, cluster client.Object, replicas, voters int3
 	}
 	w.setFE(replicas, voters)
 	w.doris.route = w.route
-	w.api = fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(objects...).
-		WithStatusSubresource(&dorisv1.DorisCluster{}, &dv1.DorisDisaggregatedCluster{}, &appsv1.StatefulSet{}, &corev1.Pod{}).Build()
+	w.api = testclient.New(fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(objects...).
+		WithStatusSubresource(&dorisv1.DorisCluster{}, &dv1.DorisDisaggregatedCluster{}, &appsv1.StatefulSet{}, &corev1.Pod{}).Build())
 	w.reconciler = takeoverReconciler(w.api, w.recorder, cluster)
 	if r, ok := w.reconciler.(*DisaggregatedClusterReconciler); ok {
 		maps.DeleteFunc(r.Scs, func(name string, _ sc.DisaggregatedSubController) bool { return name == "ms" })

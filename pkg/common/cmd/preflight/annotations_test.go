@@ -25,7 +25,6 @@ import (
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -35,12 +34,12 @@ import (
 // The preview keeps a policy annotation of the live cluster only when
 // applying a manifest without it keeps it too.
 func TestPreviewKeepsThePolicyAnnotationsThatTheApplyKeeps(t *testing.T) {
-	const heap, config = feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation
+	const heap = feheap.PolicyAnnotation
 	owns := func(manager string, operation metav1.ManagedFieldsOperationType, key string) metav1.ManagedFieldsEntry {
 		return metav1.ManagedFieldsEntry{Manager: manager, Operation: operation, APIVersion: "doris.selectdb.com/v1", FieldsType: "FieldsV1",
 			FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:metadata":{"f:annotations":{".":{},"f:` + key + `":{}}}}`)}}
 	}
-	operator := []metav1.ManagedFieldsEntry{owns("dorisoperator", metav1.ManagedFieldsOperationUpdate, heap), owns("dorisoperator", metav1.ManagedFieldsOperationUpdate, config)}
+	operator := []metav1.ManagedFieldsEntry{owns("dorisoperator", metav1.ManagedFieldsOperationUpdate, heap)}
 	for _, tc := range []struct {
 		name        string
 		live        map[string]string
@@ -50,11 +49,11 @@ func TestPreviewKeepsThePolicyAnnotationsThatTheApplyKeeps(t *testing.T) {
 		kept        []string
 		renderError string
 	}{
-		{name: "Operator records", live: map[string]string{heap: feheap.Legacy, config: runtimeconfig.Legacy}, managed: operator,
-			want: map[string]string{heap: feheap.Legacy, config: runtimeconfig.Legacy}, kept: []string{heap + "=legacy", config + "=legacy"}},
-		{name: "kubectl apply set the value", live: map[string]string{heap: "bogus", config: runtimeconfig.Legacy,
+		{name: "Operator records", live: map[string]string{heap: feheap.Legacy}, managed: operator,
+			want: map[string]string{heap: feheap.Legacy}, kept: []string{heap + "=legacy"}},
+		{name: "kubectl apply set the value", live: map[string]string{heap: "bogus",
 			corev1.LastAppliedConfigAnnotation: `{"apiVersion":"doris.selectdb.com/v1","kind":"DorisCluster","metadata":{"annotations":{"` + heap + `":"bogus"},"name":"demo","namespace":"test"}}`},
-			managed: operator[1:], want: map[string]string{config: runtimeconfig.Legacy}, kept: []string{config + "=legacy"}},
+			want: map[string]string{}},
 		{name: "server-side apply set the value", live: map[string]string{heap: "bogus"},
 			managed: []metav1.ManagedFieldsEntry{owns("kubectl", metav1.ManagedFieldsOperationApply, heap)}, want: map[string]string{}},
 		{name: "Helm set the value", live: map[string]string{heap: "bogus"},
@@ -64,11 +63,11 @@ func TestPreviewKeepsThePolicyAnnotationsThatTheApplyKeeps(t *testing.T) {
 			want:        map[string]string{heap: "bogus"},
 			kept:        []string{heap + " (an unsupported value)"},
 			renderError: "the " + heap + " annotation must be auto or legacy"},
-		{name: "the manifest sets the value", live: map[string]string{heap: feheap.Legacy, config: runtimeconfig.Legacy}, managed: operator,
-			manifest: heap + ": auto", want: map[string]string{heap: feheap.Auto, config: runtimeconfig.Legacy}, kept: []string{config + "=legacy"}},
-		{name: "the manifest sets an invalid value", live: map[string]string{config: runtimeconfig.Legacy}, managed: operator[1:],
-			manifest: config + ": VerifyOnly", want: map[string]string{config: "VerifyOnly"},
-			renderError: "the " + config + " annotation must be auto, legacy, enabled or disabled"},
+		{name: "the manifest sets the value", live: map[string]string{heap: feheap.Legacy}, managed: operator,
+			manifest: heap + ": auto", want: map[string]string{heap: feheap.Auto}},
+		{name: "the manifest sets an invalid value", live: map[string]string{heap: feheap.Legacy}, managed: operator,
+			manifest: heap + ": VerifyOnly", want: map[string]string{heap: "VerifyOnly"},
+			renderError: "the " + heap + " annotation must be auto or legacy"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := context.Background()

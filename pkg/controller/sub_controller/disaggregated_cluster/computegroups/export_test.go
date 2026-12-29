@@ -41,9 +41,11 @@ type (
 
 // Simulate replaces the connections to FE and the commands in Pods during a test.
 func Simulate(t *testing.T, connect ConnectFunc, exec ExecFunc) {
-	oldSQL, oldMaster, oldExec := connectDoris, connectDorisMaster, execInPod
-	t.Cleanup(func() { connectDoris, connectDorisMaster, execInPod = oldSQL, oldMaster, oldExec })
-	connectDoris, connectDorisMaster, execInPod = connect, connect, exec
+	oldSQL, oldMaster, oldExec, oldSave := connectDoris, connectDorisMaster, execInPod, sc.ExecInPod
+	t.Cleanup(func() {
+		connectDoris, connectDorisMaster, execInPod, sc.ExecInPod = oldSQL, oldMaster, oldExec, oldSave
+	})
+	connectDoris, connectDorisMaster, execInPod, sc.ExecInPod = connect, connect, exec, exec
 }
 
 // NewSimulated returns the controller that New returns for a manager.
@@ -51,9 +53,8 @@ func NewSimulated(c client.Client, recorder record.EventRecorder) *Disaggregated
 	return &DisaggregatedComputeGroupsController{
 		dropped: &sync.Map{}, nextLook: &sync.Map{},
 		DisaggregatedSubDefaultController: sc.DisaggregatedSubDefaultController{
-			K8sclient: c, APIReader: c, K8srecorder: recorder, ControllerName: disaggregatedComputeGroupsController,
+			K8sclient: c, APIReader: c, K8srecorder: recorder, ControllerName: disaggregatedComputeGroupsController, RestConfig: &rest.Config{},
 		},
-		RestConfig: &rest.Config{},
 	}
 }
 

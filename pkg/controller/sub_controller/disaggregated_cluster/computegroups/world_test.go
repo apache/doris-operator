@@ -43,6 +43,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/controller"
+	"github.com/apache/doris-operator/pkg/controller/internal/testclient"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/computegroups"
 	"github.com/jmoiron/sqlx"
@@ -53,8 +54,10 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	clienttesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -270,7 +273,8 @@ func (d *fakeDoris) restartMaster() {
 // simulated.
 type world struct {
 	t        *testing.T
-	api      client.Client
+	api      *testclient.Client
+	store    clienttesting.ObjectTracker
 	events   *record.FakeRecorder
 	operator *controller.DisaggregatedClusterReconciler
 	doris    *fakeDoris
@@ -376,7 +380,8 @@ func newWorld(t *testing.T, groups ...dv1.ComputeGroup) *world {
 	ddc.Status.FEStatus.Phase, ddc.Status.FEStatus.AvailableStatus = dv1.Ready, dv1.Available
 	fe := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: ddc.GetFEServiceName(), Namespace: "test"},
 		Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "10.0.0.1"}}}}}
-	w.api = fake.NewClientBuilder().WithScheme(scheme).WithObjects(ddc, fe).WithStatusSubresource(ddc).WithInterceptorFuncs(interceptor.Funcs{
+	w.store = clienttesting.NewObjectTracker(scheme, serializer.NewCodecFactory(scheme).UniversalDecoder())
+	w.api = testclient.New(fake.NewClientBuilder().WithScheme(scheme).WithObjectTracker(w.store).WithObjects(ddc, fe).WithStatusSubresource(ddc).WithInterceptorFuncs(interceptor.Funcs{
 		Update: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
 			return countGenerations(ctx, c, obj, func() error { return c.Update(ctx, obj, opts...) })
 		},
@@ -388,7 +393,7 @@ func newWorld(t *testing.T, groups ...dv1.ComputeGroup) *world {
 			}
 			return countGenerations(ctx, c, obj, func() error { return c.Patch(ctx, obj, patch, opts...) })
 		},
-	}).Build()
+	}).Build())
 	w.startOperator()
 	w.finish()
 	w.watch()
@@ -513,7 +518,7 @@ func (w *world) reconcile() {
 	w.requeue = result.RequeueAfter
 }
 
-// pass makes the times that the Operator has stored older.
+// pass makes the times that Kubernetes and the Operator have stored older.
 func (w *world) pass(d time.Duration) {
 	w.t.Helper()
 	var sets appsv1.StatefulSetList
@@ -522,12 +527,13 @@ func (w *world) pass(d time.Duration) {
 	for i := range pods.Items {
 		pod := &pods.Items[i]
 		pod.CreationTimestamp.Time = pod.CreationTimestamp.Add(-d)
-		w.must(w.api.Update(ctx, pod))
 		for i := range pod.Status.Conditions {
 			at := &pod.Status.Conditions[i].LastTransitionTime
 			at.Time = at.Add(-d)
 		}
-		w.must(w.api.Status().Update(ctx, pod))
+		w.must(w.api.Write(pod, func() error {
+			return w.store.Update(corev1.SchemeGroupVersion.WithResource("pods"), pod, pod.Namespace)
+		}))
 	}
 	for _, st := range sets.Items {
 		var rollout dv1.GracefulAction
@@ -632,8 +638,10 @@ func (w *world) runStatefulSet(st *appsv1.StatefulSet) {
 	if status.CurrentRevision == "" || native && status.UpdatedReplicas == status.Replicas {
 		status.CurrentRevision = revision
 	}
-	st.Status = status
-	w.must(w.api.Status().Update(ctx, st))
+	if !equality.Semantic.DeepEqual(st.Status, status) {
+		st.Status = status
+		w.must(w.api.Status().Update(ctx, st))
+	}
 }
 
 func (w *world) setReady(pod *corev1.Pod, ready bool) {
@@ -653,8 +661,11 @@ func (w *world) setReady(pod *corev1.Pod, ready bool) {
 	} else if w.stopped[pod.Name] {
 		container.State = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{}}
 	}
+	status := pod.Status.DeepCopy()
 	pod.Status.Conditions, pod.Status.ContainerStatuses = []corev1.PodCondition{condition}, []corev1.ContainerStatus{container}
-	w.must(w.api.Status().Update(ctx, pod))
+	if !equality.Semantic.DeepEqual(status, &pod.Status) {
+		w.must(w.api.Status().Update(ctx, pod))
+	}
 }
 
 func (w *world) failure(pod *corev1.Pod) failure {

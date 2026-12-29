@@ -33,7 +33,6 @@ import (
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
@@ -285,9 +284,6 @@ func prepareClusterPolicies(ctx context.Context, c client.Client, cluster client
 	}
 	if err := feheap.EnsurePolicy(ctx, c, cluster); err != nil {
 		return fmt.Errorf("FE heap policy: %w", err)
-	}
-	if err := runtimeconfig.EnsurePolicy(ctx, c, cluster); err != nil {
-		return fmt.Errorf("runtime configuration persistence: %w", err)
 	}
 	return nil
 }

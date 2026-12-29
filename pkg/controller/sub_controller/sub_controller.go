@@ -31,6 +31,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"maps"
@@ -61,6 +62,8 @@ type SubDefaultController struct {
 	APIReader   client.Reader
 	K8sclient   client.Client
 	K8srecorder record.EventRecorder
+	// RestConfig is for commands in Pods.
+	RestConfig *rest.Config
 	// ShowFrontends replaces SHOW FRONTENDS on the FE Service in tests.
 	ShowFrontends func(context.Context, *dorisv1.DorisCluster) ([]*mysql.Frontend, error)
 }

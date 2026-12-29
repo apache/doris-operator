@@ -20,6 +20,7 @@ package disaggregated_fe
 import (
 	"fmt"
 	"strconv"
+	"strings"
 
 	v1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
@@ -30,7 +31,7 @@ import (
 )
 
 const (
-	MS_ENDPOINT      string = "MS_ENDPOINT"
+	MS_ENDPOINT      string = sub.MetaServiceEndpointEnv
 	STATEFULSET_NAME string = "STATEFULSET_NAME"
 	CLUSTER_ID       string = "CLUSTER_ID"
 )
@@ -85,6 +86,18 @@ func (dfc *DisaggregatedFEController) NewStatefulset(ddc *v1.DorisDisaggregatedC
 
 	resource.TrackPodLabels(st)
 	return st
+}
+
+// setMetaServicePort sets the port of the meta service in the address that FE gets.
+func setMetaServicePort(st *appv1.StatefulSet, ddc *v1.DorisDisaggregatedCluster, port int32) {
+	host := ddc.GetMSServiceName() + "." + ddc.Namespace + ":"
+	for _, c := range st.Spec.Template.Spec.Containers {
+		for i := range c.Env {
+			if c.Env[i].Name == MS_ENDPOINT && strings.HasPrefix(c.Env[i].Value, host) {
+				c.Env[i].Value = host + strconv.Itoa(int(port))
+			}
+		}
+	}
 }
 
 func (dfc *DisaggregatedFEController) NewPodTemplateSpec(ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) corev1.PodTemplateSpec {

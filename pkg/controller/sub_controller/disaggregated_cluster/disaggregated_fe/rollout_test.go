@@ -517,7 +517,6 @@ func TestRevertBlockedFETemplate(t *testing.T) {
 
 func TestFEGraceOverrideWarning(t *testing.T) {
 	f := newRollout(t, 3, 1)
-	f.ddc.Annotations = map[string]string{"doris.apache.org/runtime-config-policy": "disabled"}
 	f.ddc.Spec.FeSpec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: new(int64), RunAsGroup: new(int64)}
 	f.ddc.Spec.FeSpec.ConfigMaps = []v1.ConfigMap{{Name: "fe-conf"}}
 	endpoints := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: f.ddc.GetMSServiceName()},

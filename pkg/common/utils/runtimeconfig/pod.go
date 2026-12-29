@@ -15,6 +15,9 @@
 // specific language governing permissions and limitations
 // under the License.
 
+// Package runtimeconfig keeps the settings that are changed online in Doris beyond a
+// restart, if the user asks for it. Doris saves them in a file next to its configuration
+// file, which ends with the container. Here that file is on a volume.
 package runtimeconfig
 
 import (
@@ -26,18 +29,19 @@ import (
 	"sort"
 	"strings"
 
+	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/tools/record"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const (
 	RuntimeDir   = "/var/lib/doris/runtime-config"
-	StoreDir     = ".doris-runtime-config"
+	storeDir     = ".doris-runtime-config"
 	configVolume = "runtime-config-prepared"
 	initName     = "prepare-runtime-config"
 )
@@ -45,136 +49,161 @@ const (
 //go:embed prepare.sh
 var prepareScript string
 
+// storage is the volume that has the online settings of the nodes of a StatefulSet.
 type storage struct {
-	Volume    string `json:"volume"`
-	Claim     string `json:"claim"`
-	MountPath string `json:"mountPath"`
-	SubPath   string `json:"subPath,omitempty"`
+	Volume  string `json:"volume"`
+	Claim   string `json:"claim"`
+	SubPath string `json:"subPath,omitempty"`
+	// Requested is false if an unreleased Operator chose to keep the settings.
+	Requested bool `json:"requested,omitempty"`
 }
 
-func component(name string) string {
-	switch strings.ToLower(name) {
+// storageOf returns the storage that a StatefulSet has now. Without one, the volume is empty.
+func storageOf(st *appsv1.StatefulSet) (s storage) {
+	_ = json.Unmarshal([]byte(st.Annotations[resource.RuntimeConfigAnnotation]), &s)
+	return s
+}
+
+// directory is where Doris keeps the settings of a Pod on the volume.
+func (s storage) directory(pod string) string { return path.Join(s.SubPath, storeDir, pod) }
+
+// component returns the directory of a container in the image, and "" for a container that
+// keeps no online settings. The meta service is one of these: with such a file, the meta
+// service of Doris 3.0.5 ignores the settings of its configuration file.
+func component(container string) string {
+	switch container {
 	case "fe":
 		return "fe"
 	case "be", "compute":
 		return "be"
-	case "metaservice":
-		return "ms"
 	}
 	return ""
 }
 
-func supportedContainer(containers []corev1.Container) bool {
-	for _, c := range containers {
-		if component(c.Name) != "" {
-			return true
-		}
-	}
-	return false
+func home(kind string) string { return "/opt/apache-doris/" + kind }
+
+// places says for each container which volumes can have the settings.
+var places = map[string]string{
+	"fe":      "the metadata or the log directory of FE",
+	"be":      "a storage directory or the log directory of BE",
+	"compute": "the log directory of BE (not for the file cache, which Doris can clear)",
 }
 
-// Prepare only changes the Pod template, never the user's ConfigMap or PVC
-// templates. Auto mode leaves workloads without safe persistent storage alone.
-func Prepare(ctx context.Context, c client.Client, recorder record.EventRecorder, owner client.Object, st *appsv1.StatefulSet, config map[string]interface{}) error {
-	policy := owner.GetAnnotations()[PolicyAnnotation]
-	if policy != Auto && policy != Enabled {
-		return nil
+// wanted reports whether the nodes keep the settings, and whether the user asked for it.
+func wanted(cluster client.Object, live storage) (on, requested bool) {
+	var enabled *bool
+	switch o := cluster.(type) {
+	case *v1.DorisCluster:
+		if persistence := o.Spec.RuntimeConfigPersistence; persistence != nil {
+			enabled = &persistence.Enabled
+		}
+	case *dv1.DorisDisaggregatedCluster:
+		if persistence := o.Spec.RuntimeConfigPersistence; persistence != nil {
+			enabled = &persistence.Enabled
+		}
 	}
+	if enabled != nil {
+		return *enabled, true
+	}
+	// Unreleased Operators did it for every new cluster. These clusters go on.
+	return live.Volume != "" && !live.Requested, false
+}
+
+func block(format string, args ...any) error {
+	return condition.Block(condition.ReasonRuntimeConfigPersistenceBlocked, fmt.Errorf(format+", or set runtimeConfigPersistence.enabled to false", args...))
+}
+
+// Prepare changes the Pod template of a cluster that keeps the online settings, so that
+// they are on a volume. It never changes the ConfigMaps or the claims of the user.
+func Prepare(ctx context.Context, c client.Client, cluster client.Object, st *appsv1.StatefulSet, config map[string]interface{}) error {
 	var existing appsv1.StatefulSet
-	err := c.Get(ctx, types.NamespacedName{Namespace: st.Namespace, Name: st.Name}, &existing)
-	if err != nil && !apierrors.IsNotFound(err) {
+	if err := c.Get(ctx, client.ObjectKeyFromObject(st), &existing); client.IgnoreNotFound(err) != nil {
 		return err
 	}
-	recorded := existing.Annotations[StorageAnnotation]
-	// An automatically skipped workload must not be silently migrated later.
-	if policy == Auto && err == nil && (recorded == "" || recorded == "unavailable") {
-		if recorded != "" {
-			setStorage(st, recorded)
-		}
-		return nil
-	}
+	on, requested := wanted(cluster, storageOf(&existing))
 	for i := range st.Spec.Template.Spec.Containers {
 		main := &st.Spec.Template.Spec.Containers[i]
 		kind := component(main.Name)
-		if kind == "" {
+		if !on || kind == "" {
 			continue
 		}
-		key := "custom_config_dir"
-		if kind == "ms" {
-			key = "custom_conf_path"
+		standard := home(kind) + "/conf"
+		dir, _ := config["custom_config_dir"].(string)
+		if dir = strings.TrimSpace(dir); dir == "" {
+			dir = standard
 		}
-		configured, _ := config[key].(string)
-		if strings.TrimSpace(configured) != "" {
-			// Explicit paths belong to the user. Verify durable backing rather than
-			// replacing paths, creating directories, or changing their loading rules.
-			target := strings.TrimSpace(configured)
-			for _, m := range main.VolumeMounts {
-				if persistent(st, m.Name) && !m.ReadOnly && within(target, m.MountPath) {
-					setStorage(st, "external")
-					return nil
-				}
-			}
-			home := "/opt/apache-doris/" + kind
-			defaultPath := home + "/conf"
-			if kind == "ms" {
-				defaultPath += "/doris_cloud.conf"
-			}
-			expanded := strings.ReplaceAll(target, "${DORIS_HOME}", home)
-			if path.Clean(expanded) != defaultPath {
-				return fmt.Errorf("%s: explicit %s=%s is not backed by a writable PVC", st.Name, key, target)
+		dir = path.Clean(strings.ReplaceAll(dir, "${DORIS_HOME}", home(kind)))
+		for _, m := range main.VolumeMounts {
+			if persistent(st, m.Name) && !m.ReadOnly && within(dir, m.MountPath) {
+				return nil // Doris itself saves them on a volume.
 			}
 		}
-		if recorded == "external" {
-			return fmt.Errorf("%s: removing a user-managed runtime configuration path requires migration", st.Name)
+		if dir != standard {
+			return block("%s.conf sets custom_config_dir to %s, which is not on a persistent volume, so runtimeConfigPersistence cannot keep the settings that are changed online. "+
+				"Remove custom_config_dir, mount a volume there", kind, dir)
 		}
-		chosen, ok := selectStorage(st, main, kind, config, recorded)
+		chosen, ok := selectStorage(st, &existing, main, kind, config)
 		if !ok {
-			if recorded != "" && recorded != "unavailable" {
-				return fmt.Errorf("%s: previously selected runtime configuration PVC is missing or changed; migrate before changing storage", st.Name)
-			}
-			msg := fmt.Sprintf("%s: runtime configuration requires a writable log PVC, FE metadata PVC, or DCR BE storage PVC; cache roots and emptyDir are not safe", st.Name)
-			if policy == Enabled {
-				return fmt.Errorf("%s", msg)
-			}
-			setStorage(st, "unavailable")
-			if recorder != nil {
-				recorder.Event(owner, corev1.EventTypeWarning, "RuntimeConfigStorageUnavailable", msg)
-			}
-			return nil
+			// Kubernetes cannot add a volume to an existing StatefulSet.
+			return block("runtimeConfigPersistence has no persistent volume for the settings that are changed online. Create the component with one for %s", places[main.Name])
 		}
-		if recorded != "" && recorded != "unavailable" && recorded != "external" {
-			var old storage
-			if err := json.Unmarshal([]byte(recorded), &old); err != nil || old != chosen {
-				return fmt.Errorf("%s: runtime configuration storage changed; migrate it before changing volume mounts", st.Name)
-			}
-		}
-		migratedReplicas := int32(0)
-		var approval migration
-		if policy == Enabled && json.Unmarshal([]byte(owner.GetAnnotations()[MigrationAnnotation]), &approval) == nil {
-			migratedReplicas = approval.Workloads[st.Name].Replicas
-		}
-		if err := preparePod(st, main, kind, chosen, migratedReplicas); err != nil {
+		if err := preparePod(st, main, kind, chosen); err != nil {
 			return err
 		}
-		raw, _ := json.Marshal(chosen)
-		setStorage(st, string(raw))
-		return nil
+		chosen.Requested = requested
+		raw, err := json.Marshal(chosen)
+		if err != nil {
+			return err
+		}
+		metav1.SetMetaDataAnnotation(&st.ObjectMeta, resource.RuntimeConfigAnnotation, string(raw))
 	}
 	return nil
 }
 
-func setStorage(st *appsv1.StatefulSet, value string) {
-	if st.Annotations == nil {
-		st.Annotations = map[string]string{}
-	}
-	st.Annotations[StorageAnnotation] = value
+// Moves reports whether the online settings of the live nodes get another place, so that
+// they have to be saved there before the nodes restart.
+func Moves(live, desired *appsv1.StatefulSet) bool {
+	from, to := storageOf(live), storageOf(desired)
+	from.Requested = to.Requested
+	return to.Volume != "" && from != to
 }
 
-// RetainPVCOnScaleDown preserves the selected configuration store when an
-// ordinal is removed. Other claims, including file cache claims, remain subject
-// to normal cleanup. Explicit user-managed paths keep their existing policy.
+// SaveCommand returns the container of a running Pod and the command that saves its online
+// settings where the desired template reads them. There is no command for a Pod that
+// already has them there, or that does not have the volume.
+func SaveCommand(desired *appsv1.StatefulSet, pod *corev1.Pod) (container string, command []string) {
+	s := storageOf(desired)
+	for _, main := range pod.Spec.Containers {
+		kind := component(main.Name)
+		if kind == "" {
+			continue
+		}
+		from, to := home(kind)+"/conf", ""
+		for _, m := range main.VolumeMounts {
+			switch {
+			case path.Clean(m.MountPath) == RuntimeDir:
+				if m.Name == s.Volume && m.SubPathExpr == s.directory("$(POD_NAME)") {
+					return "", nil
+				}
+				from = RuntimeDir
+			case m.Name == s.Volume && m.SubPath == s.SubPath && m.SubPathExpr == "":
+				to = path.Join(m.MountPath, storeDir, pod.Name)
+			}
+		}
+		if to != "" {
+			// A node without online settings must not get older ones from the volume.
+			return main.Name, []string{"/bin/bash", "-ec", `mkdir -p "$2"
+if [[ -f "$1/$3" ]]; then cp "$1/$3" "$2/$3.new"; else : > "$2/$3.new"; fi
+mv -f "$2/$3.new" "$2/$3"`, "save", from, to, kind + "_custom.conf"}
+		}
+	}
+	return "", nil
+}
+
+// RetainPVCOnScaleDown preserves the claims with the settings when an ordinal is
+// removed. Other claims, including file cache claims, remain subject to cleanup.
 func RetainPVCOnScaleDown(st *appsv1.StatefulSet, pvcName string) (bool, error) {
-	recorded := st.Annotations[StorageAnnotation]
+	recorded := st.Annotations[resource.RuntimeConfigAnnotation]
 	if recorded == "" || recorded == "unavailable" || recorded == "external" {
 		return false, nil
 	}
@@ -210,25 +239,22 @@ func persistent(st *appsv1.StatefulSet, name string) bool {
 	return false
 }
 
-func selectStorage(st *appsv1.StatefulSet, main *corev1.Container, kind string, config map[string]interface{}, recorded string) (storage, bool) {
+// selectStorage prefers the volume that has the settings already, and then the volumes of
+// the existing nodes, because these can save their settings only there.
+func selectStorage(st, existing *appsv1.StatefulSet, main *corev1.Container, kind string, config map[string]interface{}) (storage, bool) {
 	type candidate struct {
 		storage
+		path string
 		rank int
 	}
+	live := storageOf(existing)
+	live.Requested = false
 	var candidates []candidate
-	var old storage
-	_ = json.Unmarshal([]byte(recorded), &old)
 	for _, m := range main.VolumeMounts {
 		if !persistent(st, m.Name) || m.ReadOnly || m.SubPathExpr != "" {
 			continue
 		}
-		s := storage{Volume: m.Name, Claim: claimIdentity(st, m.Name), MountPath: m.MountPath, SubPath: m.SubPath}
-		if old.Volume != "" {
-			if old == s && !cacheRoot(config, m.MountPath) {
-				return s, true
-			}
-			continue
-		}
+		s := storage{Volume: m.Name, Claim: claimIdentity(st, m.Name), SubPath: m.SubPath}
 		rank := 0
 		if path.Base(m.MountPath) == "log" || equalsConfigPath(config, "log_dir", m.MountPath) || equalsConfigPath(config, "LOG_DIR", m.MountPath) {
 			rank = 1
@@ -236,22 +262,26 @@ func selectStorage(st *appsv1.StatefulSet, main *corev1.Container, kind string, 
 		if kind == "fe" && (path.Base(m.MountPath) == "doris-meta" || equalsConfigPath(config, "meta_dir", m.MountPath)) {
 			rank = 2
 		}
-		if strings.EqualFold(main.Name, "be") && (path.Base(m.MountPath) == "storage" || storageRoot(config, m.MountPath)) {
+		if main.Name == "be" && (path.Base(m.MountPath) == "storage" || storageRoot(config, m.MountPath)) {
 			rank = 3
 		}
 		// file_cache_path roots may be recursively removed, including custom directories.
-		if cacheRoot(config, m.MountPath) {
-			rank = 0
+		if rank == 0 || cacheRoot(config, m.MountPath) {
+			continue
 		}
-		if rank != 0 {
-			candidates = append(candidates, candidate{s, rank})
+		if s == live {
+			return s, true
 		}
+		if !persistent(existing, m.Name) {
+			rank += 10
+		}
+		candidates = append(candidates, candidate{s, m.MountPath, rank})
 	}
 	sort.Slice(candidates, func(i, j int) bool {
 		if candidates[i].rank != candidates[j].rank {
 			return candidates[i].rank < candidates[j].rank
 		}
-		return candidates[i].MountPath < candidates[j].MountPath
+		return candidates[i].path < candidates[j].path
 	})
 	if len(candidates) == 0 {
 		return storage{}, false
@@ -289,36 +319,22 @@ func cacheRoot(config map[string]interface{}, p string) bool {
 	return false
 }
 
-func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s storage, migratedReplicas int32) error {
+func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s storage) error {
 	pod := &st.Spec.Template.Spec
 	for _, c := range pod.InitContainers {
 		if c.Name == initName {
-			return fmt.Errorf("%s: init container name %s is reserved", st.Name, initName)
-		}
-	}
-	for _, m := range main.VolumeMounts {
-		if path.Clean(m.MountPath) == RuntimeDir {
-			return fmt.Errorf("%s: mount path %s is reserved; configure an explicit custom path to manage it yourself", st.Name, RuntimeDir)
-		}
-	}
-	home := "/opt/apache-doris/" + kind
-	base := kind + ".conf"
-	if kind == "ms" {
-		base = "doris_cloud.conf"
-	}
-	source := "/etc/doris"
-	envKey := "CONFIGMAP_MOUNT_PATH"
-	if kind == "ms" {
-		envKey = "CONFIGMAP_PATH"
-	}
-	for _, e := range main.Env {
-		if e.Name == envKey && e.Value != "" {
-			source = e.Value
+			return block("runtimeConfigPersistence needs the name %s for its own init container. Rename yours", initName)
 		}
 	}
 	for _, v := range pod.Volumes {
 		if v.Name == configVolume {
-			return fmt.Errorf("%s: volume name %s is reserved", st.Name, configVolume)
+			return block("runtimeConfigPersistence needs the name %s for its own volume. Rename yours", configVolume)
+		}
+	}
+	source := "/etc/doris"
+	for _, e := range main.Env {
+		if e.Name == "CONFIGMAP_MOUNT_PATH" && e.Value != "" {
+			source = e.Value
 		}
 	}
 	init := corev1.Container{
@@ -326,8 +342,7 @@ func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s s
 		Command: []string{"/bin/bash", "-ec", prepareScript},
 		Env: []corev1.EnvVar{
 			{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
-			{Name: "RUNTIME_COMPONENT", Value: kind}, {Name: "RUNTIME_BASE", Value: base}, {Name: "RUNTIME_HOME", Value: home},
-			{Name: "RUNTIME_MIGRATED_REPLICAS", Value: fmt.Sprint(migratedReplicas)},
+			{Name: "RUNTIME_COMPONENT", Value: kind}, {Name: "RUNTIME_BASE", Value: kind + ".conf"}, {Name: "RUNTIME_HOME", Value: home(kind)},
 		},
 		SecurityContext: resource.UnprivilegedInitSecurityContext(main.SecurityContext), Resources: main.Resources,
 		VolumeMounts: []corev1.VolumeMount{
@@ -338,7 +353,8 @@ func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s s
 	foundSource := false
 	for i := range main.VolumeMounts {
 		m := &main.VolumeMounts[i]
-		if path.Clean(m.MountPath) == path.Clean(source) {
+		switch path.Clean(m.MountPath) {
+		case path.Clean(source):
 			src := *m
 			src.MountPath = "/runtime-source"
 			src.ReadOnly = true
@@ -348,15 +364,17 @@ func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s s
 			m.SubPath = ""
 			m.SubPathExpr = ""
 			foundSource = true
-		} else if path.Clean(m.MountPath) == home+"/conf" {
-			return fmt.Errorf("%s: direct conf mounts require an explicit PVC-backed custom configuration path", st.Name)
+		case RuntimeDir:
+			return block("runtimeConfigPersistence needs the directory %s for itself. Mount volume %s at another one", RuntimeDir, m.Name)
+		case home(kind) + "/conf":
+			return block("runtimeConfigPersistence cannot work with volume %s at %s. Mount it at %s", m.Name, m.MountPath, source)
 		}
 	}
 	if !foundSource {
 		main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: configVolume, MountPath: source})
 	}
 	pod.Volumes = append(pod.Volumes, corev1.Volume{Name: configVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
-	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: s.Volume, MountPath: RuntimeDir, SubPathExpr: path.Join(s.SubPath, StoreDir, "$(POD_NAME)")})
+	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: s.Volume, MountPath: RuntimeDir, SubPathExpr: s.directory("$(POD_NAME)")})
 	// The initializer must not run the image's normal entrypoint.
 	pod.InitContainers = append(pod.InitContainers, init)
 	return nil

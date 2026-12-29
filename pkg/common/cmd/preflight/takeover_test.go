@@ -33,7 +33,6 @@ import (
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -400,7 +399,7 @@ func TestPreflightNamesWhatAnImageChangeBrings(t *testing.T) {
 }
 
 // The Operator adopts the StatefulSets first, so it finds an old cluster and
-// keeps its FE heap and runtime configuration. The pre-check has to agree.
+// keeps its FE heap. The pre-check has to agree.
 func TestPreflightPoliciesOfOwnerlessClusters(t *testing.T) {
 	for name, cluster := range map[string]client.Object{"dcr-ownerless.json": &v1.DorisCluster{}, "ddc-ownerless.json": &dv1.DorisDisaggregatedCluster{}} {
 		object, api := readTakeover(t, filepath.Join("..", "..", "..", "controller", "testdata", "takeover", "26.0.1", name))
@@ -411,10 +410,8 @@ func TestPreflightPoliciesOfOwnerlessClusters(t *testing.T) {
 		if err := prepareClusterPolicies(context.Background(), api, cluster); err != nil {
 			t.Fatal(err)
 		}
-		for _, policy := range []string{feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation} {
-			if got := cluster.GetAnnotations()[policy]; got != "legacy" {
-				t.Errorf("%s: %s=%q", name, policy, got)
-			}
+		if got := cluster.GetAnnotations()[feheap.PolicyAnnotation]; got != feheap.Legacy {
+			t.Errorf("%s: %s=%q", name, feheap.PolicyAnnotation, got)
 		}
 	}
 }

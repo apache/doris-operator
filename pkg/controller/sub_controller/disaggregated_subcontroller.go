@@ -40,6 +40,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -82,6 +83,8 @@ type DisaggregatedSubDefaultController struct {
 	APIReader      client.Reader
 	K8srecorder    record.EventRecorder
 	ControllerName string
+	// RestConfig is for commands in Pods.
+	RestConfig *rest.Config
 }
 
 // GetConfigValuesFromConfigMaps parses the configuration file with the name

@@ -29,10 +29,11 @@ adminUser: {}
 # matching dorisOperator.managementBindings entry in the Operator chart.
 authSecretProviderClass: ""
 
-# describe the ms specification for deploying.
-# Optional cluster policy field. Leave null to use the Operator default.
+# Keep the settings that are changed online in FE and BE, for example with {enabled: true}.
+# When null, a container that starts again has the settings of its configuration file.
 runtimeConfigPersistence: null
 
+# describe the ms specification for deploying.
 msSpec:
   # Optional privileged init. Set requests and limits directly under systemInitialization.
   systemInitialization: {}

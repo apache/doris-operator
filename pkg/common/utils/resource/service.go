@@ -250,8 +250,8 @@ func GetDisaggregatedContainerPorts(config map[string]interface{}, componentType
 func getMetaServiceContainerPorts(config map[string]interface{}) []corev1.ContainerPort {
 	return []corev1.ContainerPort{
 		{
-			Name:          GetPortKey(BROKER_IPC_PORT),
-			ContainerPort: GetPort(config, BROKER_IPC_PORT),
+			Name:          GetPortKey(BRPC_LISTEN_PORT),
+			ContainerPort: GetPort(config, BRPC_LISTEN_PORT),
 		},
 	}
 }

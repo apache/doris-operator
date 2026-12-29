@@ -27,7 +27,6 @@ import (
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/be"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -46,8 +45,6 @@ metadata:
   name: demo
   namespace: test
   uid: fixture-owner
-  annotations:
-    doris.apache.org/runtime-config-policy: legacy
 spec:
   feSpec:
     image: example/fe
@@ -85,7 +82,6 @@ spec:
 	old.Spec.BeSpec.SystemInitMode = nil
 	old.Spec.BeSpec.VolumePermissionMigration = nil
 	old.Spec.BeSpec.SecurityContext = &corev1.PodSecurityContext{RunAsUser: ptr.To(int64(0)), RunAsGroup: ptr.To(int64(0))}
-	old.Annotations[runtimeconfig.PolicyAnnotation] = runtimeconfig.Legacy
 	builder := fake.NewClientBuilder().WithScheme(scheme).Build()
 	previous, err := be.New(builder, nil).RenderStatefulSet(ctx, &old, nil)
 	if err != nil {

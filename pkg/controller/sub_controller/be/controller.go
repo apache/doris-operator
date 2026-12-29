@@ -118,6 +118,9 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	if err := be.PublishSharedConfig(ctx, dcr, st, v1.Component_BE, source); err != nil {
 		return err
 	}
+	if err := sub_controller.SaveOnlineConfig(ctx, be.K8sclient, be.APIReader, be.RestConfig, st); err != nil {
+		return err
+	}
 	if err = k8s.ApplyStatefulSetWithReader(ctx, be.K8sclient, be.APIReader, st, be.statefulSetsEqual); err != nil {
 		klog.Errorf("fe controller sync statefulset name=%s, namespace=%s, clusterName=%s failed. message=%s.",
 			st.Name, st.Namespace, dcr.Name, err.Error())
@@ -166,7 +169,7 @@ func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluste
 	if err := runtimeuser.PrepareBackend(ctx, be.K8sclient, dcr, &st, policy, beSpec.VolumePermissionMigration); err != nil {
 		return nil, fmt.Errorf("spec.beSpec: %w", err)
 	}
-	if err := runtimeconfig.Prepare(ctx, be.K8sclient, be.K8srecorder, dcr, &st, config); err != nil {
+	if err := runtimeconfig.Prepare(ctx, be.K8sclient, dcr, &st, config); err != nil {
 		return nil, err
 	}
 	if err := runtimeuser.AttachHelper(&st, policy.WorkloadGroup); err != nil {

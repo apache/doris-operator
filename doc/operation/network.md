@@ -254,6 +254,28 @@ time. The FEs restart one after another. Until the last one has, the Service sen
 connection to the port that the FE behind it has, 9030 or 9130. As in every update of FE,
 connections can fail while the master FE restarts.
 
+### Change the port of the meta service
+
+FE and the compute nodes of a `DorisDisaggregatedCluster` connect to the meta service
+through its Service. To change its port from 5000 to 5100, set `brpc_listen_port = 5100` in
+the `doris_cloud.conf` of the ConfigMap. If you have chosen the node port, also change the
+`targetPort` of its entry in `portMaps`. The Operator restarts the Pods of the meta service
+one after another. The other Pods keep running. If the meta service has only one Pod, writes
+fail until it is ready again.
+
+The Service then has two ports: 5100, and 5000 with the name `former-brpc-port`. FE and the
+compute nodes go on using 5000, also after a restart. A compute node only accepts the
+address that it got first, so FE must not get another one. Both ports lead to the meta
+service at 5100.
+
+Operator 26.0.1 gave FE the new address and did not restart the meta service, and the
+cluster stopped working. If this has happened to a cluster, upgrade the Operator, then
+delete the Pods of the meta service, and after them those of the compute nodes.
+
+Before you go back to Operator 26.0.1, change the port back to 5000 and wait for the end of
+the update. 26.0.1 removes the port that FE and the compute nodes use, and the cluster would
+stop working in the same way.
+
 ## Doris data exchange
 
 ### Stream Load

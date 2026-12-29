@@ -209,12 +209,11 @@ or because it needs a setting that it
 
 For an existing cluster, Preflight previews the manifest with the
 annotations that the cluster keeps after the apply. The Operator records
-its choices for the cluster in the `doris.apache.org/fe-heap-policy` and
-`doris.apache.org/runtime-config-policy` annotations. When the manifest
-omits them, Preflight keeps the live values and reports them as ADVICE. It
-does not keep a value that `kubectl apply`, server-side apply or Helm set
-earlier, because applying a manifest without that value removes it. A
-value in the manifest always wins.
+its choice for the FE heap in the `doris.apache.org/fe-heap-policy`
+annotation. When the manifest omits it, Preflight keeps the live value and
+reports it as ADVICE. It does not keep a value that `kubectl apply`,
+server-side apply or Helm set earlier, because applying a manifest without
+that value removes it. A value in the manifest always wins.
 
 Inventory the PVCs and their mount paths before upgrading. Verify existing files with the new process UID/GID, including FE logs and metadata, and arrange a storage-side permission migration when `fsGroup` cannot provide access. Preflight uses disposable claims and reports the manual check for existing data. Keep the same PVCs across the rollout and verify old data and new writes.
 

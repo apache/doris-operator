@@ -71,6 +71,10 @@ func CheckDefaultDirectory(live *appsv1.StatefulSet, file, configMap string, dat
 // directories, although the configuration file names other ones.
 const DefaultVolumesAnnotation = "doris.apache.org/default-volume-directories"
 
+// RuntimeConfigAnnotation names the volume of a StatefulSet whose nodes keep the settings
+// that are changed online.
+const RuntimeConfigAnnotation = "doris.apache.org/runtime-config-storage"
+
 // KeepsDefaultVolumes reports whether the claims of a StatefulSet only fit the
 // default directories, because an earlier Operator chose them. Without the
 // annotation, a new directory is a change by the user. Only the names of the

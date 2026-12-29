@@ -97,7 +97,8 @@ func TestInitialRootPasswordMounts(t *testing.T) {
 				fe.ConfigMapInfo.ConfigMapName = "fe-config"
 			}
 			if mode == "heap and runtime" {
-				cluster.Annotations = map[string]string{feheap.PolicyAnnotation: feheap.Auto, runtimeconfig.PolicyAnnotation: runtimeconfig.Auto}
+				cluster.Annotations = map[string]string{feheap.PolicyAnnotation: feheap.Auto}
+				cluster.Spec.RuntimeConfigPersistence = &v1.RuntimeConfigPersistenceSpec{Enabled: true}
 				fe.PersistentVolumes = []v1.PersistentVolume{{Name: "meta", MountPath: "/opt/apache-doris/fe/doris-meta", PVCProvisioner: v1.PVCProvisionerStatefulSet}}
 			}
 			st, err := fc.RenderStatefulSet(context.Background(), cluster, nil)

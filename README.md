@@ -88,7 +88,7 @@ Start with the [Operator user guide](doc/how_to_use.md) for deployment examples,
 cluster operations and API references. Use [`dorisctl`](doc/dorisctl_usage.md)
 to check a deployment or inspect a running node.
 
-- [Runtime configuration persistence and migration](doc/operation/runtime_config_persistence.md)
+- [Runtime configuration persistence](doc/operation/runtime_config_persistence.md)
 - [Custom init containers and shared volumes](doc/operation/custom_init_containers.md)
 
 ### Integrated storage and compute

@@ -30,7 +30,6 @@ import (
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appsv1 "k8s.io/api/apps/v1"
 	autoscalingv2 "k8s.io/api/autoscaling/v2"
@@ -306,7 +305,7 @@ func TestDorisClusterReportsInvalidAnnotation(t *testing.T) {
 		t.Fatalf("events=%q", events)
 	}
 
-	dcr.Annotations[feheap.PolicyAnnotation] = feheap.Auto
+	delete(dcr.Annotations, feheap.PolicyAnnotation)
 	if err := c.Update(context.Background(), dcr); err != nil {
 		t.Fatal(err)
 	}
@@ -316,7 +315,7 @@ func TestDorisClusterReportsInvalidAnnotation(t *testing.T) {
 	if got := reconciledCondition(t, c, dcr); got.Status != metav1.ConditionTrue {
 		t.Fatalf("condition=%+v", got)
 	}
-	if dcr.Annotations[runtimeconfig.PolicyAnnotation] != runtimeconfig.Auto {
+	if dcr.Annotations[feheap.PolicyAnnotation] != feheap.Auto {
 		t.Fatalf("the condition made a new cluster legacy: %v", dcr.Annotations)
 	}
 

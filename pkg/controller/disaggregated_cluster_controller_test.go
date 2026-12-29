@@ -26,7 +26,6 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/metaservice"
 	corev1 "k8s.io/api/core/v1"
@@ -208,8 +207,7 @@ func TestReconcileRefreshesExternalFDBWhileHealthy(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			scheme := conditionScheme(t)
-			ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "doris-system", Generation: 1,
-				Annotations: map[string]string{runtimeconfig.PolicyAnnotation: runtimeconfig.Legacy}}}
+			ddc := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "doris-system", Generation: 1}}
 			ddc.Spec.MetaService.FDB = dv1.FDB{Address: tc.address, ConfigMapNamespaceName: dv1.NamespaceName{Namespace: tc.refNamespace, Name: "fdb-config"}}
 			ddc.Status.ObservedGeneration = 1
 			ddc.Status.MetaServiceStatus.AvailableStatus = dv1.Available
