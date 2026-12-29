@@ -19,26 +19,35 @@ package sub_controller
 
 import (
 	"context"
+	"fmt"
 	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	"github.com/apache/doris-operator/pkg/common/utils/set"
 	apps "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 const CoreConfigHashAnnotation = "doris.apache.org/core-config-hash"
 
 // PrepareRestart uses the same parsed configuration as the Pod builder. The
 // template records what the StatefulSet was asked to run, even if the status
-// write failed or the Operator restarted after applying it.
-func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.DorisCluster, component v1.ComponentType, old v1.ComponentStatus, config map[string]interface{}, watched *corev1.ConfigMap, desired *apps.StatefulSet) error {
+// write failed or the Operator restarted after applying it. If a restart would
+// now stop a Pod that works, it keeps the record of live in desired, so that the
+// other changes can be applied, and returns a ChangeHeld error. A reader
+// bypasses the informer cache.
+func (d *SubDefaultController) PrepareRestart(ctx context.Context, reader client.Reader, cluster *v1.DorisCluster, component v1.ComponentType, old v1.ComponentStatus, config map[string]interface{}, watched *corev1.ConfigMap, desired *apps.StatefulSet) error {
 	status := cluster.GetComponentStatus(component)
 	template := &desired.Spec.Template.ObjectMeta
 	// The builder can share the user's annotations map with the CR.
@@ -85,13 +94,60 @@ func (d *SubDefaultController) PrepareRestart(ctx context.Context, cluster *v1.D
 			hash = current
 		}
 		if current != hash {
-			// Let the StatefulSet accept a correction even when the previous
-			// template cannot start. Readiness only controls progress reporting.
+			kept := desired.DeepCopy()
+			if !legacy {
+				metav1.SetMetaDataAnnotation(&kept.Spec.Template.ObjectMeta, CoreConfigHashAnnotation, current)
+			}
+			// Another change that replaces the Pods must not wait for the restart: it can be
+			// what a Pod needs to start. Then they restart only once for both.
+			if resource.KeepsPodTemplate(kept, live) {
+				err := d.checkRestart(ctx, reader, live)
+				if IsChangeHeld(err) {
+					desired.Spec.Template = kept.Spec.Template
+					status.CoreConfigMapHashValue = current
+				}
+				if err != nil {
+					return err
+				}
+			}
 			status.ComponentCondition.Phase = v1.Restarting
 		}
 	}
 	metav1.SetMetaDataAnnotation(template, CoreConfigHashAnnotation, hash)
 	status.CoreConfigMapHashValue = hash
+	return nil
+}
+
+// checkRestart returns a ChangeHeld error if a restart would now stop a Pod that works
+// although another one does not. Kubernetes restarts the Pods from the last one down. Before
+// it stops a Pod, it waits for the ones above, but it does not look at the ones below.
+func (d *SubDefaultController) checkRestart(ctx context.Context, reader client.Reader, live *apps.StatefulSet) error {
+	if reader == nil {
+		reader = d.K8sclient
+	}
+	pods, err := podsOf(ctx, reader, live)
+	if err != nil {
+		return err
+	}
+	works := false
+	for n := ptr.Deref(live.Spec.Replicas, 1) - 1; n >= 0; n-- {
+		name, problem := fmt.Sprintf("%s-%d", live.Name, n), "does not exist"
+		if i := slices.IndexFunc(pods, func(p corev1.Pod) bool { return p.Name == name }); i >= 0 {
+			if PodReadyForService(&pods[i]) {
+				works = true
+				continue
+			}
+			problem = "is not Ready"
+			if reason := runtimeuser.StuckPodReason(&pods[i]); reason != "" {
+				problem += ": " + strings.TrimSuffix(strings.TrimPrefix(reason, "is "), ".")
+			}
+		}
+		if works {
+			return &ChangeHeld{condition.Wait(condition.ReasonWaitReplicas, fmt.Errorf(
+				"the Pods must restart for the changed configuration, but %s %s. The restart begins when all Pods are Ready, because it would now stop one that works. "+
+					"%s itself reads the changed configuration when it starts again", name, problem, name))}
+		}
+	}
 	return nil
 }
 

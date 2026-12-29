@@ -35,6 +35,7 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/metaservice"
 	appsv1 "k8s.io/api/apps/v1"
@@ -52,11 +53,14 @@ const (
 	prepareStep   = "prepare-runtime-config"
 	storageRecord = "doris.apache.org/runtime-config-storage"
 	metaService   = "meta_service_endpoint"
+	// imageConf is the fe.conf in the image.
+	imageConf = `JAVA_OPTS_FOR_JDK_17="-Xmx8192m -Xms8192m -Dkey=value"` + "\n"
+	rootHash  = "*6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9"
 )
 
 // nodesWorld is a frontendWorld with one FE that also runs two BEs, and the meta
-// service of a disaggregated cluster. A new Pod runs the script of the Operator that
-// prepares its configuration, and reads its settings like Doris.
+// service of a disaggregated cluster. A Pod runs the scripts of the Operator that
+// prepare its configuration, and reads its settings like Doris.
 type nodesWorld struct {
 	*frontendWorld
 	// root has a directory for each volume and each container.
@@ -70,8 +74,9 @@ type nodesWorld struct {
 
 // node is the running container of a Pod.
 type node struct {
-	pod    *corev1.Pod
-	kind   string
+	pod  *corev1.Pod
+	kind string
+	// starts counts the Pods with the name.
 	starts int
 	// settings are the ones that Doris has in memory.
 	settings map[string]string
@@ -162,8 +167,8 @@ func (w *nodesWorld) settle() {
 	}
 	// FE tells the compute nodes where the meta service is. They note it.
 	for _, name := range slices.Sorted(maps.Keys(w.nodes)) {
-		if n := w.nodes[name]; strings.HasPrefix(name, "d-cg1-") && n.settings[metaService] == "" {
-			w.set(name, metaService, w.endpoint())
+		if endpoint := w.endpoint(); strings.HasPrefix(name, "d-cg1-") && endpoint != "" && w.nodes[name].settings[metaService] == "" {
+			w.set(name, metaService, endpoint)
 		}
 	}
 }
@@ -279,49 +284,113 @@ func settingsOf(file string) map[string]string {
 	return settings
 }
 
-// boot starts the containers of a Pod.
+// boot starts the containers of a new Pod.
 func (w *nodesWorld) boot(pod *corev1.Pod) {
 	w.t.Helper()
-	main := &pod.Spec.Containers[0]
-	kind, file := kindOf(main.Name)
-	home := "/opt/apache-doris/" + kind
+	starts := 1
+	if before := w.nodes[pod.Name]; before != nil {
+		starts += before.starts
+	}
+	w.mount(pod)
+	for i := range pod.Spec.InitContainers {
+		if c := &pod.Spec.InitContainers[i]; strings.HasPrefix(c.Name, "prepare-") {
+			w.run(pod, c, c.Command)
+		}
+	}
+	kind, _ := kindOf(pod.Spec.Containers[0].Name)
+	w.nodes[pod.Name] = &node{pod: pod, kind: kind, starts: starts}
+	w.start(w.nodes[pod.Name])
+}
+
+// again starts the main container of a Pod again, as Kubernetes does after it has failed.
+func (w *nodesWorld) again(name string) {
+	w.t.Helper()
+	w.mount(w.nodes[name].pod)
+	w.start(w.nodes[name])
+}
+
+// mount brings the present content of the volumes to a Pod.
+func (w *nodesWorld) mount(pod *corev1.Pod) {
+	w.t.Helper()
 	for _, v := range pod.Spec.Volumes {
+		files := map[string]string{}
 		if v.ConfigMap != nil {
 			var cm corev1.ConfigMap
 			w.must(w.api.Get(context.Background(), types.NamespacedName{Namespace: "test", Name: v.ConfigMap.Name}, &cm))
-			for name, data := range cm.Data {
-				w.write(filepath.Join(w.root, string(pod.UID), v.Name, name), data)
-			}
+			files = cm.Data
+		} else if v.CSI != nil {
+			files = map[string]string{"username": "root", "passwordHash": rootHash}
+		}
+		for name, data := range files {
+			w.write(filepath.Join(w.root, string(pod.UID), v.Name, name), data)
 		}
 	}
-	for i := range pod.Spec.InitContainers {
-		if c := &pod.Spec.InitContainers[i]; c.Name == prepareStep {
-			for _, m := range c.VolumeMounts {
-				w.must(os.MkdirAll(w.at(pod, c, m.MountPath), 0o755))
-			}
-			w.write(w.at(pod, c, home+"/conf/"+file), "")
-			script := c.Command[2]
-			for _, m := range c.VolumeMounts {
-				script = strings.ReplaceAll(script, m.MountPath, w.at(pod, c, m.MountPath))
-			}
-			prepare := exec.Command(c.Command[0], c.Command[1], script)
-			prepare.Env = append(os.Environ(), "POD_NAME="+pod.Name)
-			for _, env := range c.Env {
-				if env.ValueFrom == nil {
-					prepare.Env = append(prepare.Env, env.Name+"="+strings.Replace(env.Value, home, w.at(pod, c, home), 1))
-				}
-			}
-			if output, err := prepare.CombinedOutput(); err != nil {
-				w.t.Errorf("%s does not start: %v: %s", pod.Name, err, output)
-			}
-		}
+}
+
+// start starts Doris, after what the Operator does before.
+func (w *nodesWorld) start(n *node) {
+	w.t.Helper()
+	main := &n.pod.Spec.Containers[0]
+	_, file := kindOf(main.Name)
+	image := slices.IndexFunc(main.Command, func(arg string) bool { return strings.HasSuffix(arg, "_entrypoint.sh") })
+	inside := w.run(n.pod, main, append(slices.Clone(main.Command[:image]), "true"))
+
+	conf := w.at(n.pod, main, "/etc/doris/"+file)
+	_, err := os.Stat(conf)
+	if err != nil {
+		conf = w.at(n.pod, main, "/opt/apache-doris/"+n.kind+"/conf/"+file)
 	}
-	n := &node{pod: pod, kind: kind, starts: 1, settings: settingsOf(w.at(pod, main, "/etc/doris/"+file))}
-	if before := w.nodes[pod.Name]; before != nil {
-		n.starts += before.starts
+	n.settings = settingsOf(conf)
+	_, integrated := w.cluster.(*dorisv1.DorisCluster)
+	if n.kind == "fe" && (err != nil || integrated && !readOnly(n.pod, "/etc/doris")) {
+		// The images before 4.1.6 add it to their own file, and those of an integrated
+		// cluster also to a mounted one, if they can.
+		n.settings[resource.ENABLE_FQDN] = "true"
 	}
-	w.nodes[pod.Name] = n
+	for key, value := range n.settings {
+		n.settings[key] = inside.Replace(value)
+	}
 	maps.Copy(n.settings, settingsOf(w.custom(n)))
+}
+
+func readOnly(pod *corev1.Pod, dir string) bool {
+	mounts := pod.Spec.Containers[0].VolumeMounts
+	i := slices.IndexFunc(mounts, func(m corev1.VolumeMount) bool { return m.MountPath == dir })
+	return i >= 0 && (mounts[i].ReadOnly || slices.ContainsFunc(pod.Spec.Volumes, func(v corev1.Volume) bool { return v.Name == mounts[i].Name && v.ConfigMap != nil }))
+}
+
+// run runs a command of a container on its files. The result turns their names into the
+// ones that the container sees.
+func (w *nodesWorld) run(pod *corev1.Pod, c *corev1.Container, command []string) *strings.Replacer {
+	w.t.Helper()
+	names := []string{"/opt/apache-doris"}
+	w.write(w.at(pod, c, "/opt/apache-doris/fe/conf/fe.conf"), imageConf)
+	w.write(w.at(pod, c, "/opt/apache-doris/be/conf/be.conf"), "")
+	for _, m := range c.VolumeMounts {
+		w.must(os.MkdirAll(w.at(pod, c, m.MountPath), 0o755))
+		names = append(names, m.MountPath)
+	}
+	slices.SortFunc(names, func(a, b string) int { return len(b) - len(a) })
+	var outside, inside []string
+	for _, name := range names {
+		outside, inside = append(outside, name, w.at(pod, c, name)), append(inside, w.at(pod, c, name), name)
+	}
+	paths := strings.NewReplacer(outside...)
+	args := slices.Clone(command)
+	for i := range args {
+		args[i] = paths.Replace(args[i])
+	}
+	process := exec.Command(args[0], args[1:]...)
+	process.Env = append(os.Environ(), "POD_NAME="+pod.Name)
+	for _, env := range c.Env {
+		if env.ValueFrom == nil {
+			process.Env = append(process.Env, env.Name+"="+paths.Replace(env.Value))
+		}
+	}
+	if output, err := process.CombinedOutput(); err != nil {
+		w.t.Errorf("%s does not start: %v: %s", pod.Name, err, output)
+	}
+	return strings.NewReplacer(inside...)
 }
 
 // custom returns the file in which a node saves its online settings.
@@ -390,9 +459,11 @@ func (w *nodesWorld) workload(name string) *appsv1.StatefulSet {
 
 // endpoint returns the address of the meta service that FE has.
 func (w *nodesWorld) endpoint() string {
-	for _, env := range w.nodes["d-fe-0"].pod.Spec.Containers[0].Env {
-		if env.Name == "MS_ENDPOINT" {
-			return env.Value
+	if fe := w.nodes["d-fe-0"]; fe != nil {
+		for _, env := range fe.pod.Spec.Containers[0].Env {
+			if env.Name == "MS_ENDPOINT" {
+				return env.Value
+			}
 		}
 	}
 	return ""

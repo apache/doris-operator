@@ -9,18 +9,14 @@ deployments support only FQDN mode.
 
 ## What the Operator requires
 
-FE images start in FQDN mode unless a `fe.conf` from a ConfigMap says
-otherwise, and the BE, CN and Broker images register their Pods by hostname
-unless the environment variable `HOST_TYPE` is `IP`. For a new DorisCluster:
+FE starts in FQDN mode unless a `fe.conf` from a ConfigMap says otherwise, and the
+BE, CN and Broker images register their Pods by hostname unless the environment
+variable `HOST_TYPE` is `IP`. For a new DorisCluster or DorisDisaggregatedCluster:
 
-- A `fe.conf` in an FE ConfigMap must set `enable_fqdn_mode = true`. Released
-  FE images use that file as is, so leaving the key out starts FE in IP mode.
-- The `envVars` of BE, CN and Broker must not set `HOST_TYPE=IP`.
-
-The FE image of a DorisDisaggregatedCluster adds `enable_fqdn_mode = true`
-itself, so only `enable_fqdn_mode = false` starts it in IP mode, and a new
-DorisDisaggregatedCluster must not set it. Compute groups always register by
-hostname.
+- A `fe.conf` in an FE ConfigMap must set `enable_fqdn_mode = true`. FE images
+  before 4.1.6 use that file as is, so leaving the key out starts FE in IP mode.
+- The `envVars` of BE, CN and Broker in a DorisCluster must not set `HOST_TYPE=IP`.
+  Compute groups of a DorisDisaggregatedCluster always register by hostname.
 
 A component that breaks these rules is blocked. The Operator does not create or
 update its StatefulSet, records a Warning event with reason `FQDNModeRequired`,
@@ -42,7 +38,9 @@ ConfigMap triggers a reconcile only when `enableRestartWhenConfigChange` is set.
 The same rules keep a running cluster in FQDN mode from switching to IP mode,
 for example when an FE ConfigMap without `enable_fqdn_mode = true` is attached,
 or `HOST_TYPE=IP` is added to BE. An FE that starts in IP mode in such a cluster
-cannot find itself among the frontends, which are registered by hostname.
+cannot find itself among the frontends, which are registered by hostname. In a
+DorisDisaggregatedCluster that exists already, the Operator only checks a `fe.conf`
+that sets `enable_fqdn_mode = false`.
 
 ## Clusters that run in IP mode
 

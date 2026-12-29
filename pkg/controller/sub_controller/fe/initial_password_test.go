@@ -22,8 +22,6 @@ import (
 	"crypto/sha1"
 	"fmt"
 	"os"
-	"os/exec"
-	"path/filepath"
 	"reflect"
 	"slices"
 	"strings"
@@ -34,6 +32,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
+	"github.com/apache/doris-operator/pkg/internal/testcontainer"
 	corev1 "k8s.io/api/core/v1"
 	kr "k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -122,7 +121,7 @@ func TestInitialRootPasswordMounts(t *testing.T) {
 				t.Fatalf("incorrect CSI source: %+v", csi)
 			}
 			if v := volumes[rootConfigVolume].EmptyDir; v == nil || v.Medium != corev1.StorageMediumMemory {
-				t.Fatal("prepared configuration must be memory backed")
+				t.Fatal("the hash must be memory backed")
 			}
 			for _, c := range slices.Concat(pod.InitContainers[:len(pod.InitContainers)-1], pod.Containers) {
 				for _, m := range c.VolumeMounts {
@@ -131,28 +130,20 @@ func TestInitialRootPasswordMounts(t *testing.T) {
 					}
 				}
 			}
-			if !slices.Contains(main.VolumeMounts, corev1.VolumeMount{Name: rootConfigVolume, MountPath: "/etc/doris", ReadOnly: true}) ||
+			if !slices.Contains(main.VolumeMounts, corev1.VolumeMount{Name: rootConfigVolume, MountPath: "/var/lib/doris/initial-root-password", ReadOnly: true}) ||
 				!slices.ContainsFunc(main.VolumeMounts, func(m corev1.VolumeMount) bool {
 					return m.MountPath == "/etc/basic_auth" && volumes[m.Name].Secret.SecretName == "management"
 				}) {
-				t.Fatal("missing prepared config or independent management credentials")
+				t.Fatal("missing the hash or independent management credentials")
 			}
-			mounts := map[string]corev1.VolumeMount{}
-			for _, m := range init.VolumeMounts {
-				mounts[m.MountPath] = m
-				if m.MountPath == "/etc/basic_auth" || (m.Name != rootConfigVolume && !m.ReadOnly) {
-					t.Fatalf("unexpected init mount: %+v", m)
-				}
+			// The init container sees neither the configuration nor the management credentials.
+			if want := []corev1.VolumeMount{{Name: rootSecretVolume, MountPath: "/root-credentials", ReadOnly: true}, {Name: rootConfigVolume, MountPath: "/root-prepared"}}; !reflect.DeepEqual(init.VolumeMounts, want) {
+				t.Fatalf("unexpected init mounts: %+v", init.VolumeMounts)
 			}
-			if mounts["/root-credentials"].Name != rootSecretVolume || mounts["/root-prepared"].Name != rootConfigVolume {
-				t.Fatal("missing credential input or config output")
-			}
-			want := map[string]string{"image": "", "configmap": "fe-config", "heap and runtime": "runtime-config-prepared"}
-			if mounts["/root-source"].Name != want[mode] {
-				t.Fatal("wrong config source")
-			}
-			if mode == "heap and runtime" && (mounts[runtimeconfig.RuntimeDir].SubPathExpr == "" || pod.InitContainers[len(pod.InitContainers)-2].Name != "prepare-runtime-config") {
-				t.Fatal("did not compose with persistent runtime overrides")
+			// The hash comes last, so that it does not get into the stored online settings.
+			steps := slices.DeleteFunc(slices.Clone(main.Command), func(arg string) bool { return !strings.Contains(arg, "\nexec \"$@\"") })
+			if want := map[string]int{"image": 2, "configmap": 2, "heap and runtime": 4}[mode]; len(steps) != want || !strings.Contains(steps[len(steps)-1], "initial_root_password = ") {
+				t.Fatalf("got the steps %q", steps)
 			}
 		})
 	}
@@ -244,45 +235,31 @@ func TestInitialRootPasswordScript(t *testing.T) {
 		{name: "unknown overrides", username: user, password: secret, source: "custom_config_dir=/other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			root := t.TempDir()
-			write := func(name, content string) {
-				t.Helper()
-				if content == "" {
-					return
-				}
-				if content == "<empty>" {
-					content = ""
-				}
-				if err := os.MkdirAll(filepath.Dir(root+name), 0755); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(root+name, []byte(content), 0444); err != nil {
-					t.Fatal(err)
+			files := map[string]string{"/root-credentials/other": "", "/opt/apache-doris/fe/conf/fe.conf": base, runtimeconfig.RuntimeDir + "/other": ""}
+			for name, content := range map[string]string{
+				"/root-credentials/username": tc.username, "/root-credentials/password": tc.password, "/root-credentials/passwordHash": tc.passwordHash,
+				configSource + "/fe.conf": tc.source, configSource + "/fe_custom.conf": tc.custom, runtimeconfig.RuntimeDir + "/fe_custom.conf": tc.runtime,
+			} {
+				if content != "" {
+					files[name] = strings.TrimPrefix(content, "<empty>")
 				}
 			}
-			write("/root-credentials/username", tc.username)
-			write("/root-credentials/password", tc.password)
-			write("/root-credentials/passwordHash", tc.passwordHash)
-			write("/opt/apache-doris/fe/conf/fe.conf", base)
-			source := strings.ReplaceAll(tc.source, runtimeconfig.RuntimeDir, root+runtimeconfig.RuntimeDir)
-			write("/root-source/fe.conf", source)
-			write("/root-source/fe_custom.conf", tc.custom)
-			write(runtimeconfig.RuntimeDir+"/fe_custom.conf", tc.runtime)
-			out := root + "/root-prepared"
-			if err := os.Mkdir(out, 0700); err != nil {
-				t.Fatal(err)
-			}
-			script := strings.NewReplacer("/root-", root+"/root-", "/opt/apache-doris", root+"/opt/apache-doris", runtimeconfig.RuntimeDir, root+runtimeconfig.RuntimeDir).Replace(initialPasswordScript)
+			c, init, main := passwordContainer(t, files)
 			if tc.passwordHash != "" && tc.want != "" {
 				// A precomputed hash must work even when the image has no OpenSSL.
-				script = "openssl() { return 127; }\n" + script
+				init.Command[2] = "openssl() { return 127; }\n" + init.Command[2]
 			}
 			first := sha1.Sum([]byte(tc.want))
 			want := fmt.Sprintf("*%X", sha1.Sum(first[:]))
 			for attempt := 0; attempt < 2; attempt++ {
-				log, err := exec.Command("bash", "-ec", script).CombinedOutput()
+				log, err := c.Start(init)
+				if err == nil {
+					var output string
+					output, err = c.Start(main)
+					log += output
+				}
 				for _, value := range []string{secret, "not-root", "never-echo-this", want, dorisHash[1:], strings.TrimSpace(tc.passwordHash)} {
-					if value != "" && strings.Contains(strings.ToUpper(string(log)), strings.ToUpper(value)) {
+					if value != "" && strings.Contains(strings.ToUpper(log), strings.ToUpper(value)) {
 						t.Fatal("initializer printed sensitive data")
 					}
 				}
@@ -295,19 +272,50 @@ func TestInitialRootPasswordScript(t *testing.T) {
 				if err != nil {
 					t.Fatalf("preparation failed: %v: %s", err, log)
 				}
-				conf := out + "/fe.conf"
-				data, err := os.ReadFile(conf)
-				expected := source
-				if expected == "" {
-					expected = base
+				expected := tc.source + "\n"
+				if tc.source == "" {
+					expected = base + "\nenable_fqdn_mode = true\n"
 				}
-				if err != nil || string(data) != "initial_root_password = "+want+"\n"+expected {
+				if got := c.Read("/etc/doris/fe.conf"); got != "initial_root_password = "+want+"\n"+expected {
 					t.Fatal("incorrect hash or modified startup settings")
 				}
-				if info, err := os.Stat(conf); err != nil || info.Mode().Perm() != 0600 {
+				if info, err := os.Stat(c.Path("/etc/doris/fe.conf")); err != nil || info.Mode().Perm() != 0600 {
 					t.Fatal("prepared configuration must be private")
 				}
 			}
 		})
+	}
+}
+
+const configSource = "/var/lib/doris/config-source"
+
+// passwordContainer returns the init container and the FE container on the same files.
+func passwordContainer(t *testing.T, files map[string]string) (c *testcontainer.Container, init, main corev1.Container) {
+	t.Helper()
+	pod := &corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Command: []string{"/opt/apache-doris/fe_entrypoint.sh"}}}}
+	if err := prepareInitialRootPassword("credentials", pod); err != nil {
+		t.Fatal(err)
+	}
+	return testcontainer.New(t, files, map[string]string{"/etc/doris": resource.PreparedConfigDir, "/var/lib/doris/initial-root-password": "/root-prepared"}),
+		pod.InitContainers[0], pod.Containers[0]
+}
+
+// FE reads a corrected file when its container starts again. The init container does not run
+// again in the same Pod.
+func TestInitialRootPasswordWithACorrectedFile(t *testing.T) {
+	c, init, main := passwordContainer(t, map[string]string{"/root-credentials/username": "root", "/root-credentials/password": "root@123",
+		configSource + "/fe.conf": "initial_root_password = other\n"})
+	if output, err := c.Start(init); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	if output, err := c.Start(main); err == nil || !strings.Contains(output, "Conflicting or unreadable FE configuration for initial_root_password") {
+		t.Fatalf("got the error %v and the output %q", err, output)
+	}
+	c.Write(configSource+"/fe.conf", "query_port = 9031\n")
+	if output, err := c.Start(main); err != nil {
+		t.Fatalf("%v: %s", err, output)
+	}
+	if got := c.Read("/etc/doris/fe.conf"); got != "initial_root_password = *A00C34073A26B40AB4307650BFB9309D6BFA6999\nquery_port = 9031\n\n" {
+		t.Errorf("got the file %q", got)
 	}
 }

@@ -84,6 +84,7 @@ msSpec:
 feSpec:
   # Optional fixed FE JVM heap (both Xms and Xmx), e.g. 4Gi. Use whole MiB
   # below the FE memory limit. Upgrade the CRD and Operator before setting it.
+  # When null, a new cluster uses 80% of the FE memory limit.
   heapMemory: null
   # Optional privileged init. Set requests and limits directly under systemInitialization.
   systemInitialization: {}

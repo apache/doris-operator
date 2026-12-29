@@ -127,9 +127,9 @@ spec:
     initialRootPasswordSecretProviderClass: doris-root
 ```
 
-Only the `prepare-initial-root-password` init container mounts the CSI volume, read-only. It uses the FE image, validates both files and adds the two-stage SHA-1 hash to a private copy of `fe.conf` after heap and runtime configuration preparation. The Operator does not read the mounted credentials or create a Secret from them. Keep `secretObjects` unset on the class if you do not want CSI Secret sync.
+Only the `prepare-initial-root-password` init container mounts the CSI volume, read-only. It uses the FE image, validates both files and leaves only the two-stage SHA-1 hash in a memory-backed volume. At each start, the FE container adds this hash to a private copy of `fe.conf`, after heap and runtime configuration preparation. The Operator does not read the mounted credentials or create a Secret from them. Keep `secretObjects` unset on the class if you do not want CSI Secret sync.
 
-Use the standard FE paths and an image with Bash and standard Unix utilities. Only the `password` option requires OpenSSL. Direct configuration mounts under the FE home and external `custom_config_dir` paths are unsupported. Do not set `initial_root_password` in `fe.conf` or `fe_custom.conf`. A conflict, a failed mount or invalid input blocks startup. Check the DorisCluster conditions, Pod events and init container logs.
+Use the standard FE paths and an image with Bash and standard Unix utilities. Only the `password` option requires OpenSSL. Direct configuration mounts under the FE home and external `custom_config_dir` paths are unsupported. Do not set `initial_root_password` in `fe.conf` or `fe_custom.conf`. A conflict, a failed mount or invalid input blocks startup. Check the DorisCluster conditions, Pod events, and the logs of the init container and the `fe` container. After a correction of `fe.conf`, FE starts by itself.
 
 The first FE initializes root only when it creates a database. Every new FE Pod still needs the class while configured. Changing the mounted password or restarting Pods does not rotate an existing database password.
 

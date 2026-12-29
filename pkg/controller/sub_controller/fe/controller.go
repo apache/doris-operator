@@ -157,14 +157,15 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	}
 
 	scaleIn := fc.prepareScaleIn(ctx, cluster, st, config)
-	if scaleIn != nil && !sub_controller.IsScaleInHeld(scaleIn) {
+	if scaleIn != nil && !sub_controller.IsChangeHeld(scaleIn) {
 		return scaleIn
 	}
 	// The status counts the Pods that stay.
 	feSpec.Replicas = st.Spec.Replicas
 
-	if err := fc.PrepareRestart(ctx, cluster, v1.Component_FE, oldStatus, config, source, st); err != nil {
-		return err
+	restart := fc.PrepareRestart(ctx, reader, cluster, v1.Component_FE, oldStatus, config, source, st)
+	if restart != nil && !sub_controller.IsChangeHeld(restart) {
+		return restart
 	}
 	if err := fc.PublishSharedConfig(ctx, cluster, st, v1.Component_FE, source); err != nil {
 		return err
@@ -187,7 +188,10 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 		}
 	}
 
-	return scaleIn
+	if scaleIn != nil {
+		return scaleIn
+	}
+	return restart
 }
 
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
@@ -210,14 +214,16 @@ func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCl
 	if err := runtimeuser.Prepare(ctx, fc.K8sclient, fc.K8srecorder, cluster, &st, init, cluster.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
-	if err := feheap.Prepare(cluster, &st, cluster.Spec.FeSpec.HeapMemory, config); err != nil {
+	if err := feheap.Prepare(cluster, &st, cluster.Spec.FeSpec.HeapMemory); err != nil {
 		return nil, err
 	}
 	if err := runtimeconfig.Prepare(ctx, fc.K8sclient, cluster, &st, config); err != nil {
 		return nil, err
 	}
 	if class != "" {
-		prepareInitialRootPassword(class, &st.Spec.Template.Spec)
+		if err := prepareInitialRootPassword(class, &st.Spec.Template.Spec); err != nil {
+			return nil, condition.Block(condition.ReasonInvalidConfiguration, err)
+		}
 	}
 	if err := resource.MountManagementCSI(&st, cluster); err != nil {
 		return nil, err

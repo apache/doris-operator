@@ -118,7 +118,7 @@ const cannotAskDoris = "the Operator cannot ask Doris about its backends"
 // reconcileDecommissionScaleDown owns replica changes while decommission is
 // enabled. Metadata-only patches leave the running pod template untouched. It
 // returns true while a scale-in goes on. Then the other changes wait for its end.
-// With a ScaleInHeld error the scale-in cannot go on now. Then only the count
+// With a ChangeHeld error the scale-in cannot go on now. Then only the count
 // stays, because another change may be what helps.
 func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown(ctx context.Context, st, est *appv1.StatefulSet, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (bool, error) {
 	raw := est.Annotations[decommissionActionAnnotation]
@@ -154,7 +154,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown
 		}
 		if action.Rejoin {
 			st.Spec.Replicas = ptr.To(action.FromReplicas)
-			return true, sc.NewScaleInHeld(fmt.Sprintf("Doris has retired backends that %s needs, and they cannot join again now, because %s", est.Name, problem), err)
+			return true, sc.NewChangeHeld(fmt.Sprintf("Doris has retired backends that %s needs, and they cannot join again now, because %s", est.Name, problem), err)
 		}
 		return true, sc.HoldScaleIn(est, st, problem, err)
 	}

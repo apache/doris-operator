@@ -21,11 +21,9 @@ import (
 	_ "embed"
 	"fmt"
 	"path"
-	"slices"
 	"strings"
 
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/util/validation"
@@ -37,8 +35,13 @@ const (
 	rootConfigVolume = "initial-root-config"
 )
 
+// The init container alone has the credentials. It leaves only their hash to FE.
+//
 //go:embed initial_password.sh
 var initialPasswordScript string
+
+//go:embed initial_password_config.sh
+var initialPasswordConfigScript string
 
 // Validate the user's configuration before the other initializers replace its mounts.
 func validateInitialRootPassword(class string, config map[string]interface{}, st *appsv1.StatefulSet) error {
@@ -78,13 +81,6 @@ func validateInitialRootPassword(class string, config map[string]interface{}, st
 	}
 	for _, m := range main.VolumeMounts {
 		p := path.Clean(m.MountPath)
-		// Only dereference Kubernetes-projected files, never arbitrary PVC
-		// symlinks that could point into the CSI mount inside the initializer.
-		if p == resource.ConfigEnvPath && !slices.ContainsFunc(pod.Volumes, func(v corev1.Volume) bool {
-			return v.Name == m.Name && (v.ConfigMap != nil || v.Secret != nil)
-		}) {
-			return fmt.Errorf("initialRootPasswordSecretProviderClass requires a ConfigMap or Secret for mounted FE configuration")
-		}
 		if p == resource.DEFAULT_ROOT_PATH || p == home || p == home+"/conf" ||
 			strings.HasPrefix(p, home+"/conf/") || p == resource.ConfigEnvPath+"/fe.conf" || p == resource.ConfigEnvPath+"/fe_custom.conf" {
 			return fmt.Errorf("initialRootPasswordSecretProviderClass cannot be used with direct FE configuration mounts")
@@ -94,9 +90,9 @@ func validateInitialRootPassword(class string, config map[string]interface{}, st
 }
 
 // Run last so the hash never enters the heap or persistent runtime configuration stages.
-func prepareInitialRootPassword(class string, pod *corev1.PodSpec) {
+func prepareInitialRootPassword(class string, pod *corev1.PodSpec) error {
 	main := &pod.Containers[0]
-	init := corev1.Container{
+	pod.InitContainers = append(pod.InitContainers, corev1.Container{
 		Name: rootInitName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
 		Command:   []string{"/bin/bash", "-ec", initialPasswordScript},
 		Resources: main.Resources, SecurityContext: resource.UnprivilegedInitSecurityContext(main.SecurityContext),
@@ -104,35 +100,13 @@ func prepareInitialRootPassword(class string, pod *corev1.PodSpec) {
 			{Name: rootSecretVolume, MountPath: "/root-credentials", ReadOnly: true},
 			{Name: rootConfigVolume, MountPath: "/root-prepared"},
 		},
-	}
-	prepared := corev1.VolumeMount{Name: rootConfigVolume, MountPath: resource.ConfigEnvPath, ReadOnly: true}
-	found := false
-	for i, m := range main.VolumeMounts {
-		switch path.Clean(m.MountPath) {
-		case resource.ConfigEnvPath:
-			m.MountPath = "/root-source"
-			m.ReadOnly = true
-			init.VolumeMounts = append(init.VolumeMounts, m)
-			main.VolumeMounts[i] = prepared
-			found = true
-		case runtimeconfig.RuntimeDir:
-			// fe_custom.conf is loaded after fe.conf. Check the same per-Pod
-			// subdirectory as the FE without granting write access to the PVC.
-			m.ReadOnly = true
-			init.VolumeMounts = append(init.VolumeMounts, m)
-			init.Env = append(init.Env, corev1.EnvVar{Name: resource.POD_NAME, ValueFrom: &corev1.EnvVarSource{
-				FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"},
-			}})
-		}
-	}
-	if !found {
-		main.VolumeMounts = append(main.VolumeMounts, prepared)
-	}
+	})
 	pod.Volumes = append(pod.Volumes,
 		resource.SecretProviderClassVolume(rootSecretVolume, class),
 		corev1.Volume{Name: rootConfigVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{
 			Medium: corev1.StorageMediumMemory,
 		}}},
 	)
-	pod.InitContainers = append(pod.InitContainers, init)
+	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: rootConfigVolume, MountPath: "/var/lib/doris/initial-root-password", ReadOnly: true})
+	return resource.PrepareConfig(pod, main, "fe", initialPasswordConfigScript)
 }

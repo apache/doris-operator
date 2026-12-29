@@ -355,6 +355,26 @@ func (w *frontendWorld) setMemory(quantity string) {
 	}
 }
 
+func (w *frontendWorld) setHeap(quantity string) {
+	heap := ptr.To(apiresource.MustParse(quantity))
+	switch c := w.cluster.(type) {
+	case *dorisv1.DorisCluster:
+		c.Spec.FeSpec.HeapMemory = heap
+	case *dv1.DorisDisaggregatedCluster:
+		c.Spec.FeSpec.HeapMemory = heap
+	}
+}
+
+// removeFrontendFile makes FE use the fe.conf of its image.
+func (w *frontendWorld) removeFrontendFile() {
+	switch c := w.cluster.(type) {
+	case *dorisv1.DorisCluster:
+		c.Spec.FeSpec.ConfigMapInfo = dorisv1.ConfigMapInfo{}
+	case *dv1.DorisDisaggregatedCluster:
+		c.Spec.FeSpec.ConfigMaps = nil
+	}
+}
+
 func (w *frontendWorld) setConf(conf string) {
 	w.t.Helper()
 	w.must(w.api.Update(context.Background(), &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fe-conf", Namespace: "test"}, Data: map[string]string{"fe.conf": conf}}))

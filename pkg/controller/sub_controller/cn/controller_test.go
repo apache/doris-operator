@@ -18,6 +18,7 @@ package cn
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -101,10 +102,7 @@ func Test_ClearResources_NoCnStatus(t *testing.T) {
 	}
 }
 
-// With enableRestartWhenConfigChange, a be.conf change in the cn configmap must stamp a restart on the
-// cn pod template, and the next pass must keep it rather than roll the pods a second time.
-func Test_Sync_RestartWhenConfigChange(t *testing.T) {
-	replicas := int32(1)
+func configRestartCluster(replicas int32) (*v1.DorisCluster, *corev1.ConfigMap, *corev1.Endpoints) {
 	cm := &corev1.ConfigMap{
 		ObjectMeta: metav1.ObjectMeta{Name: "cn-config", Namespace: "default"},
 		Data:       map[string]string{"be.conf": "file_cache_path = old\n"},
@@ -128,6 +126,13 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: v1.GenerateExternalServiceName(cluster, v1.Component_FE), Namespace: "default"},
 		Subsets:    []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "127.0.0.1"}}}},
 	}
+	return cluster, cm, feEndpoints
+}
+
+// With enableRestartWhenConfigChange, a be.conf change in the cn configmap must stamp a restart on the
+// cn pod template, and the next pass must keep it rather than roll the pods a second time.
+func Test_Sync_RestartWhenConfigChange(t *testing.T) {
+	cluster, cm, feEndpoints := configRestartCluster(1)
 	cc := newCnController(t, cm, feEndpoints)
 	ctx := context.Background()
 	stName := v1.GenerateComponentStatefulSetName(cluster, v1.Component_CN)
@@ -193,6 +198,64 @@ func Test_Sync_RestartWhenConfigChange(t *testing.T) {
 	reconcile()
 	if got := digest(); got != first {
 		t.Fatalf("digest changed on a retry: %q != %q", got, first)
+	}
+}
+
+// The restart for a changed be.conf waits while it would stop a CN that works although another one
+// does not. The other changes go on.
+func Test_Sync_RestartWaitsForABrokenPod(t *testing.T) {
+	cluster, cm, feEndpoints := configRestartCluster(2)
+	cc := newCnController(t, cm, feEndpoints)
+	ctx := context.Background()
+	key := types.NamespacedName{Namespace: "default", Name: v1.GenerateComponentStatefulSetName(cluster, v1.Component_CN)}
+	sync := func() (appv1.StatefulSet, error) {
+		t.Helper()
+		err := cc.Sync(ctx, cluster, nil)
+		var st appv1.StatefulSet
+		if get := cc.K8sclient.Get(ctx, key, &st); get != nil {
+			t.Fatalf("%v, sync: %v", get, err)
+		}
+		return st, err
+	}
+	st, err := sync()
+	if err != nil {
+		t.Fatal(err)
+	}
+	initial := st.Spec.Template.Annotations[sub_controller.CoreConfigHashAnnotation]
+	st.UID = "statefulset"
+	if err := cc.K8sclient.Update(ctx, &st); err != nil {
+		t.Fatal(err)
+	}
+	pods := make([]*corev1.Pod, 2)
+	for i, ready := range []corev1.ConditionStatus{corev1.ConditionFalse, corev1.ConditionTrue} {
+		pods[i] = &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", key.Name, i), Namespace: "default", Labels: st.Spec.Selector.MatchLabels,
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&st, appv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+			Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: ready}}}}
+		if err := cc.K8sclient.Create(ctx, pods[i]); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cm.Data["be.conf"] = "file_cache_path = new\n"
+	if err := cc.K8sclient.Update(ctx, cm); err != nil {
+		t.Fatal(err)
+	}
+	cluster.Spec.CnSpec.Replicas = ptr.To(int32(3))
+	st, err = sync()
+	if !sub_controller.IsChangeHeld(err) || !strings.Contains(err.Error(), pods[0].Name+" is not Ready") {
+		t.Fatalf("got the error %v", err)
+	}
+	if got := st.Spec.Template.Annotations[sub_controller.CoreConfigHashAnnotation]; got != initial || *st.Spec.Replicas != 3 {
+		t.Fatalf("the restart began, or there is no new Pod: %d replicas", *st.Spec.Replicas)
+	}
+
+	pods[0].Status.Conditions[0].Status = corev1.ConditionTrue
+	if err := cc.K8sclient.Status().Update(ctx, pods[0]); err != nil {
+		t.Fatal(err)
+	}
+	st, err = sync()
+	if got := st.Spec.Template.Annotations[sub_controller.CoreConfigHashAnnotation]; err != nil || got == initial {
+		t.Fatalf("the restart did not begin: %v", err)
 	}
 }
 

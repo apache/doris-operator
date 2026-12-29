@@ -137,8 +137,9 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 	if dcr.Status.CnStatus == nil {
 		dcr.Status.CnStatus = &dorisv1.CnStatus{}
 	}
-	if err := cn.PrepareRestart(ctx, dcr, dorisv1.Component_CN, oldStatus, config, source, cnStatefulSet); err != nil {
-		return err
+	restart := cn.PrepareRestart(ctx, reader, dcr, dorisv1.Component_CN, oldStatus, config, source, cnStatefulSet)
+	if restart != nil && !sub_controller.IsChangeHeld(restart) {
+		return restart
 	}
 	if err = cn.applyStatefulSet(ctx, cnStatefulSet, cnSpec.AutoScalingPolicy != nil); err != nil {
 		klog.Errorf("cn controller sync statefulset name=%s, namespace=%s,failed. message=%s.",
@@ -151,7 +152,7 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 		err = cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, cnStatefulSet, dcr)
 	}
 
-	return nil
+	return restart
 }
 
 func (cn *Controller) UpdateComponentStatus(cluster *dorisv1.DorisCluster) error {

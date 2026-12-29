@@ -32,6 +32,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/internal/testcontainer"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -147,7 +148,7 @@ func TestHelperDisableAndAdoptMixedRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	pod := &applied.Spec.Template.Spec
-	if hasInit(&applied, helperName) || hasInit(&applied, configName) ||
+	if hasInit(&applied, helperName) ||
 		ptr.Deref(pod.ShareProcessNamespace, false) || pod.NodeSelector[corev1.LabelOSStable] != "" ||
 		slices.ContainsFunc(pod.Volumes, func(v corev1.Volume) bool { return strings.HasPrefix(v.Name, "doris-") }) ||
 		!slices.Equal(pod.Containers[0].Command, desired.Spec.Template.Spec.Containers[0].Command) {
@@ -366,6 +367,42 @@ container_cpu_cores "$2" "$1/pod/scope" "$1"
 	}
 }
 
+// helperAnswers stands for the CPU helper. BE waits for its answer with sleep.
+const helperAnswers = `
+process_start_time() { printf '456\n'; }
+mountpoint() { return 0; }
+sleep() {
+ read -r token < /doris-helper/request/process
+ printf '%s %s\n' "$token" "$TEST_CORES" > /doris-helper/ready
+}
+`
+
+const ownBEConf = "/var/lib/doris/config-source/be.conf"
+
+// startWithHelper starts a non-root BE. A command stands for the entrypoint of the image.
+func startWithHelper(t *testing.T, c *testcontainer.Container, helper, cores, entrypoint string) (string, error) {
+	t.Helper()
+	_, st, _ := fixture(t, 10001)
+	if err := AttachHelper(st, true); err != nil {
+		t.Fatal(err)
+	}
+	main := st.Spec.Template.Spec.Containers[0]
+	script := shellCommand(startScript)
+	last := slices.IndexFunc(main.Command, func(arg string) bool { return strings.HasSuffix(arg, script) })
+	main.Command[last] = strings.TrimSuffix(main.Command[last], script) + helper + script
+	main.Command[len(main.Command)-1] = "bash"
+	main.Args = []string{"-ec", entrypoint}
+	main.Env = append(main.Env, corev1.EnvVar{Name: "BE_CPU_LIMIT", Value: "27"}, corev1.EnvVar{Name: "TEST_CORES", Value: cores})
+	c.Write("/doris-helper/request/process", "")
+	c.Write("/doris-helper/ready", "123:321 99\n")
+	return c.Start(main)
+}
+
+func beContainer(t *testing.T, conf string) *testcontainer.Container {
+	t.Helper()
+	return testcontainer.New(t, map[string]string{ownBEConf: conf}, map[string]string{"/etc/doris": resource.PreparedConfigDir})
+}
+
 func TestHelperMainRestartRecomputesDefaultAndKeepsLastExplicitValue(t *testing.T) {
 	for _, test := range []struct {
 		name  string
@@ -377,31 +414,37 @@ func TestHelperMainRestartRecomputesDefaultAndKeepsLastExplicitValue(t *testing.
 		{"explicit environment override", "num_cores = ${BE_CPU_LIMIT}\n", []string{"27", "27"}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			control := t.TempDir()
-			config := t.TempDir()
-			shellFixture(t, filepath.Join(control, "request", "process"), "")
-			shellFixture(t, filepath.Join(config, ".doris-helper-be.conf"), test.input)
-			wrapper := strings.ReplaceAll(startScript, "/doris-helper/", control+"/")
-			script := helperCommon + "\n" + `
-process_start_time() { printf '456\n'; }
-mountpoint() { return 0; }
-sleep() {
- read -r token < "$TEST_CONTROL/request/process"
- printf '%s %s\n' "$token" "$TEST_CORES" > "$TEST_CONTROL/ready"
-}
-` + wrapper
+			c := beContainer(t, test.input)
 			for i, cores := range []string{"2", "4"} {
-				shellFixture(t, filepath.Join(control, "ready"), "123:321 99\n")
-				cmd := shellCommandForTest(t, script, "bash", "-ec", `
+				out, err := startWithHelper(t, c, helperAnswers, cores, `
 [[ -z "${BE_CPU_LIMIT+x}" ]]
-sed -n 's/^num_cores = //p' "$CONFIGMAP_MOUNT_PATH/be.conf"
+sed -n 's/^num_cores = //p' /etc/doris/be.conf
 `)
-				cmd.Env = append(os.Environ(), "CONFIGMAP_MOUNT_PATH="+config, "BE_CPU_LIMIT=27", "TEST_CONTROL="+control, "TEST_CORES="+cores)
-				if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != test.want[i] {
+				if err != nil || strings.TrimSpace(out) != test.want[i] {
 					t.Fatalf("run %d: want %q, got %s (%v)", i, test.want[i], out, err)
 				}
 			}
 		})
+	}
+}
+
+// BE starts again in the same Pod after a wrong setting. It must see the correction then.
+func TestHelperMainReadsTheCorrectedFile(t *testing.T) {
+	c := beContainer(t, "")
+	for _, test := range []struct{ conf, problem string }{
+		{"doris_cgroup_cpu_path = /mine\n", "doris_cgroup_cpu_path must be empty or /doris-helper/cgroup"},
+		{"num_cores = many\n", "the effective num_cores must be an integer"},
+		{"be_port = 9061\n", ""},
+	} {
+		c.Write(ownBEConf, test.conf)
+		out, err := startWithHelper(t, c, helperAnswers, "4", "cat /etc/doris/be.conf")
+		want := "HelperConfigInvalid: " + test.problem + "\n"
+		if test.problem == "" {
+			want = "be_port = 9061\n\n\ndoris_cgroup_cpu_path = /doris-helper/cgroup\nnum_cores = 4\n"
+		}
+		if (err == nil) != (test.problem == "") || out != want {
+			t.Errorf("with %q, got %q (%v), want %q", test.conf, out, err, want)
+		}
 	}
 }
 
@@ -488,21 +531,8 @@ run_helper
 }
 
 func TestHelperMainReportsMissingMountPropagation(t *testing.T) {
-	control := t.TempDir()
-	config := t.TempDir()
-	shellFixture(t, filepath.Join(control, "request", "process"), "")
-	shellFixture(t, filepath.Join(config, ".doris-helper-be.conf"), "num_cores = 1\n")
-	wrapper := strings.ReplaceAll(startScript, "/doris-helper/", control+"/")
-	cmd := shellCommandForTest(t, helperCommon+"\n"+`
-process_start_time() { printf '456\n'; }
-mountpoint() { return 1; }
-sleep() {
- read -r token < "$TEST_CONTROL/request/process"
- printf '%s 4\n' "$token" > "$TEST_CONTROL/ready"
-}
-`+wrapper, "true")
-	cmd.Env = append(os.Environ(), "CONFIGMAP_MOUNT_PATH="+config, "TEST_CONTROL="+control)
-	if out, err := cmd.CombinedOutput(); err == nil || !strings.Contains(string(out), "HelperHandshakeTimeout") {
+	helper := strings.Replace(helperAnswers, "mountpoint() { return 0; }", "mountpoint() { return 1; }", 1)
+	if out, err := startWithHelper(t, beContainer(t, "num_cores = 1\n"), helper, "4", "true"); err == nil || !strings.Contains(out, "HelperHandshakeTimeout") {
 		t.Fatalf("start without propagation was not diagnosed: %s (%v)", out, err)
 	}
 }
@@ -545,47 +575,5 @@ func TestHelperAdmissionPodHasAnOwner(t *testing.T) {
 		if checked.GenerateName != helperCheckName+"-" {
 			t.Fatalf("live=%v: generated name %q", live, checked.GenerateName)
 		}
-	}
-}
-
-func TestAttachHelperConfigInitStripsAddedCapabilities(t *testing.T) {
-	_, st, _ := fixture(t, 10001)
-	mainSC := &corev1.SecurityContext{
-		RunAsUser:                ptr.To(int64(10001)),
-		RunAsGroup:               ptr.To(int64(10001)),
-		RunAsNonRoot:             ptr.To(true),
-		Privileged:               ptr.To(false),
-		AllowPrivilegeEscalation: ptr.To(false),
-		ReadOnlyRootFilesystem:   ptr.To(true),
-		SeccompProfile:           &corev1.SeccompProfile{Type: corev1.SeccompProfileTypeRuntimeDefault},
-		Capabilities: &corev1.Capabilities{
-			Add:  []corev1.Capability{"SYS_NICE"},
-			Drop: []corev1.Capability{"ALL"},
-		},
-	}
-	st.Spec.Template.Spec.Containers[0].SecurityContext = mainSC
-	if err := AttachHelper(st, true); err != nil {
-		t.Fatal(err)
-	}
-	var configInit *corev1.Container
-	for i := range st.Spec.Template.Spec.InitContainers {
-		if st.Spec.Template.Spec.InitContainers[i].Name == configName {
-			configInit = &st.Spec.Template.Spec.InitContainers[i]
-			break
-		}
-	}
-	if configInit == nil {
-		t.Fatalf("missing %s init container", configName)
-	}
-	want := mainSC.DeepCopy()
-	want.Capabilities.Add = nil
-	if !reflect.DeepEqual(configInit.SecurityContext, want) {
-		t.Fatalf("config init SecurityContext = %#v, want %#v", configInit.SecurityContext, want)
-	}
-	// Mutating main.SecurityContext afterwards must not mutate configInit.SecurityContext.
-	*mainSC.RunAsUser = 0
-	mainSC.Capabilities.Drop[0] = "NET_RAW"
-	if !reflect.DeepEqual(configInit.SecurityContext, want) {
-		t.Fatalf("mutating main SecurityContext mutated %s SecurityContext: got %#v, want %#v", configName, configInit.SecurityContext, want)
 	}
 }

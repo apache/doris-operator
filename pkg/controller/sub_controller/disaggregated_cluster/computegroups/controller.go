@@ -370,7 +370,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	if handOver && hasGracefulAction(&est) {
 		// Finish an existing graceful action before starting SQL decommission.
 		held = dcgs.holdForGracefulAction(ctx, st, &est)
-	} else if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); sc.IsScaleInHeld(err) {
+	} else if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); sc.IsChangeHeld(err) {
 		held = err
 	} else if condition.Transient(err) {
 		return nil, err // It is only tried again.

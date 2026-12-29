@@ -213,7 +213,7 @@ func (d *SubDefaultController) frontendIPMode(ctx context.Context, dcr *dorisv1.
 		}
 		return false, "", d.checkFQDNMigration(ctx, dcr, config)
 	}
-	message, err := checkFrontendIPMode(d.feIPModeSetting(ctx, dcr, config), ipModeCluster{
+	message, err := checkFrontendIPMode(feIPModeSetting(d.feConfFile(ctx, dcr), config), ipModeCluster{
 		name:    dcr.Namespace + "/" + dcr.Name,
 		created: created,
 		running: running,
@@ -321,10 +321,8 @@ func (d *SubDefaultController) feConfFile(ctx context.Context, dcr *dorisv1.Dori
 	return "the fe.conf"
 }
 
-// feIPModeSetting describes the fe.conf of a DorisCluster that starts FE in IP
-// mode.
-func (d *SubDefaultController) feIPModeSetting(ctx context.Context, dcr *dorisv1.DorisCluster, config map[string]interface{}) ipModeSetting {
-	file := d.feConfFile(ctx, dcr)
+// feIPModeSetting describes a fe.conf that starts FE in IP mode. file names it.
+func feIPModeSetting(file string, config map[string]interface{}) ipModeSetting {
 	s := ipModeSetting{fix: "set enable_fqdn_mode = true in that fe.conf"}
 	switch value, set := resource.FQDNModeValue(config); {
 	case !set:
@@ -377,28 +375,26 @@ func (d *SubDefaultController) ConnectFE(ctx context.Context, dcr *dorisv1.Doris
 }
 
 // CheckDisaggregatedFEAddressMode is CheckFEAddressMode for the FE of a
-// DorisDisaggregatedCluster, whose image starts in IP mode only when fe.conf
-// sets enable_fqdn_mode = false. configMap names the ConfigMap with that
-// fe.conf. st is the rendered FE StatefulSet; its PVCs carry its selector
-// labels.
+// DorisDisaggregatedCluster. configMap names the ConfigMap with its fe.conf, and
+// is empty if FE uses the one of its image. st is the rendered FE StatefulSet;
+// its PVCs carry its selector labels.
 func (d *DisaggregatedSubDefaultController) CheckDisaggregatedFEAddressMode(ctx context.Context, ddc client.Object, configMap string, config map[string]interface{},
 	st *appv1.StatefulSet, frontends func() ([]*mysql.Frontend, error)) error {
-	if !resource.IsDisaggregatedFEIPMode(config) {
+	value, _ := resource.FQDNModeValue(config)
+	if configMap == "" || value == "true" {
 		return nil
 	}
 	created, err := d.statefulSetCreated(ctx, st)
 	if err != nil {
 		return err
 	}
-	file := "the fe.conf"
-	if configMap != "" {
-		file = "the fe.conf in ConfigMap " + configMap
+	if created && value != "false" {
+		// The image of the cluster decides: from 4.1.6 on, it starts FE in FQDN mode with
+		// such a file, and before in IP mode.
+		return nil
 	}
-	message, err := checkFrontendIPMode(ipModeSetting{
-		text:     file + " sets enable_fqdn_mode = false",
-		explicit: true,
-		fix:      "remove enable_fqdn_mode = false from that fe.conf",
-	}, ipModeCluster{name: ddc.GetNamespace() + "/" + ddc.GetName(), created: created, frontends: frontends})
+	message, err := checkFrontendIPMode(feIPModeSetting("the fe.conf in ConfigMap "+configMap, config),
+		ipModeCluster{name: ddc.GetNamespace() + "/" + ddc.GetName(), created: created, frontends: frontends})
 	if err != nil {
 		return err
 	}

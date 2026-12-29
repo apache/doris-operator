@@ -45,16 +45,9 @@ func TestFEHeapMemory(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, init := range st.Spec.Template.Spec.InitContainers {
-			if init.Name == "prepare-fe-heap" {
-				for _, env := range init.Env {
-					if env.Name == "FE_HEAP_JDK8_MIB" && env.Value == "2048" {
-						return
-					}
-				}
-			}
+		if !strings.Contains(strings.Join(st.Spec.Template.Spec.Containers[0].Command, " "), "-Xms2048m -Xmx2048m") {
+			t.Fatal("heapMemory did not reach the FE container")
 		}
-		t.Fatal("heapMemory did not reach the FE initializer")
 	}
 	var dcr v1.DorisCluster
 	out := renderTemplate(t, "doris", "templates/doriscluster.yaml", values)
@@ -73,7 +66,9 @@ func TestDisaggregatedFEHeapConfig(t *testing.T) {
 	for _, tc := range []struct{ name, values, want string }{
 		{"default", "", "-XX:InitialRAMPercentage=80 -XX:MaxRAMPercentage=80"},
 		{"small", "feSpec: {resources: {limits: {memory: 4Gi}}}", "-XX:InitialRAMPercentage=80 -XX:MaxRAMPercentage=80"},
-		{"fixed", "feSpec: {heapMemory: 2Gi}", ""},
+		// The Operator replaces the heap in it. An FE of an earlier Operator that restarts
+		// before keeps this one, and does not start without the key.
+		{"fixed", "feSpec: {heapMemory: 2Gi}", "-XX:InitialRAMPercentage=80 -XX:MaxRAMPercentage=80"},
 		{"unlimited", "feSpec: {resources: {limits: {memory: null}}}", "-Xmx8192m -Xms8192m"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,8 +78,7 @@ func TestDisaggregatedFEHeapConfig(t *testing.T) {
 				t.Fatal(err)
 			}
 			conf := cm.Data["fe.conf"]
-			if !strings.Contains(conf, "enable_fqdn_mode=true") || !strings.Contains(conf, tc.want) ||
-				strings.Contains(conf, "JAVA_OPTS_FOR_JDK_17=") != (tc.want != "") ||
+			if !strings.Contains(conf, "enable_fqdn_mode=true") || !strings.Contains(conf, "JAVA_OPTS_FOR_JDK_17=") || !strings.Contains(conf, tc.want) ||
 				strings.Contains(conf, "8192m") != (tc.name == "unlimited") {
 				t.Fatal(conf)
 			}

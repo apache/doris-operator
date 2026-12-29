@@ -69,54 +69,7 @@ fi
 unset field
 [[ "$digest" =~ ^[0-9A-F]{40}$ ]] || fail 'Cannot compute initial root password hash'
 
-image=/opt/apache-doris/fe/conf
-output=/root-prepared
-conf="$output/fe.conf"
-# A retried init container can see an earlier attempt's emptyDir contents.
-rm -f "$conf" "$output/fe_custom.conf"
-if [[ -d /root-source ]]; then
-    cp -RLf /root-source/. "$output/"
-fi
-if [[ ! -f "$conf" ]]; then
-    cp "$image/fe.conf" "$conf"
-fi
-
-# Recheck the actual files. The image may supply defaults, or a ConfigMap
-# may have changed since reconciliation. FE loads custom overrides last.
-check_config() {
-    # Java Properties also accepts CR-only line endings.
-    tr '\r' '\n' < "$1" | awk '
-        /^[[:space:]]*[#!]/ { next }
-        /^[[:space:]]*initial_root_password([[:space:]:=]|$)/ { exit 1 }
-        # Do not guess how Java Properties will decode escaped or split keys.
-        /^[[:space:]]*[^[:space:]:=]*\\/ { exit 1 }
-        /^[[:space:]]*custom_config_dir[[:space:]:=]/ {
-            sub(/^[[:space:]]*custom_config_dir[[:space:]]*[:=]?[[:space:]]*/, "")
-            sub(/[[:space:]]*$/, "")
-            dir = $0
-        }
-        END { print dir }
-    ' || fail 'Conflicting or unreadable FE configuration for initial_root_password'
-}
-custom=$(check_config "$conf")
-case "$custom" in
-    ''|"\${DORIS_HOME}/conf"|"$image")
-        overrides="$output/fe_custom.conf"
-        [[ -e "$overrides" ]] || overrides="$image/fe_custom.conf"
-        ;;
-    /var/lib/doris/runtime-config)
-        overrides="$custom/fe_custom.conf"
-        [[ -f "$overrides" ]] || fail 'Cannot check persistent FE configuration'
-        ;;
-    *) fail 'Cannot check external custom_config_dir for initial_root_password' ;;
-esac
-if [[ -e "$overrides" ]]; then
-    check_config "$overrides" >/dev/null
-fi
-
-# Prepend a complete property so a trailing continuation in the source
-# cannot consume it. mktemp keeps the hash private even for a 0644 source.
-tmp=$(mktemp "$output/.fe.conf.XXXXXXXX")
-printf 'initial_root_password = *%s\n' "$digest" > "$tmp"
-cat "$conf" >> "$tmp"
-mv -f "$tmp" "$conf"
+# FE adds the hash to its fe.conf when it starts. It does not get the credentials.
+tmp=$(mktemp /root-prepared/.hash.XXXXXXXX)
+builtin printf '*%s\n' "$digest" > "$tmp"
+mv -f "$tmp" /root-prepared/hash
