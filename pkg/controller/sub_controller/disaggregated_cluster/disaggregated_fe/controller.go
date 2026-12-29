@@ -465,7 +465,7 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 		return nil, err
 	}
 	// Kubernetes replaces a single FE, but not one that loses its metadata with it.
-	if !persistentMetadata(st, dfc.GetFEMetaPath(confMap)) {
+	if !sc.PersistentMetadata(st, dfc.GetFEMetaPath(confMap)) {
 		st.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.OnDeleteStatefulSetStrategyType}
 	}
 	return st, nil

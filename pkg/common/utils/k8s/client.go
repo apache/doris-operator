@@ -34,6 +34,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/klog/v2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -54,6 +55,9 @@ func ApplyService(ctx context.Context, k8sclient client.Client, recorder record.
 	var esvc corev1.Service
 	//avoid clusterIps Invalid value failed.
 	svc.Spec.ClusterIPs = nil
+	if err := followPodPorts(ctx, k8sclient, svc); err != nil {
+		return err
+	}
 	err := k8sclient.Get(ctx, types.NamespacedName{Name: svc.Name, Namespace: svc.Namespace}, &esvc)
 	if err != nil && apierrors.IsNotFound(err) {
 		//avoid client version not match k8s version will result resourceVersion is not "" and response "resourceVersion should not set"  failed.
@@ -107,6 +111,45 @@ func ApplyService(ctx context.Context, k8sclient client.Client, recorder record.
 	}
 	if edited := resource.EditedServiceSettings(svc, &esvc); len(edited) != 0 {
 		recorder.Eventf(owner, corev1.EventTypeWarning, "ServiceReverted", "Reverted manual changes of Service %s: %s. Change the cluster definition or create a Service of your own instead.", svc.Name, strings.Join(edited, ", "))
+	}
+	return nil
+}
+
+// followPodPorts sends the connections of svc to the port that each Pod has. A changed
+// port reaches the Pods one after another, and until then the new number does not fit
+// all of them. Kubernetes looks up a target that is a name in each Pod, but it leaves out
+// a Pod that does not declare the name. So the targets are numbers as long as no Pod
+// declares another one.
+func followPodPorts(ctx context.Context, k8sclient client.Client, svc *corev1.Service) error {
+	if svc.Spec.ClusterIP == corev1.ClusterIPNone || len(svc.Spec.Selector) == 0 {
+		return nil
+	}
+	var pods corev1.PodList
+	if err := k8sclient.List(ctx, &pods, client.InNamespace(svc.Namespace), client.MatchingLabels(svc.Spec.Selector)); err != nil {
+		return err
+	}
+	var st appv1.StatefulSet
+	for i := range pods.Items {
+		owner := metav1.GetControllerOf(&pods.Items[i])
+		if owner == nil {
+			continue
+		}
+		if owner.UID != st.UID {
+			st = appv1.StatefulSet{}
+			err := k8sclient.Get(ctx, types.NamespacedName{Namespace: svc.Namespace, Name: owner.Name}, &st)
+			if apierrors.IsNotFound(err) || err == nil && owner.UID != st.UID {
+				continue
+			} else if err != nil {
+				return err
+			}
+		}
+		declared := resource.DeclaredPorts(&st, &pods.Items[i])
+		for j := range svc.Spec.Ports {
+			port := &svc.Spec.Ports[j]
+			if number, ok := declared[port.Name]; ok && number != port.Port {
+				port.TargetPort = intstr.FromString(port.Name)
+			}
+		}
 	}
 	return nil
 }

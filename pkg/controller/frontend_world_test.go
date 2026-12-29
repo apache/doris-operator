@@ -35,10 +35,12 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	gomysql "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	apiresource "k8s.io/apimachinery/pkg/api/resource"
@@ -66,6 +68,8 @@ type fakeDoris struct {
 	noMajority bool
 	// noTimeout records a connection without a time limit.
 	noTimeout bool
+	// route returns the ordinal of the FE that takes a connection to an address.
+	route func(addr string) (int, error)
 }
 
 func (d *fakeDoris) do(change func()) {
@@ -79,8 +83,7 @@ func (d *fakeDoris) add(host, role string, alive bool) {
 		master := len(d.frontends) == 0
 		d.frontends = append(d.frontends, map[string]string{"Name": host, "Host": host, "EditLogPort": "9010", "HttpPort": "8030",
 			"QueryPort": "9030", "RpcPort": "9020", "Role": role, "IsMaster": strconv.FormatBool(master), "ClusterId": "1", "Join": "true",
-			"Alive": strconv.FormatBool(alive), "ReplayedJournalId": "100", "LastStartTime": "2026-12-27 10:00:00",
-			"CurrentConnected": map[bool]string{true: "Yes", false: "No"}[master]})
+			"Alive": strconv.FormatBool(alive), "ReplayedJournalId": "100", "LastStartTime": "2026-12-27 10:00:00"})
 	})
 }
 
@@ -102,12 +105,17 @@ func (d *fakeDoris) dial(ctx context.Context, addr string) (net.Conn, error) {
 	if d.down || d.noMajority {
 		return nil, fmt.Errorf("dial tcp %s: connection refused", addr)
 	}
+	ordinal, err := d.route(addr)
+	if err != nil {
+		return nil, err
+	}
 	operator, doris := net.Pipe()
-	go d.serve(doris)
+	go d.serve(doris, ordinal)
 	return operator, nil
 }
 
-func (d *fakeDoris) serve(c net.Conn) {
+// serve is the FE with this ordinal.
+func (d *fakeDoris) serve(c net.Conn, ordinal int) {
 	defer c.Close()
 	send := func(seq byte, body []byte) {
 		n := len(body)
@@ -152,7 +160,7 @@ func (d *fakeDoris) serve(c net.Conn) {
 			send(1, ok)
 			continue
 		}
-		rows, err := d.answer(string(request[1:]))
+		rows, err := d.answer(string(request[1:]), ordinal)
 		if err != nil {
 			fail(1, 1105, err.Error())
 			continue
@@ -181,12 +189,14 @@ func (d *fakeDoris) serve(c net.Conn) {
 	}
 }
 
-func (d *fakeDoris) answer(statement string) (rows []map[string]string, err error) {
+func (d *fakeDoris) answer(statement string, ordinal int) (rows []map[string]string, err error) {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	if strings.EqualFold(statement, "show frontends") {
 		for _, fe := range d.frontends {
-			rows = append(rows, maps.Clone(fe))
+			row := maps.Clone(fe)
+			row["CurrentConnected"] = map[bool]string{true: "Yes", false: "No"}[fe["Host"] == podHost(ordinal) || fe["Host"] == podIP(ordinal)]
+			rows = append(rows, row)
 		}
 		return rows, nil
 	}
@@ -219,6 +229,9 @@ type frontendWorld struct {
 	byIP     bool
 	starts   map[string]int
 	restarts int
+	// fails says which FEs exit after each start. If it is set, the StatefulSet
+	// controller replaces one Pod after another, and waits for each to be Ready.
+	fails func(pod *corev1.Pod) bool
 	// created counts the claims, so that each gets another UID.
 	created int
 }
@@ -243,7 +256,7 @@ func newFrontendWorld(t *testing.T, cluster client.Object, replicas, voters int3
 	claim := corev1.PersistentVolumeClaimSpec{AccessModes: []corev1.PersistentVolumeAccessMode{corev1.ReadWriteOnce},
 		Resources: corev1.VolumeResourceRequirements{Requests: corev1.ResourceList{corev1.ResourceStorage: apiresource.MustParse("10Gi")}}}
 	root := ptr.To(int64(0))
-	objects := []client.Object{cluster}
+	objects := []client.Object{cluster, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fe-conf", Namespace: "test"}, Data: map[string]string{"fe.conf": "enable_fqdn_mode = true\n"}}}
 	switch c := cluster.(type) {
 	case *dorisv1.DorisCluster:
 		fe := &dorisv1.FeSpec{}
@@ -252,16 +265,17 @@ func newFrontendWorld(t *testing.T, cluster client.Object, replicas, voters int3
 		fe.ContainerSecurityContext = &corev1.SecurityContext{RunAsUser: root, RunAsGroup: root}
 		fe.PersistentVolumes = []dorisv1.PersistentVolume{{Name: "fe-meta", MountPath: "/opt/apache-doris/fe/doris-meta", PersistentVolumeClaimSpec: claim}}
 		c.Spec.FeSpec = fe
-		objects = append(objects, &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "fe-conf", Namespace: "test"}, Data: map[string]string{"fe.conf": "enable_fqdn_mode = true\n"}})
 	case *dv1.DorisDisaggregatedCluster:
 		fe := &c.Spec.FeSpec
 		fe.Image = "apache/doris:fe-4.1.6"
+		fe.ConfigMaps = []dv1.ConfigMap{{Name: "fe-conf", MountPath: "/etc/doris"}}
 		fe.SecurityContext = &corev1.PodSecurityContext{RunAsUser: root, RunAsGroup: root}
 		fe.PersistentVolumes = []dv1.PersistentVolume{{MountPaths: []string{"/opt/apache-doris/fe/doris-meta"}, PersistentVolumeClaimSpec: claim}}
 		objects = append(objects, &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Name: c.GetMSServiceName(), Namespace: "test"},
 			Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "10.9.9.9"}}}}})
 	}
 	w.setFE(replicas, voters)
+	w.doris.route = w.route
 	w.api = fake.NewClientBuilder().WithScheme(conditionScheme(t)).WithObjects(objects...).
 		WithStatusSubresource(&dorisv1.DorisCluster{}, &dv1.DorisDisaggregatedCluster{}, &appsv1.StatefulSet{}, &corev1.Pod{}).Build()
 	w.reconciler = takeoverReconciler(w.api, w.recorder, cluster)
@@ -307,6 +321,26 @@ func (w *frontendWorld) setBackend(on bool) {
 		if on {
 			c.Spec.ComputeGroups = []dv1.ComputeGroup{{UniqueId: "cg1", CommonSpec: dv1.CommonSpec{Image: "apache/doris:be-4.1.6"}}}
 		}
+	}
+}
+
+// addOldBackend adds the StatefulSet of a BE that has not got its new image yet.
+func (w *frontendWorld) addOldBackend() {
+	w.t.Helper()
+	backend := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-be", Namespace: "test"}}
+	backend.Spec.Template.Spec.Containers = []corev1.Container{{Name: "be", Image: "apache/doris:be-4.1.5"}}
+	if _, ok := w.cluster.(*dv1.DorisDisaggregatedCluster); ok {
+		backend.Name, backend.Spec.Template.Spec.Containers[0].Name = "d-cg1", resource.DISAGGREGATED_BE_MAIN_CONTAINER_NAME
+	}
+	w.must(w.api.Create(context.Background(), backend))
+}
+
+func (w *frontendWorld) setImage(image string) {
+	switch c := w.cluster.(type) {
+	case *dorisv1.DorisCluster:
+		c.Spec.FeSpec.Image = image
+	case *dv1.DorisDisaggregatedCluster:
+		c.Spec.FeSpec.Image = image
 	}
 }
 
@@ -372,12 +406,24 @@ func (w *frontendWorld) settle() {
 	fmt.Fprint(hash, st.Spec.Template.String())
 	revision := fmt.Sprintf("r%x", hash.Sum32())
 	replicas, updated := *st.Spec.Replicas, int32(0)
+	native, next := st.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType, -1
+	for n := int(replicas) - 1; w.fails != nil && n >= 0; n-- {
+		var pod corev1.Pod
+		if w.api.Get(ctx, types.NamespacedName{Namespace: "test", Name: fmt.Sprintf("d-fe-%d", n)}, &pod) != nil {
+			break
+		} else if pod.Labels[appsv1.ControllerRevisionHashLabelKey] != revision {
+			next = n
+			break
+		} else if !sc.PodReadyForService(&pod) {
+			break
+		}
+	}
 	for n := range 9 {
 		var pod corev1.Pod
 		err := w.api.Get(ctx, types.NamespacedName{Namespace: "test", Name: fmt.Sprintf("d-fe-%d", n)}, &pod)
 		w.must(client.IgnoreNotFound(err))
 		outdated := pod.Labels[appsv1.ControllerRevisionHashLabelKey] != revision
-		if err == nil && (int32(n) >= replicas || outdated && st.Spec.UpdateStrategy.Type != appsv1.OnDeleteStatefulSetStrategyType) {
+		if err == nil && (int32(n) >= replicas || outdated && native && (w.fails == nil || n == next)) {
 			w.must(w.api.Delete(ctx, &pod))
 			err = apierrors.NewNotFound(corev1.Resource("pods"), pod.Name)
 		}
@@ -418,11 +464,17 @@ func (w *frontendWorld) ordinal(text string) int {
 	return n
 }
 
-// elect lets the FEs work if more than half of the voting ones have a Pod, and
-// reports whether they do.
+// elect lets the FEs work if more than half of the voting ones run, and reports
+// whether they do.
 func (w *frontendWorld) elect(replicas int32) bool {
 	w.t.Helper()
 	voters, running := 0, 0
+	var pods corev1.PodList
+	w.must(w.api.List(context.Background(), &pods, client.InNamespace("test")))
+	down := map[string]bool{}
+	for i := range pods.Items {
+		down[pods.Items[i].Name] = w.fails != nil && w.fails(&pods.Items[i])
+	}
 	w.doris.do(func() {
 		for _, fe := range w.doris.frontends {
 			if fe["Role"] == "OBSERVER" {
@@ -430,24 +482,34 @@ func (w *frontendWorld) elect(replicas int32) bool {
 			}
 			voters++
 			for n := range int(replicas) {
-				if fe["Host"] == podHost(n) || fe["Host"] == podIP(n) {
+				if (fe["Host"] == podHost(n) || fe["Host"] == podIP(n)) && !down[fmt.Sprintf("d-fe-%d", n)] {
 					running++
 				}
 			}
 		}
 		w.doris.noMajority = running*2 <= voters
 	})
-	works, ctx := running*2 > voters, context.Background()
-	var pods corev1.PodList
-	w.must(w.api.List(ctx, &pods, client.InNamespace("test")))
+	works := running*2 > voters
 	for _, pod := range pods.Items {
-		status := metav1.ConditionFalse
-		if works {
-			status = metav1.ConditionTrue
+		if len(pod.Status.Conditions) != 1 {
+			continue
 		}
-		if len(pod.Status.Conditions) == 1 && pod.Status.Conditions[0].Status != corev1.ConditionStatus(status) {
-			pod.Status.Conditions[0].Status = corev1.ConditionStatus(status)
-			w.must(w.api.Status().Update(ctx, &pod))
+		// An FE without a master does not open its port.
+		ready, state := works && !down[pod.Name], corev1.ContainerState{Running: &corev1.ContainerStateRunning{}}
+		if down[pod.Name] {
+			state = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
+		}
+		before := pod.Status.DeepCopy()
+		pod.Status.Conditions[0].Status = map[bool]corev1.ConditionStatus{true: corev1.ConditionTrue, false: corev1.ConditionFalse}[ready]
+		for i := range pod.Status.ContainerStatuses {
+			c := &pod.Status.ContainerStatuses[i]
+			c.Ready, c.Started, c.State = ready, ptr.To(ready), state
+			if down[pod.Name] {
+				c.RestartCount++
+			}
+		}
+		if !equality.Semantic.DeepEqual(before, &pod.Status) {
+			w.must(w.api.Status().Update(context.Background(), &pod))
 		}
 	}
 	return works
@@ -501,6 +563,7 @@ func (w *frontendWorld) start(st *appsv1.StatefulSet, ordinal int, revision stri
 		for _, fe := range w.doris.frontends {
 			if fe["Host"] == host {
 				fe["LastStartTime"] = fmt.Sprintf("2026-12-27 10:00:%02d", w.starts[name])
+				fe["QueryPort"] = strconv.Itoa(int(declaredPort(pod, "query-port")))
 			}
 		}
 	})

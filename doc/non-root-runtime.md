@@ -230,9 +230,8 @@ condition names it with the reason `PodWaiting`. The log of
 - Give the user access to the files. The check runs again by itself.
 - If you do not need the data, delete the PVCs of this Pod and then the Pod.
 - If an image that runs as root wrote the files and no Pod of the component starts,
-  delete the cluster and create it again with that image. The PVCs stay. Change to
-  the non-root image when all Pods are ready. The Operator then changes the owner of
-  the files.
+  set that image. Change to the non-root image when all Pods are ready. The Operator
+  then changes the owner of the files.
 
 In `VerifyOnly` mode, the Operator never changes the owner of files. If the PVCs of a
 new cluster hold files, declare `source` and `target` as well.
@@ -255,6 +254,7 @@ names each affected component by its field, such as `spec.beSpec` or
 | `Reconciled` | `False`, `RuntimeConfigPersistenceBlocked` | Runtime configuration persistence cannot be prepared as requested. |
 | `Reconciled` | `False`, `PVCDeleted` | A PVC was deleted while its Pod runs. The data on it are lost when the Pod stops. See [Replace the volume of a Pod](operation/persistent_volume.md#replace-the-volume-of-a-pod). |
 | `Reconciled` | `False`, `ScaleInBlocked` | The number of FEs or of BEs in a compute group cannot get smaller now. The other changes are applied. See [Remove FE Observers](operation/scale_up_down.md#remove-fe-observers) and [compute groups](operation/scale_up_down.md#if-the-count-does-not-change). |
+| `Reconciled` | `False`, `ComputeGroupRolloutBlocked` | The update of a compute group has stopped at a BE that does not come up. The other BEs keep running. See [Updates of a compute group](operation/upgrade_order.md#updates-of-a-compute-group-in-dorisdisaggregatedcluster). |
 | `Reconciled` | `False`, `WaitReplicas` | A new number of BEs in a compute group waits for the end of an earlier change, such as a rolling update. This is a normal step. |
 | `Reconciled` | `False`, `WaitFEAvailable` | A BE, CN or Broker in a `DorisCluster` is waiting for a ready address on the FE access Service. The Operator watches the FE endpoints and also retries the check. |
 | `Reconciled` | `False`, `WaitBackendUpgrade` | An FE image update waits for the backends to finish their update. |
@@ -270,7 +270,8 @@ waits, is blocked or fails does not stop the others. In a `DorisCluster`,
 such a component keeps its last component status and skips its own cleanup
 until it reconciles, and the components reconcile in the order FE, BE, CN,
 Broker. In a `DorisDisaggregatedCluster`, the cleanup of removed compute
-groups waits until every component reconciles. The Operator logs a blocked state and records a
+groups waits until every component reconciles. A compute group whose update has
+stopped does not hold it back. The Operator logs a blocked state and records a
 Warning event with the same reason when the state appears or changes, and
 again every 10 minutes while it lasts. It checks a blocked component again
 after a delay that doubles from 10 seconds to 5 minutes, at once when the CR,

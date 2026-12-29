@@ -263,6 +263,17 @@ func TestPreflightNamesWhyTheAPIServerForbidsARequest(t *testing.T) {
 	if err := api.Create(ctx, old); err != nil {
 		t.Fatal(err)
 	}
+	ran := probe("restricted")
+	ran.Name, ran.Labels = old.Name+"-0", labels
+	ran.OwnerReferences = []metav1.OwnerReference{*metav1.NewControllerRef(old, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}
+	ran.Spec.Containers[0].Name, ran.Spec.Containers[0].SecurityContext.RunAsNonRoot = "fe", ptr.To(true)
+	if err := api.Create(ctx, ran); err != nil {
+		t.Fatal(err)
+	}
+	ran.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "fe", Image: "example/fe", ImageID: old.Spec.Template.Spec.Containers[0].Image}}
+	if err := api.Status().Update(ctx, ran); err != nil {
+		t.Fatal(err)
+	}
 	results, _ = render(`apiVersion: doris.selectdb.com/v1
 kind: DorisCluster
 metadata: {name: demo, namespace: restricted}

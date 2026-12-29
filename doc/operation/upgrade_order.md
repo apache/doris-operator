@@ -13,14 +13,31 @@ workloads, so it also works after an operator restart.
 Before updating FE, the backend StatefulSet must contain the desired main
 container image and replica count, and its controller must have observed its
 current generation. Each expected Pod must be Running, Ready, not terminating,
-and use both the desired main container image and the StatefulSet's update
-revision. The comparison uses the StatefulSet generation, not the CR generation:
+and use the StatefulSet's update revision. The image of the Pod itself does not
+count, because an admission webhook can change it, for example to the address of a
+mirror. The comparison uses the StatefulSet generation, not the CR generation:
 a later FE-only patch does not require another BE rollout.
 
 Graceful compute-group rollouts must also finish their existing graceful action.
 OnDelete rollouts are checked using individual Pod revisions rather than
 `currentRevision == updateRevision`, which can remain false after an OnDelete
 rollout is complete. Groups intentionally scaled to zero do not require Pods.
+
+FE does not wait in these cases:
+
+- So many of the voting FEs cannot start that the others have no majority. The
+  backends cannot become Ready before FE does. For example, a wrong image keeps all
+  three FEs from starting. You correct it, and update the image of BE in the same
+  patch. The operator updates FE first, and then BE.
+- The StatefulSet of a backend does not exist yet. Its first Pods start with the
+  desired image.
+- A backend Pod fails after all Pods of its StatefulSet were Ready with the newest
+  settings, for example because its disk is full. A Pod that does not become Ready with
+  the new image holds FE back, and the event names it with the reason.
+
+The operator replaces the FEs that do not run all at once after a correction, because
+they can need each other for a majority. An FE that has run needs its metadata on a
+persistent volume for that.
 
 While FE waits, backend reconciliation and FE Service repair continue. The
 operator emits a Normal `WaitBackendUpgrade` event naming the blocking backend
@@ -58,7 +75,7 @@ with one updated Pod means two replacements are still pending.
 
 - `availableReplicas` counts running, ready Pods owned by the StatefulSet
   that are not terminating. `updatedReplicas` counts Pods on its target
-  revision and image, including replacements that are still starting.
+  revision, including replacements that are still starting.
   An omitted count is zero.
 - `cgAvailableCount` counts groups with at least one ready Pod.
   `cgFullAvailableCount` counts groups that reached Ready. An unfinished
@@ -87,6 +104,33 @@ not confirm the result and will retry. For changes outside the spec such
 as a ConfigMap edit, verify that the expected template reached the
 StatefulSet before relying on its rollout status. Such changes can leave
 the cluster generation unchanged.
+
+## Updates of a compute group in DorisDisaggregatedCluster
+
+The operator replaces the BEs of a compute group one after another. It begins with those
+that do not serve, and goes on with the highest number. A BE that serves gets up to
+`grace_shutdown_wait_seconds` to finish its queries and loads. The operator replaces the
+next one when FE reports the new BE alive, and the new Pod has been Ready for 30 seconds. If its
+container has exited before, the Pod has to be Ready for 2 minutes.
+
+If a new BE does not come up, the update stops, and the other BEs keep running. The
+`Reconciled` condition then has the reason `ComputeGroupRolloutBlocked`. For example, you
+set an image that does not exist for a group of three BEs:
+
+```text
+spec.computeGroups[cg1]: test-disaggregated-cluster-cg1-2 does not come up: container compute is waiting (ImagePullBackOff). The rollout goes on when it does, or when you correct the compute group or its ConfigMaps. The other nodes keep running until then
+```
+
+Correct the setting or undo the change. The operator then replaces this BE again and goes
+on with the others. You do not have to delete a Pod.
+
+The update also stops in these cases:
+
+- The container of a new BE exits more than twice, or its Pod is not Ready after 400 seconds.
+- Kubernetes cannot create the new Pod, for example because of a quota.
+- FE does not report the new BE alive within 400 seconds, or the operator cannot ask FE.
+
+A change of `replicas` waits until the update is complete.
 
 ## Master-aware FE updates in DorisDisaggregatedCluster
 

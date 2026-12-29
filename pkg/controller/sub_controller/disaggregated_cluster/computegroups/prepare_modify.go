@@ -94,7 +94,7 @@ func (dcgs *DisaggregatedComputeGroupsController) findComputeGroupId(ctx context
 
 // holdForGracefulAction keeps the count of est in st while a graceful action owns
 // the pod lifecycle.
-func holdForGracefulAction(st, est *appv1.StatefulSet) error {
+func (dcgs *DisaggregatedComputeGroupsController) holdForGracefulAction(ctx context.Context, st, est *appv1.StatefulSet) error {
 	if *st.Spec.Replicas == *est.Spec.Replicas {
 		return nil
 	}
@@ -106,7 +106,11 @@ func holdForGracefulAction(st, est *appv1.StatefulSet) error {
 	if action.Type == dv1.GracefulActionScaleDown {
 		problem = "its last scale-in goes first"
 	}
-	return sc.HoldScaleIn(est, st, problem, condition.Wait(condition.ReasonWaitReplicas, errors.New(cmp.Or(action.LastMessage, string(action.Phase)))))
+	cause := dcgs.stoppedRollout(ctx, est)
+	if cause == nil {
+		cause = condition.Wait(condition.ReasonWaitReplicas, errors.New(cmp.Or(action.LastMessage, string(action.Phase))))
+	}
+	return sc.HoldScaleIn(est, st, problem, cause)
 }
 
 // waitForRemoval returns a ScaleInHeld error while FE still lists a backend of

@@ -18,10 +18,14 @@
 package sub_controller
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
+	"strconv"
+	"strings"
 	"time"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -33,6 +37,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -62,8 +67,10 @@ type backendUpgradeTarget struct {
 // Creation and reconciles without an FE image change retain their existing
 // behavior. No remembered generation or previous patch is needed: both combined
 // and separate BE/FE patches are checked against the current desired backends.
+// Read from the API server, because the caches of StatefulSets and Pods can differ.
 func CheckFrontendUpgrade(ctx context.Context, reader client.Reader, obj client.Object) error {
 	var feName, feImage, feContainer string
+	var voters int32
 	var targets []backendUpgradeTarget
 	switch cluster := obj.(type) {
 	case *dorisv1.DorisCluster:
@@ -72,6 +79,7 @@ func CheckFrontendUpgrade(ctx context.Context, reader client.Reader, obj client.
 		}
 		feName = dorisv1.GenerateComponentStatefulSetName(cluster, dorisv1.Component_FE)
 		feImage, feContainer = cluster.Spec.FeSpec.Image, string(dorisv1.Component_FE)
+		voters = cluster.GetElectionNumber()
 		if cluster.Spec.BeSpec != nil {
 			targets = append(targets, backendUpgradeTarget{
 				name:      dorisv1.GenerateComponentStatefulSetName(cluster, dorisv1.Component_BE),
@@ -81,6 +89,7 @@ func CheckFrontendUpgrade(ctx context.Context, reader client.Reader, obj client.
 		}
 	case *dv1.DorisDisaggregatedCluster:
 		feName, feImage, feContainer = cluster.GetFEStatefulsetName(), cluster.Spec.FeSpec.Image, resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME
+		voters = cluster.GetElectionNumber()
 		for i := range cluster.Spec.ComputeGroups {
 			cg := &cluster.Spec.ComputeGroups[i]
 			targets = append(targets, backendUpgradeTarget{
@@ -102,12 +111,59 @@ func CheckFrontendUpgrade(ctx context.Context, reader client.Reader, obj client.
 	if runtimeuser.MatchesRequestedImage(&fe, mainContainerImage(fe.Spec.Template.Spec.Containers, feContainer), feImage) {
 		return nil
 	}
+	if lost, err := majorityLost(ctx, reader, &fe, voters); err != nil {
+		return err
+	} else if lost {
+		return nil // BE cannot become Ready before FE does.
+	}
 	for _, target := range targets {
 		if err := checkBackendUpgrade(ctx, reader, obj.GetNamespace(), target); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// majorityLost reports that too many of the voting FEs cannot start for the others to
+// elect a master.
+func majorityLost(ctx context.Context, reader client.Reader, fe *appsv1.StatefulSet, voters int32) (bool, error) {
+	pods, err := podsOf(ctx, reader, fe)
+	if err != nil {
+		return false, err
+	}
+	replicas := ptr.Deref(fe.Spec.Replicas, 1)
+	voters = min(voters, replicas)
+	absent, lost := voters, int32(0)
+	for i := range pods {
+		if ordinal, ok := podOrdinal(pods[i].Name); ok && ordinal < voters {
+			absent--
+			if runtimeuser.StuckPodReason(&pods[i]) != "" {
+				lost++
+			}
+		}
+	}
+	// Kubernetes updates the status after it has tried to create the absent Pods. It
+	// could not create those that the status does not count either.
+	lost += min(absent, replicas-fe.Status.Replicas)
+	return voters-lost <= voters/2, nil
+}
+
+func podOrdinal(name string) (int32, bool) {
+	ordinal, err := strconv.ParseInt(name[strings.LastIndex(name, "-")+1:], 10, 32)
+	return int32(ordinal), err == nil
+}
+
+// podsOf returns the Pods that a StatefulSet controls.
+func podsOf(ctx context.Context, reader client.Reader, sts *appsv1.StatefulSet) ([]corev1.Pod, error) {
+	selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
+	if err != nil {
+		return nil, err
+	}
+	var pods corev1.PodList
+	if err := reader.List(ctx, &pods, client.InNamespace(sts.Namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(pods.Items, func(pod corev1.Pod) bool { return !metav1.IsControlledBy(&pod, sts) }), nil
 }
 
 func checkBackendUpgrade(ctx context.Context, reader client.Reader, namespace string, target backendUpgradeTarget) error {
@@ -117,7 +173,7 @@ func checkBackendUpgrade(ctx context.Context, reader client.Reader, namespace st
 	var sts appsv1.StatefulSet
 	if err := reader.Get(ctx, types.NamespacedName{Namespace: namespace, Name: target.name}, &sts); err != nil {
 		if apierrors.IsNotFound(err) {
-			return wait("StatefulSet does not exist")
+			return nil // Its first Pods start with the desired image.
 		}
 		return err
 	}
@@ -141,22 +197,26 @@ func checkBackendUpgrade(ctx context.Context, reader client.Reader, namespace st
 			return wait("graceful action cannot be decoded")
 		}
 		if action.Phase != dv1.GracefulPhaseDone {
-			return wait("graceful action is " + string(action.Phase))
+			if action.CurrentPod == "" {
+				return wait("its rolling update has not finished")
+			}
+			return wait("Pod " + action.CurrentPod + " is being replaced")
 		}
 	}
 	if sts.Spec.Selector == nil {
 		return wait("StatefulSet selector is missing")
 	}
-	selector, err := metav1.LabelSelectorAsSelector(sts.Spec.Selector)
+	pods, err := podsOf(ctx, reader, &sts)
 	if err != nil {
 		return err
 	}
-	var pods corev1.PodList
-	if err := reader.List(ctx, &pods, client.InNamespace(namespace), client.MatchingLabelsSelector{Selector: selector}); err != nil {
-		return err
+	// Kubernetes makes the revisions equal when every Pod was Ready on the newest one.
+	// A Pod that fails after that does not hold FE back.
+	if revision := sts.Status.UpdateRevision; revision != "" && sts.Status.CurrentRevision == revision &&
+		!slices.ContainsFunc(pods, func(pod corev1.Pod) bool { return pod.Labels[appsv1.StatefulSetRevisionLabel] != revision }) {
+		return nil
 	}
-	rollout := observePods(&sts, pods.Items, target.container, image, replicas)
-	if rollout.Pending != "" {
+	if rollout := observePods(&sts, pods, replicas); rollout.Pending != "" {
 		return wait(rollout.Pending)
 	}
 	return nil
@@ -172,18 +232,19 @@ type PodRollout struct {
 
 // Both the FE upgrade gate and DDC status use the actual controlled Pods.
 // OnDelete can leave currentRevision behind even after every Pod has changed.
-func observePods(sts *appsv1.StatefulSet, pods []corev1.Pod, container, image string, replicas int32) PodRollout {
+func observePods(sts *appsv1.StatefulSet, pods []corev1.Pod, replicas int32) PodRollout {
 	var result PodRollout
 	var count int32
+	var outdated, notReady string
 	for i := range pods {
 		pod := &pods[i]
 		if !metav1.IsControlledBy(pod, sts) {
 			continue
 		}
 		count++
+		// Only the revision counts, because admission can change the image of a Pod.
 		updated := pod.DeletionTimestamp.IsZero() && sts.Status.UpdateRevision != "" &&
-			pod.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision &&
-			image != "" && mainContainerImage(pod.Spec.Containers, container) == image
+			pod.Labels[appsv1.StatefulSetRevisionLabel] == sts.Status.UpdateRevision
 		if updated {
 			result.Updated++
 		}
@@ -191,15 +252,15 @@ func observePods(sts *appsv1.StatefulSet, pods []corev1.Pod, container, image st
 		if ready {
 			result.Ready = append(result.Ready, pod)
 		}
-		if result.Pending == "" {
-			switch {
-			case !updated:
-				result.Pending = "Pod " + pod.Name + " has not reached the desired image and revision"
-			case !ready:
-				result.Pending = "Pod " + pod.Name + " is not Ready"
-			}
+		switch {
+		case !updated && outdated == "":
+			outdated = "Pod " + pod.Name + " has not reached the desired revision"
+		case updated && !ready && notReady == "":
+			notReady = "Pod " + pod.Name + " " + cmp.Or(runtimeuser.StuckPodReason(pod), "is not Ready")
 		}
 	}
+	// The outdated Pods wait until the updated ones are Ready.
+	result.Pending = cmp.Or(notReady, outdated)
 	if count != replicas {
 		result.Pending = fmt.Sprintf("expected %d Pods, found %d", replicas, count)
 	}

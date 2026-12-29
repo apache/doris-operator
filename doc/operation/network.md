@@ -240,6 +240,20 @@ doriscluster-sample-be-internal   ClusterIP   None             <none>        905
 doriscluster-sample-be-service    NodePort    10.152.183.24    <none>        9060:31005/TCP,8040:31006/TCP,9050:31007/TCP,8060:31008/TCP   2d
 ```
 
+### Change the query port
+
+MySQL clients connect to the `query_port` of FE. To change it from 9030 to 9130, set
+`query_port = 9130` in the `fe.conf` of the ConfigMap. If you have chosen the node port, also
+change the `targetPort` of its entry in `servicePorts` (`portMaps` in a
+`DorisDisaggregatedCluster`) to 9130. A `DorisCluster` applies the change at once if
+[`enableRestartWhenConfigChange`](runtime_config_persistence.md#roll-out-changes-to-startup-configuration)
+is set.
+
+The Service then has the port 9130 and no longer 9030, so switch the clients at the same
+time. The FEs restart one after another. Until the last one has, the Service sends a
+connection to the port that the FE behind it has, 9030 or 9130. As in every update of FE,
+connections can fail while the master FE restarts.
+
 ## Doris data exchange
 
 ### Stream Load

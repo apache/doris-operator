@@ -350,24 +350,24 @@ func TestFEProcess(t *testing.T) {
 	for name, tc := range map[string]struct {
 		phase  corev1.PodPhase
 		status corev1.ContainerStatus
-		want   feProcess
+		want   sc.FEProcess
 	}{
-		"no process yet":           {corev1.PodPending, corev1.ContainerStatus{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}, feNew},
-		"after a node restart":     {corev1.PodPending, corev1.ContainerStatus{State: waiting, LastTerminationState: exit(now, now+9)}, feDown},
-		"in backoff":               {corev1.PodRunning, corev1.ContainerStatus{State: waiting, RestartCount: 4}, feDown},
-		"fails again":              {corev1.PodRunning, corev1.ContainerStatus{State: exit(now, now+30), RestartCount: 1}, feDown},
-		"cannot be started":        {corev1.PodRunning, corev1.ContainerStatus{State: exit(0, now), RestartCount: 1}, feDown},
-		"first exit":               {corev1.PodRunning, corev1.ContainerStatus{State: exit(now, now+30)}, feStarting},
-		"exit after a long run":    {corev1.PodRunning, corev1.ContainerStatus{State: exit(now, now+3600), RestartCount: 4}, feStarting},
-		"port not open":            {corev1.PodRunning, corev1.ContainerStatus{State: running, RestartCount: 4, Started: ptr.To(false)}, feStarting},
-		"port open":                {corev1.PodRunning, corev1.ContainerStatus{State: running, RestartCount: 4, Started: ptr.To(true)}, feUp},
-		"container never reported": {corev1.PodPending, corev1.ContainerStatus{}, feNew},
-		"evicted":                  {corev1.PodFailed, corev1.ContainerStatus{}, feDown},
+		"no process yet":           {corev1.PodPending, corev1.ContainerStatus{State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "PodInitializing"}}}, sc.FENew},
+		"after a node restart":     {corev1.PodPending, corev1.ContainerStatus{State: waiting, LastTerminationState: exit(now, now+9)}, sc.FEDown},
+		"in backoff":               {corev1.PodRunning, corev1.ContainerStatus{State: waiting, RestartCount: 4}, sc.FEDown},
+		"fails again":              {corev1.PodRunning, corev1.ContainerStatus{State: exit(now, now+30), RestartCount: 1}, sc.FEDown},
+		"cannot be started":        {corev1.PodRunning, corev1.ContainerStatus{State: exit(0, now), RestartCount: 1}, sc.FEDown},
+		"first exit":               {corev1.PodRunning, corev1.ContainerStatus{State: exit(now, now+30)}, sc.FEStarting},
+		"exit after a long run":    {corev1.PodRunning, corev1.ContainerStatus{State: exit(now, now+3600), RestartCount: 4}, sc.FEStarting},
+		"port not open":            {corev1.PodRunning, corev1.ContainerStatus{State: running, RestartCount: 4, Started: ptr.To(false)}, sc.FEStarting},
+		"port open":                {corev1.PodRunning, corev1.ContainerStatus{State: running, RestartCount: 4, Started: ptr.To(true)}, sc.FEUp},
+		"container never reported": {corev1.PodPending, corev1.ContainerStatus{}, sc.FENew},
+		"evicted":                  {corev1.PodFailed, corev1.ContainerStatus{}, sc.FEDown},
 	} {
 		tc.status.Name = "fe"
 		sidecar := corev1.ContainerStatus{Name: "sidecar", State: waiting, RestartCount: 9}
 		pod := &corev1.Pod{Status: corev1.PodStatus{Phase: tc.phase, ContainerStatuses: []corev1.ContainerStatus{sidecar, tc.status}}}
-		if got := processOf(pod); got != tc.want {
+		if got := sc.FEProcessOf(pod); got != tc.want {
 			t.Errorf("%s: %d, want %d", name, got, tc.want)
 		}
 	}
@@ -659,7 +659,7 @@ func TestSamplesPersistTheMetadata(t *testing.T) {
 			found = true
 			ddc, dfc := &v1.DorisDisaggregatedCluster{}, &DisaggregatedFEController{}
 			ddc.Spec.FeSpec = sample.Spec.FeSpec
-			if !persistentMetadata(dfc.NewStatefulset(ddc, nil), dfc.GetFEMetaPath(nil)) {
+			if !sc.PersistentMetadata(dfc.NewStatefulset(ddc, nil), dfc.GetFEMetaPath(nil)) {
 				t.Errorf("%s has no volume for the FE metadata", filepath.Base(file))
 			}
 		}

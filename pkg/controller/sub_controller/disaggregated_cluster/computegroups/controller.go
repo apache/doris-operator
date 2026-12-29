@@ -371,7 +371,7 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	handOver := handsOver(cluster, cg)
 	if handOver && hasGracefulAction(&est) {
 		// Finish an existing graceful action before starting SQL decommission.
-		held = holdForGracefulAction(st, &est)
+		held = dcgs.holdForGracefulAction(ctx, st, &est)
 	} else if pending, err := dcgs.reconcileDecommissionScaleDown(ctx, st, &est, cluster, cg); sc.IsScaleInHeld(err) {
 		held = err
 	} else if condition.Transient(err) {
@@ -428,6 +428,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 	}); err != nil {
 		klog.Errorf("disaggregatedComputeGroupsController reconcileStatefulset apply statefulset namespace=%s name=%s failed, err=%s", st.Namespace, st.Name, err.Error())
 		return &sc.Event{Type: sc.EventWarning, Reason: sc.CGApplyResourceFailed, Message: err.Error()}, err
+	}
+	if held == nil {
+		held = dcgs.stoppedRollout(ctx, st)
 	}
 	return nil, held
 }

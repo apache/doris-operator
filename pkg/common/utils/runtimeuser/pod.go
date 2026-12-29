@@ -271,14 +271,15 @@ func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder
 		if configured.RunAsUser != nil && configured.RunAsGroup != nil {
 			targetOrigin = "container and Pod security context"
 		}
-		probeContainer := *main
-		if sameLegacyIdentity && request.source == nil && (oldConfig.RunAsUser == nil || oldConfig.RunAsGroup == nil) {
-			probeContainer.Image, err = previousImage(ctx, c, &old, *previous)
+		images := []string{main.Image}
+		if sameLegacyIdentity && request.source == nil && (oldConfig.RunAsUser == nil || oldConfig.RunAsGroup == nil) && pullableImage(previous.Image) == "" {
+			// The tag can have moved since the Pods started.
+			images, _, err = runningImages(ctx, c, &old, *previous, true)
 			if err != nil {
 				return fmt.Errorf("existing runtime identity for %s: %w", previous.Image, err)
 			}
 		}
-		target, err = resolve(ctx, c, owner, p, probeContainer)
+		target, err = resolveImages(ctx, c, owner, p, *main, images)
 		if err != nil {
 			if rejectedByAPI(err) {
 				err = fmt.Errorf("%w; declare runAsUser and runAsGroup to skip the image identity probe, or set Pod-level runAsNonRoot: true for a non-root image", err)
@@ -315,19 +316,20 @@ func prepare(ctx context.Context, c client.Client, recorder record.EventRecorder
 			source = &target.identity
 			sourceOrigin = "unchanged image and identity"
 		default:
-			sourceContainer := *previous
-			sourceContainer.Image, err = previousImage(ctx, c, &old, *previous)
+			images, ran, err := runningImages(ctx, c, &old, *previous, false)
 			if err != nil {
-				return fmt.Errorf("source runtime identity for %s: %w; use VerifyOnly with a confirmed source when the old image cannot be identified", previous.Image, err)
-			}
-			resolved, err := resolve(ctx, c, owner, &old.Spec.Template.Spec, sourceContainer)
-			if err != nil && probeStuck(err) {
-				return fmt.Errorf("source runtime identity for %s: %w; use VerifyOnly with a confirmed source when the old image cannot be identified", previous.Image, err)
-			} else if err != nil {
 				return fmt.Errorf("source runtime identity for %s: %w", previous.Image, err)
 			}
-			source = &resolved.identity
-			sourceOrigin = "existing image digest probe"
+			resolved, err := resolveImages(ctx, c, owner, &old.Spec.Template.Spec, *previous, images)
+			if err != nil && !probeStuck(err) {
+				return fmt.Errorf("source runtime identity for %s: %w", previous.Image, err)
+			} else if err != nil && ran {
+				return fmt.Errorf("source runtime identity for %s: %w; use VerifyOnly with a confirmed source when the old image cannot be identified", previous.Image, err)
+			}
+			if err == nil { // Otherwise no Pod could run this image, so it has written no files.
+				source = &resolved.identity
+				sourceOrigin = "existing image digest probe"
+			}
 		}
 	}
 	if observer, ok := c.(IdentityObserver); ok {

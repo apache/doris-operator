@@ -100,6 +100,9 @@ const (
 	ReasonWaitFERollout = "WaitFERollout"
 	// ReasonFERolloutBlocked requires operator intervention before replacing another FE.
 	ReasonFERolloutBlocked = "FERolloutBlocked"
+	// ReasonComputeGroupRolloutBlocked means that a node that the rolling update of
+	// a compute group has replaced does not stay up, so that the other nodes wait.
+	ReasonComputeGroupRolloutBlocked = "ComputeGroupRolloutBlocked"
 	// ReasonFQDNModeRequired means that the configuration of a component
 	// would make its nodes identify themselves by Pod IP (IP mode) in a
 	// cluster that must run in FQDN mode.

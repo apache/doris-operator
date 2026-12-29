@@ -134,8 +134,11 @@ func TestFrontendUpgradeWaitRepairsServices(t *testing.T) {
 		FeSpec: &v1.FeSpec{BaseSpec: v1.BaseSpec{Image: "fe:new", Replicas: resource.GetInt32Pointer(1)}},
 		BeSpec: &v1.BeSpec{BaseSpec: v1.BaseSpec{Image: "be:new", Replicas: resource.GetInt32Pointer(1)}},
 	}}
-	fe := &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "default"}, Spec: appv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Image: "fe:old"}}}}}}
-	fc, c := newFeController(t, fe)
+	old := func(component string) *appv1.StatefulSet {
+		return &appv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-" + component, Namespace: "default"}, Spec: appv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: component, Image: component + ":old"}}}}}, Status: appv1.StatefulSetStatus{Replicas: 1}}
+	}
+	fe := old("fe")
+	fc, c := newFeController(t, fe, old("be"))
 	if err := fc.Sync(context.Background(), cluster, nil); !sc.IsBackendUpgradePending(err) {
 		t.Fatalf("expected backend wait, got %v", err)
 	}

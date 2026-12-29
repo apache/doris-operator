@@ -271,12 +271,12 @@ func TestComputeGroupRolloutStatus(t *testing.T) {
 		{"still starting", 3, 2, dv1.Reconciling},
 		{"terminating", 2, 2, dv1.Reconciling},
 		{"wrong owner", 2, 2, dv1.Reconciling},
-		{"old image", 2, 3, dv1.Reconciling},
 		{"stale generation", 0, 3, dv1.Reconciling},
 		{"stale write marker", 0, 3, dv1.Reconciling},
 		{"graceful", 3, 3, dv1.GracefulRolling},
 		{"decommission", 3, 3, dv1.Decommissioning},
 		{"complete", 3, 3, dv1.Ready},
+		{"admission has rewritten an image", 3, 3, dv1.Ready},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ddc := newTestDDC()
@@ -323,8 +323,8 @@ func TestComputeGroupRolloutStatus(t *testing.T) {
 						pod.Finalizers = []string{"test"}
 					case "wrong owner":
 						pod.OwnerReferences[0].UID = "another"
-					case "old image":
-						pod.Spec.Containers[0].Image = "be:old"
+					case "admission has rewritten an image":
+						pod.Spec.Containers[0].Image = "mirror.example/be:new"
 					}
 				}
 				objects = append(objects, pod)

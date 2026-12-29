@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	v1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -123,23 +122,6 @@ func (dfc *DisaggregatedFEController) readFrontends(ctx context.Context, ddc *v1
 	}
 	defer db.Close()
 	return db.ShowFrontends()
-}
-
-// persistentMetadata reports whether the metadata of an FE outlives its Pod. The
-// volume can also hold a parent of metaPath.
-func persistentMetadata(sts *appsv1.StatefulSet, metaPath string) bool {
-	claims := resource.ClaimNames(sts.Spec.VolumeClaimTemplates)
-	for _, c := range sts.Spec.Template.Spec.Containers {
-		if c.Name != resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME {
-			continue
-		}
-		for _, m := range c.VolumeMounts {
-			if !m.ReadOnly && slices.Contains(claims, m.Name) && resource.InsideAny(metaPath, []string{m.MountPath}) {
-				return true
-			}
-		}
-	}
-	return false
 }
 
 // Re-read the real Pods for every decision. A matching label alone does
@@ -253,7 +235,7 @@ func (dfc *DisaggregatedFEController) reconcileRollout(ctx context.Context, ddc 
 		return err
 	}
 	metaPath := dfc.GetFEMetaPath(config)
-	persistent := persistentMetadata(sts, metaPath)
+	persistent := sc.PersistentMetadata(sts, metaPath)
 	// An FE that a scale-in removes does not have to start again.
 	staying := pods[:min(len(pods), int(*desired.Spec.Replicas))]
 	if p := brokenFE(staying, rev, persistent); p != nil {
@@ -369,44 +351,6 @@ func (dfc *DisaggregatedFEController) removePod(ctx context.Context, ddc *v1.Dor
 	return waitFE("waiting for replacement of %s", pod.Name)
 }
 
-type feProcess int
-
-const (
-	feNew      feProcess = iota // it has not run in this Pod, so there is no metadata yet without a volume
-	feDown                      // it does not run
-	feStarting                  // it runs, but its port has never opened
-	feUp                        // it can vote, even if it is not Ready
-)
-
-// backoffReset is how long a container has to run until kubelet starts it again
-// without a delay.
-const backoffReset = 10 * time.Minute
-
-// processOf tells the state of the FE process of a Pod. One that exits for the first
-// time or after a long run is starting, because kubelet starts it again at once. A
-// master exits like this when it loses the majority.
-func processOf(pod *corev1.Pod) feProcess {
-	for _, c := range pod.Status.ContainerStatuses {
-		if c.Name != resource.DISAGGREGATED_FE_MAIN_CONTAINER_NAME {
-			continue
-		}
-		exit := c.State.Terminated
-		switch {
-		case c.State.Running != nil && ptr.Deref(c.Started, true):
-			return feUp
-		case c.State.Running != nil,
-			exit != nil && (c.RestartCount == 0 || exit.StartedAt.Unix() > 0 && exit.FinishedAt.Sub(exit.StartedAt.Time) > backoffReset):
-			return feStarting
-		case exit != nil, c.RestartCount != 0, c.LastTerminationState.Terminated != nil:
-			return feDown
-		}
-	}
-	if pod.Status.Phase == corev1.PodPending {
-		return feNew
-	}
-	return feDown
-}
-
 func outdatedFE(pod *corev1.Pod, revision string) bool {
 	return pod.Labels[appsv1.ControllerRevisionHashLabelKey] != revision
 }
@@ -434,11 +378,11 @@ func brokenFE(pods []*corev1.Pod, revision string, persistent bool) *corev1.Pod 
 		if sc.PodReadyForService(p) {
 			continue
 		}
-		process := processOf(p)
+		process := sc.FEProcessOf(p)
 		switch {
-		case process == feStarting || !outdatedFE(p, revision):
+		case process == sc.FEStarting || !outdatedFE(p, revision):
 			starting = true
-		case process == feNew || process == feDown && persistent:
+		case process == sc.FENew || process == sc.FEDown && persistent:
 			return p
 		case running == nil:
 			running = p

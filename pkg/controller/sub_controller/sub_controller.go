@@ -250,8 +250,7 @@ func (d *SubDefaultController) CheckSecretExist(ctx context.Context, dcr *dorisv
 // FindSecretTLSConfig reads TLS configuration from FE config map and returns
 // the TLS config and secret name for establishing TLS-enabled MySQL connections.
 func (d *SubDefaultController) FindSecretTLSConfig(feConfMap map[string]interface{}, dcr *dorisv1.DorisCluster) (*mysql.TLSConfig, string) {
-	enableTLS := resource.GetString(feConfMap, resource.ENABLE_TLS_KEY)
-	if enableTLS == "" {
+	if !resource.TLSEnabled(feConfMap) {
 		return nil, ""
 	}
 

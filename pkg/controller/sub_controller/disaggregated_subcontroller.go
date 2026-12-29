@@ -373,7 +373,7 @@ func (d *DisaggregatedSubDefaultController) ObserveRollout(ddc *v1.DorisDisaggre
 		return PodRollout{}, err
 	}
 	image := mainContainerImage(sts.Spec.Template.Spec.Containers, container)
-	result := observePods(sts, pods.Items, container, image, replicas)
+	result := observePods(sts, pods.Items, replicas)
 	marker := strings.ToLower(fmt.Sprintf(v1.UpdateStatefulsetName, sts.Name))
 	_, written := ddc.Annotations[marker]
 	if (written && sts.Annotations[v1.UpdateStatefulsetGeneration] != strconv.FormatInt(ddc.Generation, 10)) ||
@@ -770,8 +770,7 @@ func (d *DisaggregatedSubDefaultController) GetFEMetaPath(confMap map[string]int
 }
 
 func (d *DisaggregatedSubDefaultController) FindSecretTLSConfig(feConfMap map[string]interface{}, ddc *v1.DorisDisaggregatedCluster) (*mysql.TLSConfig, string /*secret name*/) {
-	enableTLS := resource.GetString(feConfMap, resource.ENABLE_TLS_KEY)
-	if enableTLS == "" {
+	if !resource.TLSEnabled(feConfMap) {
 		return nil, ""
 	}
 

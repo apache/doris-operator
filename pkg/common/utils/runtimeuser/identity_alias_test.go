@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"testing"
 
@@ -66,23 +67,25 @@ func liveComponent(t *testing.T, replicas int) (*appsv1.StatefulSet, client.Clie
 // second registry that serves the same image, or a local name from an image
 // import. The old image is identified by digest, and a local import name is
 // not used for a probe.
-func TestPreviousImageUsesTheTemplateRepository(t *testing.T) {
+func TestRunningImagesUseTheTemplateRepository(t *testing.T) {
 	digest := "sha256:" + strings.Repeat("b", 64)
+	expect := func(t *testing.T, c client.Client, st *appsv1.StatefulSet, want string) {
+		t.Helper()
+		images, ran, err := runningImages(context.Background(), c, st, st.Spec.Template.Spec.Containers[0], false)
+		if err != nil || !ran || !slices.Equal(images, []string{want}) {
+			t.Fatalf("images %v, ran %t, %v; want %s", images, ran, err, want)
+		}
+	}
 	t.Run("aliases of one digest", func(t *testing.T) {
 		st, c, pods := liveComponent(t, 2)
 		reportImage(t, c, pods[0], "be", "docker-pullable://registry.example/doris/be@"+digest)
 		reportImage(t, c, pods[1], "be", "docker-pullable://alias.example:5000/doris/be@"+digest)
-		image, err := previousImage(context.Background(), c, st, st.Spec.Template.Spec.Containers[0])
-		if err != nil || image != "registry.example/doris/be@"+digest {
-			t.Fatalf("previousImage = %q, %v; want the template repository with the shared digest", image, err)
-		}
+		expect(t, c, st, "registry.example/doris/be@"+digest)
 	})
 	t.Run("local import name", func(t *testing.T) {
 		st, c, pods := liveComponent(t, 1)
 		reportImage(t, c, pods[0], "be", "docker.io/library/import-2026-12-08@"+digest)
-		if image, err := previousImage(context.Background(), c, st, st.Spec.Template.Spec.Containers[0]); err == nil {
-			t.Fatalf("previousImage = %q; a local import name refers to no registry", image)
-		}
+		expect(t, c, st, "registry.example/doris/be:old")
 	})
 }
 

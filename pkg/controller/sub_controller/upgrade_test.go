@@ -52,8 +52,8 @@ func upgradeFixture(kind string) (client.Object, *appsv1.StatefulSet, *appsv1.St
 				ComputeGroups: []dv1.ComputeGroup{{UniqueId: "be", CommonSpec: dv1.CommonSpec{Image: "be:new", Replicas: ptr.To(int32(1))}}},
 			}}
 	}
-	fe := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "test"}, Spec: appsv1.StatefulSetSpec{Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Image: "fe:old"}}}}}}
-	be := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: "test", UID: "backend", Generation: 2}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "backend"}}, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: container, Image: "be:new"}}}}}, Status: appsv1.StatefulSetStatus{ObservedGeneration: 2, UpdateRevision: "new", CurrentRevision: "new"}}
+	fe := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-fe", Namespace: "test", UID: "frontend"}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "frontend"}}, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "fe", Image: "fe:old"}}}}}, Status: appsv1.StatefulSetStatus{Replicas: 1}}
+	be := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: "test", UID: "backend", Generation: 2}, Spec: appsv1.StatefulSetSpec{Replicas: ptr.To(int32(1)), Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "backend"}}, Template: corev1.PodTemplateSpec{Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: container, Image: "be:new"}}}}}, Status: appsv1.StatefulSetStatus{ObservedGeneration: 2, UpdateRevision: "new", CurrentRevision: "old"}}
 	pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "test-be-0", Namespace: "test", UID: "pod", Labels: map[string]string{"app": "backend", appsv1.StatefulSetRevisionLabel: "new"}, OwnerReferences: []metav1.OwnerReference{{APIVersion: "apps/v1", Kind: "StatefulSet", Name: be.Name, UID: be.UID, Controller: ptr.To(true)}}}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: container, Image: "be:new"}}}, Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}}
 	return cluster, fe, be, pod
 }
@@ -69,6 +69,9 @@ func upgradeReader(t *testing.T, objects ...client.Object) client.Client {
 	}
 	return fake.NewClientBuilder().WithScheme(scheme).WithObjects(objects...).Build()
 }
+
+// Kubernetes makes the revisions equal when all Pods were Ready on the newest one.
+func finishRollout(be *appsv1.StatefulSet) { be.Status.CurrentRevision = be.Status.UpdateRevision }
 
 func TestFrontendUpgradeSafety(t *testing.T) {
 	tests := []struct {
@@ -86,9 +89,23 @@ func TestFrontendUpgradeSafety(t *testing.T) {
 			p.Spec.Containers[0].Image = "be:old"
 		}, false},
 		{"StatefulSet controller has not observed new spec", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { be.Status.ObservedGeneration = 1 }, false},
-		{"old Pod image", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { p.Spec.Containers[0].Image = "be:old" }, false},
+		{"admission has rewritten the Pod image", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { p.Spec.Containers[0].Image = "mirror.example/be:new" }, true},
 		{"old Pod revision", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { p.Labels[appsv1.StatefulSetRevisionLabel] = "old" }, false},
-		{"revision not assigned", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { be.Status.UpdateRevision = "" }, false},
+		{"old Pod revision after a rollout", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
+			finishRollout(be)
+			p.Labels[appsv1.StatefulSetRevisionLabel] = "old"
+		}, false},
+		{"Pod that fails after the rollout", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
+			finishRollout(be)
+			p.Status.Conditions[0].Status = corev1.ConditionFalse
+		}, true},
+		{"Pod that is missing after the rollout", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
+			finishRollout(be)
+			p.OwnerReferences[0].UID = "another"
+		}, true},
+		{"revision not assigned", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
+			be.Status.UpdateRevision, be.Status.CurrentRevision = "", ""
+		}, false},
 		{"unready Pod", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { p.Status.Conditions[0].Status = corev1.ConditionFalse }, false},
 		{"missing PodReady condition", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { p.Status.Conditions = nil }, false},
 		{"terminating Pod", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
@@ -106,7 +123,6 @@ func TestFrontendUpgradeSafety(t *testing.T) {
 		{"Pod not running", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) { p.Status.Phase = corev1.PodFailed }, false},
 		{"OnDelete completed with stale currentRevision", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
 			be.Spec.UpdateStrategy.Type = appsv1.OnDeleteStatefulSetStrategyType
-			be.Status.CurrentRevision = "old"
 		}, true},
 		{"graceful replacement waiting for BE Alive", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
 			be.Annotations = map[string]string{"doris.disaggregated.cluster/graceful-action": `{"type":"RollingUpdate","phase":"WaitBEAlive"}`}
@@ -129,6 +145,7 @@ func TestFrontendUpgradeSafety(t *testing.T) {
 		{"old Pod does not satisfy a pinned backend revision", func(fe, be *appsv1.StatefulSet, pod *corev1.Pod) {
 			be.Spec.Template.Annotations = map[string]string{"doris.apache.org/requested-image": be.Spec.Template.Spec.Containers[0].Image}
 			be.Spec.Template.Spec.Containers[0].Image = "registry.example/be@sha256:" + strings.Repeat("a", 64)
+			pod.Labels[appsv1.StatefulSetRevisionLabel] = "old"
 		}, false},
 		{"sidecar order does not affect main image comparison", func(fe, be *appsv1.StatefulSet, p *corev1.Pod) {
 			p.Spec.Containers = append([]corev1.Container{{Name: "sidecar", Image: "sidecar"}}, p.Spec.Containers...)
@@ -161,7 +178,7 @@ func TestFrontendUpgradeMissingResourcesAndCreation(t *testing.T) {
 				allow   bool
 			}{
 				{"first deployment", nil, true},
-				{"missing backend StatefulSet", []client.Object{fe}, false},
+				{"missing backend StatefulSet", []client.Object{fe}, true},
 				{"missing backend Pod", []client.Object{fe, be}, false},
 				{"zero replicas", []client.Object{fe, be}, true},
 			} {
@@ -199,7 +216,7 @@ func TestFrontendUpgradeSeparatePatchesAndRestart(t *testing.T) {
 			// The BE patch arrives first: FE image is still unchanged.
 			fe.Spec.Template.Spec.Containers[0].Image = "fe:new"
 			be.Spec.Template.Spec.Containers[0].Image = "be:old"
-			pod.Spec.Containers[0].Image = "be:old"
+			pod.Labels[appsv1.StatefulSetRevisionLabel] = "old"
 			if err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, fe, be, pod), cluster); err != nil {
 				t.Fatal(err)
 			}
@@ -215,7 +232,7 @@ func TestFrontendUpgradeSeparatePatchesAndRestart(t *testing.T) {
 			if err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, fe, be, pod), cluster); !IsBackendUpgradePending(err) {
 				t.Fatalf("old pod passed: %v", err)
 			}
-			pod.Spec.Containers[0].Image = "be:new"
+			pod.Labels[appsv1.StatefulSetRevisionLabel] = "new"
 			if err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, fe, be, pod), cluster); err != nil {
 				t.Fatal(err)
 			}
@@ -237,14 +254,108 @@ func TestFrontendUpgradeWaitsForEveryComputeGroup(t *testing.T) {
 	p2.Name = "test-second-0"
 	p2.OwnerReferences[0].UID = be2.UID
 	p2.Labels["app"] = "second"
-	p2.Spec.Containers[0].Image = "be:old"
+	p2.Labels[appsv1.StatefulSetRevisionLabel] = "old"
 	if err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, fe, be, pod, be2, p2), cluster); !IsBackendUpgradePending(err) {
 		t.Fatalf("second group bypassed: %v", err)
 	}
-	p2.Spec.Containers[0].Image = "be:new"
+	p2.Labels[appsv1.StatefulSetRevisionLabel] = "new"
 	if err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, fe, be, pod, be2, p2), cluster); err != nil {
 		t.Fatal(err)
 	}
+}
+
+// A BE cannot become Ready without a master FE. If too few FEs can start to elect one, the
+// new image is the way out for them, so they do not wait for BE.
+func TestFrontendUpgradeWithoutAMajority(t *testing.T) {
+	waiting := func(reason string) func(*corev1.Pod) {
+		return func(pod *corev1.Pod) {
+			pod.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "fe", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: reason}}}}
+		}
+	}
+	crashes, pulls, starts := waiting("CrashLoopBackOff"), waiting("ImagePullBackOff"), waiting("ContainerCreating")
+	unschedulable := func(pod *corev1.Pod) {
+		pod.Status = corev1.PodStatus{Phase: corev1.PodPending, Conditions: []corev1.PodCondition{{Type: corev1.PodScheduled, Status: corev1.ConditionFalse, Reason: corev1.PodReasonUnschedulable}}}
+	}
+	ready := func(pod *corev1.Pod) {
+		pod.Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}
+	}
+	// Kubernetes does not count a Pod that it could not create.
+	refused := func(pod *corev1.Pod) { pod.Name = "" }
+	deleted := func(pod *corev1.Pod) { pod.Name, pod.UID = "", "deleted" }
+	for _, kind := range []string{"DCR", "DDC"} {
+		for _, tc := range []struct {
+			name   string
+			voters int32
+			pods   []func(*corev1.Pod)
+			goes   bool
+		}{
+			{"the cluster refuses the only FE", 1, []func(*corev1.Pod){refused}, true},
+			{"the cluster refuses two of three", 3, []func(*corev1.Pod){refused, ready, refused}, true},
+			{"the cluster refuses one of three", 3, []func(*corev1.Pod){refused, ready, ready}, false},
+			{"the only FE was deleted a moment ago", 1, []func(*corev1.Pod){deleted}, false},
+			{"one is refused and one was deleted a moment ago", 3, []func(*corev1.Pod){refused, ready, deleted}, false},
+			{"the only FE crashes", 3, []func(*corev1.Pod){crashes}, true},
+			{"the only FE cannot pull its image", 1, []func(*corev1.Pod){pulls}, true},
+			{"the only FE starts", 1, []func(*corev1.Pod){starts}, false},
+			{"the only FE is Ready", 1, []func(*corev1.Pod){ready}, false},
+			{"one of three crashes", 3, []func(*corev1.Pod){ready, ready, crashes}, false},
+			{"two of three crash", 3, []func(*corev1.Pod){crashes, ready, crashes}, true},
+			{"two of three have no node", 3, []func(*corev1.Pod){ready, unschedulable, unschedulable}, true},
+			{"one crashes and one starts", 3, []func(*corev1.Pod){ready, crashes, starts}, false},
+			{"observers do not vote", 3, []func(*corev1.Pod){ready, ready, ready, crashes, crashes, crashes}, false},
+			{"no FE is wanted", 3, nil, true},
+		} {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				cluster, fe, be, pod := upgradeFixture(kind)
+				switch c := cluster.(type) {
+				case *dorisv1.DorisCluster:
+					c.Spec.FeSpec.ElectionNumber = &tc.voters
+				case *dv1.DorisDisaggregatedCluster:
+					c.Spec.FeSpec.ElectionNumber = &tc.voters
+				}
+				be.Spec.Template.Spec.Containers[0].Image = "be:old"
+				fe.Spec.Replicas, fe.Status.Replicas = ptr.To(int32(len(tc.pods))), 0
+				objects := []client.Object{fe, be, pod}
+				for i, state := range tc.pods {
+					frontend := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("test-fe-%d", i), Namespace: "test", Labels: map[string]string{"app": "frontend"},
+						OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(fe, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}}}
+					state(frontend)
+					if frontend.Name != "" {
+						objects = append(objects, frontend)
+					}
+					if frontend.Name != "" || frontend.UID == "deleted" {
+						fe.Status.Replicas++
+					}
+				}
+				err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, objects...), cluster)
+				if tc.goes && err != nil || !tc.goes && !IsBackendUpgradePending(err) {
+					t.Errorf("FE goes first: %t, got %v", tc.goes, err)
+				}
+			})
+		}
+	}
+}
+
+// The user needs the name of the Pod that holds the upgrade, and what is wrong with it.
+func TestFrontendUpgradeNamesThePodThatHoldsIt(t *testing.T) {
+	cluster, fe, be, updated := upgradeFixture("DCR")
+	cluster.(*dorisv1.DorisCluster).Spec.BeSpec.Replicas = ptr.To(int32(2))
+	be.Spec.Replicas = ptr.To(int32(2))
+	outdated := updated.DeepCopy()
+	outdated.Labels[appsv1.StatefulSetRevisionLabel] = "old"
+	updated.Name = "test-be-1"
+	expect := func(want string) {
+		t.Helper()
+		err := CheckFrontendUpgrade(context.Background(), upgradeReader(t, fe, be, outdated, updated), cluster)
+		if !IsBackendUpgradePending(err) || !strings.HasSuffix(err.Error(), "backend test/test-be: "+want) {
+			t.Errorf("got %v, want %s", err, want)
+		}
+	}
+	expect("Pod test-be-0 has not reached the desired revision")
+	updated.Status.Conditions[0].Status = corev1.ConditionFalse
+	expect("Pod test-be-1 is not Ready")
+	updated.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "be", State: corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "ImagePullBackOff"}}}}
+	expect("Pod test-be-1 container be is waiting (ImagePullBackOff)")
 }
 
 type failingUpgradeReader struct {
