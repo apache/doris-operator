@@ -14,7 +14,7 @@
 - [FQDN mode](operation/fqdn_mode.md)
 - [Pod scheduling, affinity and priority](operation/affinity.md)
 - [Persistent volumes, ConfigMaps and shared files](operation/persistent_volume.md)
-- [Runtime configuration persistence and migration](operation/runtime_config_persistence.md)
+- [Runtime configuration persistence](operation/runtime_config_persistence.md)
 - [FE heap size](operation/fe_heap.md)
 - [Custom init containers and shared volumes](operation/custom_init_containers.md)
 - [Non-root containers and volume permissions](non-root-runtime.md)

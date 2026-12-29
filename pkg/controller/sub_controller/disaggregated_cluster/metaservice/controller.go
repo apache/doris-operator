@@ -28,13 +28,13 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -139,7 +139,18 @@ func (dms *DisaggregatedMSController) Sync(ctx context.Context, obj client.Objec
 	if err != nil {
 		return err
 	}
+	used, err := dms.MetaServicePort(ctx, ddc, resource.GetPort(confMap, resource.BRPC_LISTEN_PORT))
+	if err != nil {
+		return err
+	}
 	svc := dms.newService(ddc, confMap)
+	if svc.Spec.Ports[0].Port != used {
+		former, err := dms.formerPort(ctx, ddc, used)
+		if err != nil {
+			return err
+		}
+		svc.Spec.Ports = append(svc.Spec.Ports, former)
+	}
 
 	st, err := dms.RenderStatefulSet(ctx, ddc, confMap)
 	if err != nil {
@@ -235,6 +246,52 @@ func (dms *DisaggregatedMSController) initMSStatus(ddc *v1.DorisDisaggregatedClu
 	ddc.Status.MetaServiceStatus.Phase = initPhase
 }
 
+// formerPort returns the port of the Service that FE and the compute nodes go on using. It
+// leads to the port that each Pod declares. The Pods of an earlier Operator do not declare
+// theirs, which is the former one. They serve until a Pod with the new port is ready.
+func (dms *DisaggregatedMSController) formerPort(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, used int32) (corev1.ServicePort, error) {
+	name := resource.GetPortKey(resource.BRPC_LISTEN_PORT)
+	port := corev1.ServicePort{Name: sc.FormerMetaServicePort, Port: used, TargetPort: intstr.FromString(name)}
+	var pods corev1.PodList
+	if err := dms.K8sclient.List(ctx, &pods, client.InNamespace(ddc.Namespace), client.MatchingLabels(dms.newMSPodsSelector(ddc.Name))); err != nil {
+		return port, err
+	}
+	for i := range pods.Items {
+		if !sc.PodReadyForService(&pods.Items[i]) {
+			continue
+		}
+		for _, c := range pods.Items[i].Spec.Containers {
+			if slices.ContainsFunc(c.Ports, func(p corev1.ContainerPort) bool { return p.Name == name }) {
+				port.TargetPort = intstr.FromString(name)
+				return port, nil
+			}
+		}
+		port.TargetPort = intstr.FromInt32(used)
+	}
+	return port, nil
+}
+
+// keepDeclaredPort keeps the declared port of a meta service that an earlier Operator
+// created, until the user changes the port. It is the one of a broker, but another
+// declaration would restart the Pods.
+func (dms *DisaggregatedMSController) keepDeclaredPort(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, st *appv1.StatefulSet, configured int32) error {
+	used, err := dms.MetaServicePort(ctx, ddc, configured)
+	if err != nil || used != configured {
+		return err
+	}
+	var live appv1.StatefulSet
+	if err := dms.K8sclient.Get(ctx, client.ObjectKeyFromObject(st), &live); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	main, former := &st.Spec.Template.Spec.Containers[0], resource.GetPortKey(resource.BROKER_IPC_PORT)
+	for _, c := range live.Spec.Template.Spec.Containers {
+		if c.Name == main.Name && len(c.Ports) != 0 && c.Ports[0].Name == former {
+			main.Ports = c.Ports
+		}
+	}
+	return nil
+}
+
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc *v1.DorisDisaggregatedCluster, confMap map[string]interface{}) (*appv1.StatefulSet, error) {
 	fdbEndpoint, err := dms.resolveFDBEndpoint(ctx, ddc)
@@ -243,6 +300,9 @@ func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc
 		return nil, err
 	}
 	st := dms.newStatefulset(ddc, confMap, fdbEndpoint)
+	if err := dms.keepDeclaredPort(ctx, ddc, st, resource.GetPort(confMap, resource.BRPC_LISTEN_PORT)); err != nil {
+		return nil, err
+	}
 	if fdbEndpoint == "" && !slices.ContainsFunc(ddc.Spec.MetaService.EnvVars, func(env corev1.EnvVar) bool { return env.Name == resource.FDB_ENDPOINT }) {
 		runtimeuser.Remind(dms.K8sclient, dms.K8srecorder, ddc, st.Name, string(sc.FDBAddressNotConfiged),
 			"has no FoundationDB address. Set spec.metaService.fdb.address, both the name and the namespace of the ConfigMap in spec.metaService.fdb.configMapNamespaceName, or FDB_ENDPOINT in spec.metaService.envVars.")
@@ -250,9 +310,6 @@ func (dms *DisaggregatedMSController) RenderStatefulSet(ctx context.Context, ddc
 	dms.RemindSkippedSettings(ddc, st.Name, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps)
 	init := resource.DisaggregatedSystemInitialization(&ddc.Spec.MetaService.CommonSpec)
 	if err := runtimeuser.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, init, ddc.Spec.MetaService.VolumePermissionMigration); err != nil {
-		return nil, err
-	}
-	if err := runtimeconfig.Prepare(ctx, dms.K8sclient, dms.K8srecorder, ddc, st, confMap); err != nil {
 		return nil, err
 	}
 	return resource.WithPodExtensions(st, &ddc.Spec.MetaService.PodExtensions, "spec.metaService")

@@ -46,7 +46,6 @@ import (
 	"k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/types"
-	"k8s.io/client-go/rest"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -61,7 +60,6 @@ var (
 
 type DisaggregatedComputeGroupsController struct {
 	sc.DisaggregatedSubDefaultController
-	RestConfig *rest.Config
 	// dropped remembers backends dropped by SQL during the last minute, so a
 	// reconcile does not send DROPP again while FE still lists them. A pointer,
 	// because live() copies the controller.
@@ -85,8 +83,8 @@ func New(mgr ctrl.Manager) *DisaggregatedComputeGroupsController {
 			APIReader:      mgr.GetAPIReader(),
 			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedComputeGroupsController)),
 			ControllerName: disaggregatedComputeGroupsController,
+			RestConfig:     mgr.GetConfig(),
 		},
-		RestConfig: mgr.GetConfig(),
 	}
 }
 
@@ -404,6 +402,9 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileStatefulset(ctx conte
 
 	if st.Spec.UpdateStrategy.Type == appv1.OnDeleteStatefulSetStrategyType {
 		dcgs.clearStatefulSetRollingUpdate(ctx, st.Namespace, st.Name)
+	}
+	if err := sc.SaveOnlineConfig(ctx, dcgs.K8sclient, dcgs.APIReader, dcgs.RestConfig, st); err != nil {
+		return nil, err
 	}
 	if err := k8s.ApplyStatefulSetWithReader(ctx, dcgs.K8sclient, dcgs.APIReader, st, func(new, est *appv1.StatefulSet) bool {
 		dcgs.RestrictConditionsEqual(new, est)
@@ -1171,7 +1172,7 @@ func (dcgs *DisaggregatedComputeGroupsController) RenderStatefulSet(ctx context.
 	if err := runtimeuser.PrepareBackend(ctx, dcgs.K8sclient, ddc, st, policy, cg.VolumePermissionMigration); err != nil {
 		return nil, fmt.Errorf("spec.computeGroups[%s]: %w", cg.UniqueId, err)
 	}
-	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, dcgs.K8srecorder, ddc, st, cvs); err != nil {
+	if err := runtimeconfig.Prepare(ctx, dcgs.K8sclient, ddc, st, cvs); err != nil {
 		return nil, err
 	}
 	if err := runtimeuser.AttachHelper(st, policy.WorkloadGroup); err != nil {

@@ -60,7 +60,8 @@ dorisCluster:
   # username: cm9vdA==
   # password: dDBwLVNlY3JldA==
 
-# Optional cluster policy field. Leave null to use the Operator default.
+# Keep the settings that are changed online in FE and BE, for example with {enabled: true}.
+# When null, a container that starts again has the settings of its configuration file.
 runtimeConfigPersistence: null
 
 feSpec:

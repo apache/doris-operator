@@ -39,9 +39,8 @@ const (
 
 // DorisClusterSpec defines the desired state of DorisCluster
 type DorisClusterSpec struct {
-	// RuntimeConfigPersistence preserves mutable configuration on an existing PVC.
-	// When omitted, new clusters enable it where safe storage exists; existing
-	// clusters keep their previous behavior until explicitly migrated.
+	// RuntimeConfigPersistence keeps the settings that are changed online in FE and BE.
+	// When omitted, a container that starts again has the settings of its configuration file.
 	RuntimeConfigPersistence *RuntimeConfigPersistenceSpec `json:"runtimeConfigPersistence,omitempty"`
 
 	//defines the fe cluster state that will be created by operator.
@@ -694,10 +693,9 @@ func init() {
 	SchemeBuilder.Register(&DorisCluster{}, &DorisClusterList{})
 }
 
-// RuntimeConfigPersistenceSpec controls persistence of FE, BE and MS mutable configuration.
+// RuntimeConfigPersistenceSpec controls whether FE and BE keep the settings that are changed online.
 type RuntimeConfigPersistenceSpec struct {
-	// Enabled overrides the operator's recorded default. Enabling an existing
-	// cluster requires the runtime configuration migration tool. Disabling an
-	// already enabled cluster is not supported because it would lose overrides.
+	// Enabled keeps these settings on a persistent volume of the Pods. Switching it
+	// on or off restarts FE and BE one after another.
 	Enabled bool `json:"enabled"`
 }

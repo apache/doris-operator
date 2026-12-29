@@ -1,35 +1,19 @@
 # Runtime configuration persistence
 
-FE and BE store persisted mutable settings in `fe_custom.conf` and
-`be_custom.conf`. Cloud BE also saves configuration received in FE heartbeats.
-MS normally persists mutable settings into its startup configuration file, which
-its container entrypoint can replace from a ConfigMap on restart.
+FE and BE read `fe.conf` and `be.conf` when they start. You can also change many settings
+online, with the HTTP API of
+[FE](https://doris.apache.org/docs/4.x/admin-manual/open-api/fe-http/set-config-action) and
+[BE](https://doris.apache.org/docs/4.x/admin-manual/open-api/be-http/config). With
+`persist=true`, Doris saves the new values in `fe_custom.conf` or `be_custom.conf`, and
+reads this file after the configuration file.
 
-The operator can preserve these settings separately from user ConfigMaps for
-DorisCluster FE/BE and DorisDisaggregatedCluster FE/BE/MS. It does not change user
-ConfigMaps, mount an empty volume over the image's `conf` directory, create new
-PVCs, or change StatefulSet PVC templates.
+The file is inside the container. When the container ends, for example because of an image
+update or a crash, the values are lost, and Doris starts with the settings of the ConfigMap
+again. This is the default. A setting that has to stay belongs in the ConfigMap.
 
-## Defaults and compatibility
+With `runtimeConfigPersistence`, the Operator keeps the file on a volume.
 
-On its first reconciliation, the operator records a cluster-level default in
-`doris.apache.org/runtime-config-policy`:
-
-- New clusters use automatic persistence where a safe existing PVC is available.
-- Existing clusters retain their previous Pod templates. Upgrading the operator
-  does not migrate or restart them.
-- The recorded choice survives operator restarts and individual StatefulSet
-  deletion/recreation. Do not manually remove the policy annotation. If it gets
-  lost, for example through `kubectl replace` or because the cluster resource is
-  created again over its former StatefulSets, the operator reads the choice from
-  the StatefulSets.
-
-A new-cluster component without a suitable PVC keeps its existing behavior and
-emits `RuntimeConfigStorageUnavailable`. Its StatefulSet is marked unavailable
-for automatic persistence; adding storage later does not silently migrate it.
-Stateless clusters are **not** made durable by this feature.
-
-An explicit request is strict:
+## Switch it on or off
 
 ```yaml
 spec:
@@ -37,109 +21,93 @@ spec:
     enabled: true
 ```
 
-Missing safe storage or an incomplete existing-cluster migration blocks this
-request. Set `enabled: false` before initial deployment to opt out. Turning off
-an already activated policy is rejected: doing so could discard configuration
-that overrides the ConfigMap. No automatic reverse migration is provided.
+The field applies to FE and BE of a `DorisCluster`, and to FE and the compute groups of a
+`DorisDisaggregatedCluster`. You can switch it on or off at any time. This restarts these
+Pods one after another.
 
-## Storage and configuration layout
+- **On**: The Operator first saves the values that the running Pods have on their volumes,
+  and then updates the Pods. While a Pod does not answer, the Operator does not restart
+  any Pod of that component. If you change a setting online during the update, change it
+  again at the end: a Pod that has not been replaced yet loses it.
+- **Off**, with `enabled: false` or without the field: The Pods start with the settings of
+  the ConfigMap. The files stay on the volumes, but nothing reads them. If you switch it
+  on again, the values that the Pods have at that time replace them.
 
-The operator selects a writable, existing per-Pod PVC mount in this order:
+Before you go back to Operator 26.0.1, switch it off and wait for the end of the update.
 
-1. A log PVC.
-2. An FE metadata PVC (`meta_dir` / `doris-meta`).
-3. A BE data PVC (`storage_root_path` / `storage`).
+An Operator that was built from `master` after release 26.0.1 kept the values of a new
+cluster without the field. Such a cluster goes on with this until you set the field.
 
-A `file_cache_path` root or overlapping directory is excluded because cache
-maintenance can delete the entire root. EmptyDir, read-only mounts and mounts
-using an existing `subPathExpr` are excluded. A cache-only cloud BE needs a safe
-persistent log/configuration volume before explicit enablement. Directory
-selection is recorded on the StatefulSet and is not silently switched later.
+## Where the values are
 
-A directory `.doris-runtime-config/<pod-name>` inside the selected mount is
-exposed at `/var/lib/doris/runtime-config`. The Pod name separates overrides even
-when an existing PVC is shared. Existing `subPath` mounts retain their prefix.
+The Operator does not create a volume for the values. It uses the first of these that the
+Pods have:
 
-For DDC compute-group scale-down, the operator retains the selected runtime
-configuration PVC so scaling back to the same ordinal can recover its overrides
-and migration marker. Other PVCs, including file cache PVCs, follow the existing
-cleanup policy. Retained configuration claims continue to consume storage while
-the ordinal is absent. This does not change deletion of the cluster or manual
-PVC deletion, and does not initialize cloud identity for entirely new nodes.
+1. The volume of the logs.
+2. The volume of the FE metadata.
+3. A storage volume of BE in a `DorisCluster`.
 
-An init container uses the **same image and security context** as the main
-container to create the directory and prepare a writable copy of the base
-ConfigMap configuration. When no base ConfigMap exists, it uses the image's
-base configuration. It injects:
+It does not use a volume of the file cache, because Doris can clear it.
 
-| Component | Injected setting | Persisted file |
-| --- | --- | --- |
-| FE | `custom_config_dir=/var/lib/doris/runtime-config` | `fe_custom.conf` |
-| BE | `custom_config_dir=/var/lib/doris/runtime-config` | `be_custom.conf` |
-| MS | `custom_conf_path=/var/lib/doris/runtime-config/ms_custom.conf` | `ms_custom.conf` |
+Each Pod has a directory `.doris-runtime-config/<Pod name>` on the volume. In the container
+it is `/var/lib/doris/runtime-config`.
 
-The main container retains its normal entrypoint. Runtime files are created only
-when absent; image/configuration updates never truncate them. Directory mounts
-allow the kernel to create temporary files and replace files with `rename`.
+## A saved value wins over the ConfigMap
 
-Explicit custom paths already backed by writable PVCs remain user-managed. An
-explicit nondefault path without durable backing is rejected. ConfigMap-backed
-initial `*_custom.conf` files seed the persistent file once and are excluded
-from the prepared ConfigMap directory to prevent read-only symlinks.
+Doris reads the saved values last. If you change the same setting in the ConfigMap later,
+the saved value still counts. This shows the saved values of a BE, and removes one:
 
-Images must contain Bash, cp, awk and the existing entrypoint, and support the
-corresponding kernel configuration setting. Nonroot deployments must supply
-working PVC/emptyDir permissions (for example the appropriate Pod `fsGroup`).
-This feature does not change container users or elevate privileges.
+```shell
+kubectl exec <pod> -- cat /var/lib/doris/runtime-config/be_custom.conf
+kubectl exec <pod> -- sed -i '/^streaming_load_max_mb *=/d' /var/lib/doris/runtime-config/be_custom.conf
+kubectl delete pod <pod>
+```
 
-## Migrating an existing cluster
+Do this with one Pod after another, and wait until each one is ready.
 
-1. Upgrade CRDs and the operator first. Leave the persistence spec unset.
-2. Stop dynamic configuration updates, scaling, image updates, and concurrent
-   automation for the migration window. All existing Pods must be Ready.
-3. Back up the live overrides **before** replacing any Pod:
+A `fe_custom.conf` or `be_custom.conf` in the ConfigMap only gives the first values: The
+Operator copies it to a volume that has none. Later changes of it have no effect.
 
-   ```sh
-   python3 tools/runtime-config-migrate.py \
-     --kind ddc --namespace example --name doris \
-     --backup-dir ./runtime-backup
-   # Use --kind dcr for DorisCluster; --context selects a kubectl context.
-   ```
+## If there is no place for the values
 
-4. Review the private backup directory. Files are mode 0600 and the directory is
-   mode 0700; configuration values are not printed or stored in annotations.
-   In particular, MS candidates contain effective settings that differ from the
-   currently mounted ConfigMap. The tool cannot reconstruct which historical
-   values were deliberately changed: review MS candidates and remove obsolete
-   overrides. FDB endpoints and configuration-path settings are excluded.
-5. Apply the reviewed backup:
+If the Pods of a component have no such volume, or its `custom_config_dir` is not on a
+persistent volume, the Operator does not create or update this component. The `Reconciled`
+condition of the cluster is `False` with the reason `RuntimeConfigPersistenceBlocked`, and
+its message says what is missing. The other components are not affected.
 
-   ```sh
-   python3 tools/runtime-config-migrate.py \
-     --kind ddc --namespace example --name doris \
-     --backup-dir ./runtime-backup --apply
-   ```
+Remove `custom_config_dir`, or set `enabled: false`. If the component does not exist yet, you
+can also add a volume. Kubernetes cannot add one to an existing StatefulSet. After the
+correction, the Operator continues by itself.
 
-The tool checks cluster, StatefulSet and Pod identities, replicas, generations,
-and unchanged live source configuration. It copies each backup through the old
-Pod's existing PVC mount, verifies the copy, and only then patches the migration
-annotation and `enabled: true`. It never silently replaces a different existing
-backup. The operator validates the approval before changing workloads. Migrated
-ordinals require their on-disk migration marker; newly added ordinals initialize
-normally. Follow the operator's normal rolling update and verify loaded settings
-and a subsequent Pod replacement before reopening configuration updates.
+## Your own directory
 
-If there is no suitable PVC, an explicit custom path already exists, an MS base
-ConfigMap is unavailable, or membership changes, the tool stops. Such clusters
-need an individually planned storage/configuration migration. The tool does not
-recreate StatefulSets or recover overrides after an old Pod is already lost.
-Keep local backups until validation is complete.
+If `custom_config_dir` is on a persistent volume, or a volume is mounted at the `conf`
+directory of FE or BE, Doris saves the values there itself. The Operator then adds nothing,
+with or without the field. It does not move values between this directory and its own.
 
-## Scope
+## What is not kept
 
-Persistence closes the loss of mutable configuration during Pod replacement.
-A new cloud BE still needs its first FE heartbeat. Kernel query admission and FE
-scheduling must independently prevent queries before required initialization.
+- The values of CN and Broker in a `DorisCluster`, and of the meta service in a
+  `DorisDisaggregatedCluster`. Set them in the ConfigMap.
+- Two settings that BE writes to `be_custom.conf` itself: its broken disks
+  (`broken_storage_path`) and the address of the meta service (`meta_service_endpoint`).
+  Each new Pod finds them out again. After you have repaired a disk, delete the Pod.
+
+## Volumes after a scale-in
+
+If you reduce the `replicas` of a compute group, the Operator keeps the PVCs that have the
+values. A Pod that is added again later has its former values. These PVCs use storage until
+you delete them or switch `runtimeConfigPersistence` off. The other PVCs, also those of the
+file cache, follow the
+[normal cleanup](persistent_volume.md#when-a-pvc-is-deleted-and-when-it-stays).
+
+## Permissions
+
+The Operator runs a command in the running Pods to save their values. It needs the
+`pods/exec` permission, which the installation manifests give it. An init container with
+the image and the user of Doris prepares the file, so this user must be able to write to
+the volume. For the files of another user, see
+[Non-root images and existing volumes](../non-root-runtime.md).
 
 ## Roll out changes to startup configuration
 

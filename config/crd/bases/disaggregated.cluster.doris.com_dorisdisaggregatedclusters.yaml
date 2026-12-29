@@ -13048,15 +13048,13 @@ spec:
                 type: object
               runtimeConfigPersistence:
                 description: |-
-                  RuntimeConfigPersistence preserves mutable configuration on an existing PVC.
-                  When omitted, new clusters enable it where safe storage exists; existing
-                  clusters keep their previous behavior until explicitly migrated.
+                  RuntimeConfigPersistence keeps the settings that are changed online in FE and BE.
+                  When omitted, a container that starts again has the settings of its configuration file.
                 properties:
                   enabled:
                     description: |-
-                      Enabled overrides the operator's recorded default. Enabling an existing
-                      cluster requires the runtime configuration migration tool. Disabling an
-                      already enabled cluster is not supported because it would lose overrides.
+                      Enabled keeps these settings on a persistent volume of the Pods. Switching it
+                      on or off restarts FE and BE one after another.
                     type: boolean
                 required:
                 - enabled

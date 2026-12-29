@@ -32,7 +32,6 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/spf13/cobra"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -335,7 +334,7 @@ func (r *report) manifestRejected(kind string, err error) {
 // policyAnnotations record the compatibility choices that the Operator makes
 // for a cluster, for example to keep the layout of an installation that an
 // earlier Operator created. A desired manifest usually omits them.
-var policyAnnotations = []string{feheap.PolicyAnnotation, runtimeconfig.PolicyAnnotation}
+var policyAnnotations = []string{feheap.PolicyAnnotation}
 
 // keepPolicyRecords copies to the candidate the policy annotations that
 // applying the manifest leaves on the live cluster, and describes them. A
@@ -355,7 +354,7 @@ func keepPolicyRecords(live, next *unstructured.Unstructured) []string {
 		}
 		annotations[key] = value
 		next.SetAnnotations(annotations)
-		if slices.Contains([]string{runtimeconfig.Auto, runtimeconfig.Legacy, runtimeconfig.Enabled, runtimeconfig.Disabled}, value) {
+		if value == feheap.Auto || value == feheap.Legacy {
 			kept = append(kept, key+"="+value)
 		} else {
 			kept = append(kept, key+" (an unsupported value)")

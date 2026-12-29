@@ -61,7 +61,8 @@ func New(mgr ctrl.Manager) *DisaggregatedFEController {
 			K8sclient:      mgr.GetClient(),
 			APIReader:      mgr.GetAPIReader(),
 			K8srecorder:    k8s.NewDedupRecorder(mgr.GetEventRecorderFor(disaggregatedFEController)),
-			ControllerName: disaggregatedFEController},
+			ControllerName: disaggregatedFEController,
+			RestConfig:     mgr.GetConfig()},
 	}
 }
 
@@ -344,6 +345,9 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 }
 
 func (dfc *DisaggregatedFEController) applyStatefulSet(ctx context.Context, st *appv1.StatefulSet, cluster *v1.DorisDisaggregatedCluster) (*sc.Event, error) {
+	if err := sc.SaveOnlineConfig(ctx, dfc.K8sclient, dfc.APIReader, dfc.RestConfig, st); err != nil {
+		return nil, err
+	}
 	if err := k8s.ApplyStatefulSetWithReader(ctx, dfc.K8sclient, dfc.APIReader, st, func(new, est *appv1.StatefulSet) bool {
 		dfc.RestrictConditionsEqual(new, est)
 		//store annotations "doris.disaggregated.cluster/generation={generation}" on statefulset
@@ -438,7 +442,12 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 		ddc.Spec.FeSpec.Replicas = &replicas
 	}
 	// The template also depends on the configuration of the Meta Service.
-	if _, err := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps); err != nil {
+	msConf, err := dfc.GetConfigValuesFromConfigMaps(ddc.Namespace, resource.MS_RESOLVEKEY, ddc.Spec.MetaService.ConfigMaps)
+	if err != nil {
+		return nil, err
+	}
+	msPort, err := dfc.MetaServicePort(ctx, ddc, resource.GetPort(msConf, resource.BRPC_LISTEN_PORT))
+	if err != nil {
 		return nil, err
 	}
 	volumes, keep, err := dfc.checkVolumes(ctx, ddc, confMap)
@@ -446,6 +455,7 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 		return nil, err
 	}
 	st := dfc.NewStatefulset(ddc, volumes)
+	setMetaServicePort(st, ddc, msPort)
 	resource.MarkDefaultVolumes(st, keep)
 	dfc.RemindSkippedSettings(ddc, st.Name, resource.FE_RESOLVEKEY, ddc.Spec.FeSpec.ConfigMaps)
 	init := resource.DisaggregatedSystemInitialization(&ddc.Spec.FeSpec.CommonSpec)
@@ -455,7 +465,7 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 	if err := feheap.Prepare(ddc, st, ddc.Spec.FeSpec.HeapMemory, confMap); err != nil {
 		return nil, err
 	}
-	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, confMap); err != nil {
+	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, ddc, st, confMap); err != nil {
 		return nil, err
 	}
 	if err := resource.MountManagementCSI(st, ddc); err != nil {

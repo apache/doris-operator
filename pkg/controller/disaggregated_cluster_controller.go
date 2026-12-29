@@ -30,7 +30,6 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/hash"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	dcgs "github.com/apache/doris-operator/pkg/controller/sub_controller/disaggregated_cluster/computegroups"
@@ -270,10 +269,6 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 
 	if err := feheap.EnsurePolicy(ctx, dc.Client, &ddc); err != nil {
 		return dc.stop(ctx, &ddc, []componentResult{{err: err}})
-	}
-
-	if err := runtimeconfig.EnsurePolicy(ctx, dc.Client, &ddc); err != nil {
-		return dc.stop(ctx, &ddc, []componentResult{{err: runtimeConfigError(err)}})
 	}
 
 	active, err := dc.elasticity.Sync(ctx, &ddc)

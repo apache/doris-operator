@@ -122,6 +122,50 @@ spec:
 	}
 }
 
+// The pre-check prints what the message of the Reconciled condition says, so that the user
+// can correct the manifest before the Operator stops there.
+func TestPreflightNamesWhyOnlineSettingsCannotBeKept(t *testing.T) {
+	const cluster = `apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata: {name: d, namespace: doris}
+spec:
+  runtimeConfigPersistence: {enabled: ENABLED}
+  feSpec: {image: doris:fe, replicas: 1, containerSecurityContext: {runAsUser: 0, runAsGroup: 0}, configMapInfo: {configMapName: conf}}
+  beSpec: {image: doris:be, replicas: 1, containerSecurityContext: {runAsUser: 0, runAsGroup: 0}}
+`
+	for enabled, want := range map[string]map[string]string{
+		"false": {},
+		"true": {
+			"spec.feSpec": "fe.conf sets custom_config_dir to /tmp/custom, which is not on a persistent volume",
+			"spec.beSpec": "Create the component with one for a storage directory or the log directory of BE, or set runtimeConfigPersistence.enabled to false",
+		},
+	} {
+		m, err := decodeManifest(strings.NewReader(strings.Replace(cluster, "ENABLED", enabled, 1)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		api := testTemplateClient(t)
+		conf := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "conf", Namespace: "doris"}, Data: map[string]string{"fe.conf": "custom_config_dir = /tmp/custom\n"}}
+		if err := api.Client.Create(context.Background(), conf); err != nil {
+			t.Fatal(err)
+		}
+		components, _, err := buildComponents(context.Background(), api, m.object)
+		if err != nil || len(components) != 2 {
+			t.Fatalf("got %d components and error %v", len(components), err)
+		}
+		for _, c := range components {
+			var results report
+			if c.renderErr != nil {
+				results.renderFailure(c.name, c.renderErr)
+			}
+			if text := want[c.name]; text == "" && len(results) != 0 || text != "" &&
+				(len(results) != 1 || results[0].Status != blocked || !strings.Contains(results[0].Message, text)) {
+				t.Errorf("enabled: %s, %s: got %+v, want %q", enabled, c.name, results, text)
+			}
+		}
+	}
+}
+
 func TestIdentityProbeFailureKeepsItsCause(t *testing.T) {
 	probe := identityProbeError{fmt.Errorf("test/doris-preflight-1: %s (%s)", "read probe Pod (timed out)", "ContainerCreating")}
 	var live report

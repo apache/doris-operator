@@ -40,7 +40,7 @@ func TestFrontendUpgradeWaitRepairsServices(t *testing.T) {
 	if err := corev1.AddToScheme(scheme); err != nil {
 		t.Fatal(err)
 	}
-	cluster := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "cluster", Annotations: map[string]string{"doris.apache.org/runtime-config-policy": "disabled"}}, Spec: dv1.DorisDisaggregatedClusterSpec{
+	cluster := &dv1.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "default", UID: "cluster"}, Spec: dv1.DorisDisaggregatedClusterSpec{
 		FeSpec:        dv1.FeSpec{ElectionNumber: ptr.To(int32(1)), CommonSpec: dv1.CommonSpec{SecurityContext: &corev1.PodSecurityContext{RunAsUser: new(int64), RunAsGroup: new(int64)}, Image: "fe:new", Replicas: ptr.To(int32(1))}},
 		ComputeGroups: []dv1.ComputeGroup{{UniqueId: "be", CommonSpec: dv1.CommonSpec{Image: "be:new", Replicas: ptr.To(int32(1))}}},
 	}}

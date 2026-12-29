@@ -28,7 +28,6 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/feheap"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
-	"github.com/apache/doris-operator/pkg/common/utils/runtimeconfig"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -165,6 +164,8 @@ func (r *report) renderFailure(check string, err error) {
 		r.add(blocked, check, "%v", err)
 	case held && classified.Reason == "WaitSharedPVC":
 		r.add(pending, check, "create the referenced shared PVC in the cluster namespace")
+	case held && classified.Reason == condition.ReasonRuntimeConfigPersistenceBlocked:
+		r.add(blocked, check, "%v", err)
 	case held && (classified.Reason == "SharedStorageMigrationRequired" || classified.Reason == "StorageMigrationRequired"):
 		r.add(blocked, check, "verify existing PVC data and migrate storage before changing the mount layout")
 	case errors.As(err, &conflict):
@@ -186,7 +187,6 @@ func (r *report) renderFailure(check string, err error) {
 		for _, reason := range []struct{ keyword, text string }{
 			// These errors quote the annotation value, which can contain a later keyword.
 			{"invalid " + feheap.PolicyAnnotation, "the " + feheap.PolicyAnnotation + " annotation must be auto or legacy"},
-			{"invalid " + runtimeconfig.PolicyAnnotation, "the " + runtimeconfig.PolicyAnnotation + " annotation must be auto, legacy, enabled or disabled"},
 			{"shared PVC", "use a separate shared PVC name and filesystem directory outside data, metadata and managed mounts"},
 			{"shared volume", "use a unique shared volume name and a separate directory"},
 			{"volumePermissionMigration.", "volumePermissionMigration conflicts with the resolved identity or contains an invalid direction"},
@@ -201,7 +201,6 @@ func (r *report) renderFailure(check string, err error) {
 			{"initialRootPasswordSecretProviderClass conflicts", "remove initial_root_password from fe.conf before using initialRootPasswordSecretProviderClass"},
 			{"initialRootPasswordSecretProviderClass", "check the initialRootPasswordSecretProviderClass name and the FE configuration mounts and paths"},
 			{"FDB", "verify the FoundationDB coordinator configuration or FDB ConfigMap"},
-			{"runtime configuration", "runtime configuration persistence cannot be prepared with the requested volume configuration"},
 		} {
 			if strings.Contains(message, reason.keyword) {
 				r.add(blocked, check, "%s", reason.text)
