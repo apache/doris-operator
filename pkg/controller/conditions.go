@@ -141,12 +141,13 @@ func heldError(err error) (*condition.Error, bool) {
 // apply their desired state: they wait, are blocked or failed. Such a
 // component neither cleans up nor updates its status in this reconcile. An
 // FE that waits for the backends to upgrade applied everything else, as
-// before, and so did a component that only keeps its number of Pods, and a
-// compute group whose rolling update has stopped at a node.
+// before, and so did a component that holds only one change back, such as its
+// number of Pods or a restart, and a compute group whose rolling update has
+// stopped at a node.
 func unfinishedComponents(results []componentResult) map[string]bool {
 	labels := make(map[string]bool)
 	for _, r := range results {
-		if r.err == nil || sub_controller.IsBackendUpgradePending(r.err) || sub_controller.IsScaleInHeld(r.err) {
+		if r.err == nil || sub_controller.IsBackendUpgradePending(r.err) || sub_controller.IsChangeHeld(r.err) {
 			continue
 		}
 		if held, ok := condition.From(r.err); ok && held.Reason == condition.ReasonComputeGroupRolloutBlocked {

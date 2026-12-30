@@ -389,19 +389,27 @@ func TestCheckDisaggregatedFEAddressMode(t *testing.T) {
 	claim := &corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{Name: "meta-ddc-fe-0", Namespace: "test", Labels: map[string]string{"app": "ddc-fe"}}}
 	ddc := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "test"}}
 	ipConf := map[string]interface{}{"enable_fqdn_mode": "false"}
+	leftOut := map[string]interface{}{"http_port": "8030"}
+	const ipMode = ", so FE would identify itself by its Pod IP (IP mode), which changes whenever the Pod is recreated. A new cluster on Kubernetes must run in FQDN mode: set enable_fqdn_mode = true in that fe.conf"
 	for _, tc := range []struct {
 		name     string
 		config   map[string]interface{}
+		noFile   bool
 		objects  []client.Object
 		hosts    []string
 		queryErr error
 		blocked  string
 		warning  []string
 	}{
-		// The image defaults to FQDN mode.
-		{name: "key left out", config: map[string]interface{}{"http_port": "8030"}},
+		// The start scripts of the images add the setting only to their own fe.conf.
+		{name: "new cluster without a file", noFile: true},
+		{name: "new cluster with true", config: map[string]interface{}{"enable_fqdn_mode": "true"}},
+		{name: "new cluster, key left out", config: leftOut,
+			blocked: "the fe.conf in ConfigMap fe-conf does not set enable_fqdn_mode" + ipMode},
+		{name: "existing cluster, key left out", config: leftOut, objects: []client.Object{st.DeepCopy()}},
+		{name: "storage of an earlier cluster, key left out", config: leftOut, objects: []client.Object{claim.DeepCopy()}},
 		{name: "new cluster with false", config: ipConf,
-			blocked: "the fe.conf in ConfigMap fe-conf sets enable_fqdn_mode = false, so FE would identify itself by its Pod IP (IP mode), which changes whenever the Pod is recreated. A new cluster on Kubernetes must run in FQDN mode: remove enable_fqdn_mode = false from that fe.conf"},
+			blocked: "the fe.conf in ConfigMap fe-conf sets enable_fqdn_mode = false" + ipMode},
 		{name: "FQDN cluster gets false", config: ipConf, objects: []client.Object{st.DeepCopy()}, hosts: []string{fqdnFE},
 			blocked: "registered by hostname (FQDN mode)"},
 		{name: "IP cluster", config: ipConf, objects: []client.Object{st.DeepCopy()}, hosts: []string{"10.0.0.1"},
@@ -415,8 +423,11 @@ func TestCheckDisaggregatedFEAddressMode(t *testing.T) {
 			_ = corev1.AddToScheme(scheme)
 			recorder := record.NewFakeRecorder(10)
 			d := &DisaggregatedSubDefaultController{K8sclient: fake.NewClientBuilder().WithScheme(scheme).WithObjects(tc.objects...).Build(), K8srecorder: recorder}
-			queried := 0
-			err := d.CheckDisaggregatedFEAddressMode(context.Background(), ddc, "fe-conf", tc.config, st, func() ([]*mysql.Frontend, error) {
+			queried, configMap := 0, "fe-conf"
+			if tc.noFile {
+				configMap = ""
+			}
+			err := d.CheckDisaggregatedFEAddressMode(context.Background(), ddc, configMap, tc.config, st, func() ([]*mysql.Frontend, error) {
 				queried++
 				var frontends []*mysql.Frontend
 				for _, host := range tc.hosts {

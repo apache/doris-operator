@@ -91,7 +91,8 @@ with or without the field. It does not move values between this directory and it
   `DorisDisaggregatedCluster`. Set them in the ConfigMap.
 - Two settings that BE writes to `be_custom.conf` itself: its broken disks
   (`broken_storage_path`) and the address of the meta service (`meta_service_endpoint`).
-  Each new Pod finds them out again. After you have repaired a disk, delete the Pod.
+  BE finds them out again each time that its container starts. If BE still runs after you
+  have repaired a disk, delete the Pod.
 
 ## Volumes after a scale-in
 
@@ -105,8 +106,8 @@ file cache, follow the
 
 The Operator runs a command in the running Pods to save their values. It needs the
 `pods/exec` permission, which the installation manifests give it. An init container with
-the image and the user of Doris prepares the file, so this user must be able to write to
-the volume. For the files of another user, see
+the image and the user of Doris creates the directory, so this user must be able to write
+to the volume. For the files of another user, see
 [Non-root images and existing volumes](../non-root-runtime.md).
 
 ## Roll out changes to startup configuration
@@ -131,9 +132,16 @@ the component has no automatic restart trigger. A file with
 [a broken line](persistent_volume.md#lines-that-the-operator-cannot-read) restarts
 the component only after its correction.
 
+Kubernetes restarts the Pods from the last one down, and looks only at those that
+it has already restarted. If `fe-0` is broken, it would stop `fe-2` and `fe-1`
+first, and three FEs would lose their majority. So the restart waits while a Pod
+is not Ready and one with a higher number is. The Operator then stops no Pod. The
+`Reconciled` condition is `False` with the reason `WaitReplicas`, and its message
+names the Pod and its problem. The restart begins by itself when all Pods are
+Ready. Changes of `replicas`, the image, the resources or a port do not wait.
+
 The Operator submits the latest template even while an earlier version is
-starting. A failed startup must not prevent a corrected template from being
-submitted. Kubernetes controls Pod replacement. Check the StatefulSet rollout
+starting. Kubernetes controls Pod replacement. Check the StatefulSet rollout
 and the effective settings in Doris. A mounted ConfigMap can change during
 startup and persisted runtime overrides survive a restart.
 
@@ -144,8 +152,10 @@ restarts a workload that has an older template digest at once. Do this at a
 quiet time. A legacy workload without a digest uses the stored status as its
 baseline. It keeps the old settings until the next change or restart.
 
-If startup fails, correct the configuration and verify the new template
-before replacing a stuck Pod. Ensure FE voting quorum and durable storage
+If FE, BE or CN cannot start because of a wrong setting, correct the ConfigMap.
+Kubernetes updates the file in the Pod within about a minute, and the container
+reads it when it starts again. You do not have to delete the Pod, with or without
+this option. Ensure FE voting quorum and durable storage
 before a rollout. Single-replica components can be unavailable during a
 restart, and Pod replacement discards emptyDir contents. This option leaves
 replica balancing and repair settings unchanged.

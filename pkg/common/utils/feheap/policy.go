@@ -84,8 +84,10 @@ func EnsurePolicy(ctx context.Context, c client.Client, owner client.Object) err
 		// "kubectl replace" loses the annotation, and so does a cluster that is
 		// created again over its former workloads. An FE with an automatic heap
 		// shows the policy. A fixed heap is possible with both policies.
-		if slices.ContainsFunc(st.Spec.Template.Spec.InitContainers, func(c corev1.Container) bool {
-			return c.Name == initName && slices.ContainsFunc(c.Command, func(arg string) bool { return strings.HasSuffix(arg, automaticHeap) })
+		// Unreleased Operators set the heap in an init container.
+		pod := st.Spec.Template.Spec
+		if slices.ContainsFunc(slices.Concat(pod.InitContainers, pod.Containers), func(c corev1.Container) bool {
+			return (c.Name == "fe" || c.Name == "prepare-fe-heap") && strings.Contains(strings.Join(c.Command, " "), automaticHeap)
 		}) {
 			policy = Auto
 			break

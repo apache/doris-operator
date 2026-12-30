@@ -48,7 +48,8 @@ Observe that the Pod of `doriscluster` is in the `Running` state and all contain
 
 Upgrade the CRD and Operator first. To use a fixed initial and maximum heap
 on JDK 8 or 17, set `feSpec.heapMemory` to a whole number of MiB below the
-container limit. Omit the field to use the default heap policy.
+container limit. It replaces a heap size in your `fe.conf`. Omit the field to use
+the default heap policy, 80% of the container limit in a new cluster.
 
 ```yaml
 feSpec:
@@ -59,7 +60,7 @@ feSpec:
 ```
 
 See [FE heap configuration](../../doc/operation/fe_heap.md) for upgrade
-behavior and conflicts with custom JVM settings.
+behavior and custom JVM settings.
 
 ## Authentication Options
 

@@ -29,6 +29,8 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
+	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	"github.com/apache/doris-operator/pkg/internal/testcontainer"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -79,9 +81,6 @@ func TestPrepareComponentsAndKeepTemplates(t *testing.T) {
 			if main.VolumeMounts[len(main.VolumeMounts)-1].SubPathExpr != storeDir+"/$(POD_NAME)" {
 				t.Fatal(main.VolumeMounts)
 			}
-			if main.VolumeMounts[1].Name != configVolume || main.VolumeMounts[1].ReadOnly {
-				t.Fatal("base config not staged")
-			}
 			for _, v := range pod.Volumes {
 				if v.Name == "config" && v.ConfigMap.Name != "user-config" {
 					t.Fatal("user ConfigMap changed")
@@ -128,8 +127,8 @@ func TestStorageSafety(t *testing.T) {
 	st.Spec.Template.Spec.InitContainers = []corev1.Container{{Name: initName}}
 	blocked(st, nil, initName, "init container")
 	st = workload("be")
-	st.Spec.Template.Spec.Volumes = append(st.Spec.Template.Spec.Volumes, corev1.Volume{Name: configVolume})
-	blocked(st, nil, configVolume, "volume")
+	st.Spec.Template.Spec.Volumes = append(st.Spec.Template.Spec.Volumes, corev1.Volume{Name: "doris-config-prepared"})
+	blocked(st, nil, "the volume name doris-config-prepared", "Rename your volume")
 	st = workload("be")
 	st.Spec.Template.Spec.Containers[0].VolumeMounts[1].MountPath = RuntimeDir
 	blocked(st, nil, RuntimeDir, "volume config")
@@ -247,60 +246,61 @@ func TestSettingsFollowTheirVolume(t *testing.T) {
 	}
 }
 
-// prepareShell returns the store of a Pod and a function that runs the script there.
-func prepareShell(t *testing.T, kind string) (store, out string, run func(pod string) (string, error)) {
+// prepareShell returns the files of a container and a function that starts it in a Pod.
+func prepareShell(t *testing.T, kind string) (*testcontainer.Container, func(pod string) (string, error)) {
 	t.Helper()
-	root := t.TempDir()
-	volume, src, home := filepath.Join(root, "store"), filepath.Join(root, "source"), filepath.Join(root, "home")
-	out = filepath.Join(root, "out")
-	for _, dir := range []string{volume, src, out, filepath.Join(home, "conf")} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(src, kind+".conf"), []byte("port=1234\n"), 0644); err != nil {
+	st := workload(kind)
+	if err := Prepare(context.Background(), fakeClient(), owner(), st, nil); err != nil {
 		t.Fatal(err)
 	}
-	script := strings.NewReplacer("/runtime-store", volume, "/runtime-source", src, "/runtime-prepared", out).Replace(prepareScript)
-	return filepath.Join(volume, storeDir), out, func(pod string) (string, error) {
-		cmd := exec.Command("bash", "-ec", script)
-		cmd.Env = append(os.Environ(), "POD_NAME="+pod, "RUNTIME_COMPONENT="+kind, "RUNTIME_BASE="+kind+".conf", "RUNTIME_HOME="+home)
-		output, err := cmd.CombinedOutput()
-		return string(output), err
+	c := testcontainer.New(t, map[string]string{"/var/lib/doris/config-source/" + kind + ".conf": "port=1234\n", "/runtime-store/other": ""},
+		map[string]string{"/etc/doris": resource.PreparedConfigDir})
+	return c, func(pod string) (string, error) {
+		init := st.Spec.Template.Spec.InitContainers[0]
+		init.Env = []corev1.EnvVar{{Name: "POD_NAME", Value: pod}}
+		if output, err := c.Start(init); err != nil {
+			return output, err
+		}
+		// Kubernetes mounts the directory of the Pod.
+		if err := os.RemoveAll(c.Path(RuntimeDir)); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(c.Path(storeOf(pod)), c.Path(RuntimeDir)); err != nil {
+			t.Fatal(err)
+		}
+		return c.Start(st.Spec.Template.Spec.Containers[0])
 	}
 }
+
+func storeOf(pod string) string { return "/runtime-store/" + storeDir + "/" + pod }
 
 func TestPrepareShellPreservesOverrides(t *testing.T) {
 	for _, kind := range []string{"fe", "be"} {
 		t.Run(kind, func(t *testing.T) {
-			store, out, run := prepareShell(t, kind)
+			c, run := prepareShell(t, kind)
 			// A new volume says why Doris has the settings of the configuration file.
 			output, err := run("cluster-0")
 			if err != nil || !strings.Contains(output, "no settings that were changed online. Doris starts with "+kind+".conf") {
 				t.Fatalf("%v: %s", err, output)
 			}
-			custom := filepath.Join(store, "cluster-0", kind+"_custom.conf")
-			if err := os.WriteFile(custom, []byte("dynamic=value\n"), 0644); err != nil {
-				t.Fatal(err)
-			}
+			custom := "/" + kind + "_custom.conf"
+			c.Write(storeOf("cluster-0")+custom, "dynamic=value\n")
 			// A ConfigMap/image restart cannot overwrite runtime modifications.
 			if output, err := run("cluster-0"); err != nil || output != "" {
 				t.Fatalf("%v: %s", err, output)
 			}
-			got, _ := os.ReadFile(custom)
-			if string(got) != "dynamic=value\n" {
-				t.Fatal(string(got))
+			if got := c.Read(storeOf("cluster-0") + custom); got != "dynamic=value\n" {
+				t.Fatal(got)
 			}
-			got, _ = os.ReadFile(filepath.Join(out, kind+".conf"))
-			if string(got) != "port=1234\n\ncustom_config_dir = "+RuntimeDir+"\n" {
-				t.Fatal(string(got))
+			if got := c.Read("/etc/doris/" + kind + ".conf"); got != "port=1234\n\n\ncustom_config_dir = "+RuntimeDir+"\n" {
+				t.Fatal(got)
 			}
 			// Another Pod on a shared volume has its own settings.
 			if output, err := run("cluster-1"); err != nil {
 				t.Fatalf("scale-out blocked: %v: %s", err, output)
 			}
-			if got, err = os.ReadFile(filepath.Join(store, "cluster-1", kind+"_custom.conf")); err != nil || len(got) != 0 {
-				t.Fatalf("%v: %s", err, got)
+			if got := c.Read(storeOf("cluster-1") + custom); got != "" {
+				t.Fatal(got)
 			}
 		})
 	}
@@ -318,92 +318,65 @@ func TestPrepareShellDropsWhatBackendLearned(t *testing.T) {
 		{"FE", "fe", saved, saved},
 	} {
 		t.Run(test.name, func(t *testing.T) {
-			store, _, run := prepareShell(t, test.kind)
+			c, run := prepareShell(t, test.kind)
 			if output, err := run("cluster-0"); err != nil {
 				t.Fatalf("%v: %s", err, output)
 			}
-			custom := filepath.Join(store, "cluster-0", test.kind+"_custom.conf")
-			if err := os.WriteFile(custom, []byte(test.content), 0644); err != nil {
-				t.Fatal(err)
-			}
+			custom := storeOf("cluster-0") + "/" + test.kind + "_custom.conf"
+			c.Write(custom, test.content)
 			if output, err := run("cluster-0"); err != nil || output != "" {
 				t.Fatalf("%v: %s", err, output)
 			}
-			if got, _ := os.ReadFile(custom); string(got) != test.want {
+			if got := c.Read(custom); got != test.want {
 				t.Errorf("got %q, want %q", got, test.want)
 			}
 		})
 	}
 	// BE starts even if the file cannot be written.
-	store, _, run := prepareShell(t, "be")
-	custom := filepath.Join(store, "cluster-0", "be_custom.conf")
-	if err := os.MkdirAll(custom+".new", 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(custom, []byte(saved), 0644); err != nil {
-		t.Fatal(err)
-	}
+	c, run := prepareShell(t, "be")
+	custom := storeOf("cluster-0") + "/be_custom.conf"
+	c.Write(custom+".new/directory", "")
+	c.Write(custom, saved)
 	if output, err := run("cluster-0"); err != nil || !strings.Contains(output, "Cannot write to the volume") {
 		t.Fatalf("%v: %s", err, output)
 	}
-	if got, _ := os.ReadFile(custom); string(got) != saved {
+	if got := c.Read(custom); got != saved {
 		t.Errorf("got %q, want %q", got, saved)
 	}
 }
 
 func TestShellImageDefaultsAndConfigMapSeed(t *testing.T) {
-	root := t.TempDir()
-	store := filepath.Join(root, "store")
-	src := filepath.Join(root, "source")
-	out := filepath.Join(root, "out")
-	home := filepath.Join(root, "home")
-	for _, dir := range []string{store, out, filepath.Join(home, "conf")} {
-		if err := os.MkdirAll(dir, 0755); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := os.WriteFile(filepath.Join(home, "conf", "be.conf"), []byte("image_default = true\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	script := strings.NewReplacer("/runtime-store", store, "/runtime-source", src, "/runtime-prepared", out).Replace(prepareScript)
+	c, start := prepareShell(t, "be")
 	run := func() {
 		t.Helper()
-		cmd := exec.Command("bash", "-ec", script)
-		cmd.Env = append(os.Environ(), "POD_NAME=cluster-0", "RUNTIME_COMPONENT=be", "RUNTIME_BASE=be.conf", "RUNTIME_HOME="+home)
-		if output, err := cmd.CombinedOutput(); err != nil {
+		if output, err := start("cluster-0"); err != nil {
 			t.Fatalf("%v: %s", err, output)
 		}
 	}
+	if err := os.Remove(c.Path("/var/lib/doris/config-source/be.conf")); err != nil {
+		t.Fatal(err)
+	}
+	c.Write("/opt/apache-doris/be/conf/be.conf", "image_default = true\n")
 	run()
-	base, _ := os.ReadFile(filepath.Join(out, "be.conf"))
-	if !strings.Contains(string(base), "image_default = true") {
+	if got := c.Read("/etc/doris/be.conf"); !strings.Contains(got, "image_default = true") {
 		t.Fatal("image defaults lost")
 	}
-	if err := os.MkdirAll(src, 0755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(src, "be_custom.conf"), []byte("seed=initial\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
-	custom := filepath.Join(store, storeDir, "cluster-0", "be_custom.conf")
-	if err := os.Remove(custom); err != nil {
+	c.Write("/var/lib/doris/config-source/be_custom.conf", "seed=initial\n")
+	custom := storeOf("cluster-0") + "/be_custom.conf"
+	if err := os.Remove(c.Path(custom)); err != nil {
 		t.Fatal(err)
 	}
 	run()
-	value, _ := os.ReadFile(custom)
-	if string(value) != "seed=initial\n" {
+	if got := c.Read(custom); got != "seed=initial\n" {
 		t.Fatal("ConfigMap seed lost")
 	}
-	if _, err := os.Stat(filepath.Join(out, "be_custom.conf")); !os.IsNotExist(err) {
+	if _, err := os.Lstat(c.Path("/etc/doris/be_custom.conf")); !os.IsNotExist(err) {
 		t.Fatal("mutable file exposed through source ConfigMap")
 	}
-	if err := os.WriteFile(custom, []byte("seed=changed\n"), 0644); err != nil {
-		t.Fatal(err)
-	}
+	c.Write(custom, "seed=changed\n")
 	run()
-	value, _ = os.ReadFile(custom)
-	if string(value) != "seed=changed\n" {
-		t.Fatal("runtime override replaced by seed")
+	if got := c.Read(custom); got != "seed=changed\n" {
+		t.Fatal("restart overwrote changed runtime configuration")
 	}
 }
 

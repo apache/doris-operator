@@ -521,7 +521,7 @@ func TestFEGraceOverrideWarning(t *testing.T) {
 	f.ddc.Spec.FeSpec.ConfigMaps = []v1.ConfigMap{{Name: "fe-conf"}}
 	endpoints := &corev1.Endpoints{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: f.ddc.GetMSServiceName()},
 		Subsets: []corev1.EndpointSubset{{Addresses: []corev1.EndpointAddress{{IP: "127.0.0.1"}}}}}
-	conf := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "fe-conf"}, Data: map[string]string{"fe.conf": "grace_shutdown_wait_seconds = 60\n"}}
+	conf := &corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "fe-conf"}, Data: map[string]string{"fe.conf": "enable_fqdn_mode = true\ngrace_shutdown_wait_seconds = 60\n"}}
 	f.must(f.api.Create(context.Background(), endpoints))
 	f.must(f.api.Create(context.Background(), conf))
 	f.must(f.api.Delete(context.Background(), f.live()))

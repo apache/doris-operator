@@ -16,47 +16,21 @@
 # under the License.
 
 set -euo pipefail
-if [[ -d "$FE_HEAP_SOURCE" ]]; then
-    cp -RL "$FE_HEAP_SOURCE/." "$FE_HEAP_OUTPUT/"
-fi
-image_conf="$FE_HEAP_HOME/conf/fe.conf"
-conf="$FE_HEAP_OUTPUT/fe.conf"
-if [[ ! -f "$conf" ]]; then
-    cp "$image_conf" "$conf"
-fi
 
-# Read only image defaults, without evaluating their shell expressions. User
-# JAVA_OPTS entries are preserved as whole settings, including percentage heaps.
-adapt_heap() {
-    local key="$1" heap="$2" preserve="$3" replacement
-    if [[ "$preserve" == true ]] || { [[ -f "$FE_HEAP_SOURCE/fe.conf" ]] &&
-        grep -Eq "^[[:space:]]*${key}[[:space:]]*=" "$FE_HEAP_SOURCE/fe.conf"; }; then
+# Sets the heap in the JVM options of fe.conf for one JDK. Everything else in the line stays
+# as it is, such as other flags, shell expressions, quotes or a comment.
+set_heap() {
+    local options="^[[:space:]]*$1[[:space:]]*=" heap="$2"
+    if ! grep -Eq "$options" fe.conf; then
+        # The user has only other settings. Not every image has options for this JDK.
+        grep -E "$options" /opt/apache-doris/fe/conf/fe.conf >> fe.conf || return 0
+    elif [[ "$keep_user_options" == true && -f /var/lib/doris/config-source/fe.conf ]]; then
         return
     fi
-    replacement=$(awk -v key="$key" -v heap="$heap" '
-        $0 ~ "^[[:space:]]*" key "[[:space:]]*=" {
-            value = $0
-            sub(/^[^=]*=[[:space:]]*/, "", value)
-            sub(/[[:space:]]*$/, "", value)
-            quote = substr(value, 1, 1)
-            if (quote == "\"" || quote == "\047") {
-                value = substr(value, 2, length(value) - 2)
-            } else {
-                quote = "\""
-            }
-            gsub(/(^|[[:space:]])-Xm[sx][^[:space:]]*/, "", value)
-            gsub(/(^|[[:space:]])-XX:(InitialRAMPercentage|MaxRAMPercentage|InitialHeapSize|MaxHeapSize)=[^[:space:]]*/, "", value)
-            print key "=" quote value " " heap quote
-            exit
-        }
-    ' "$image_conf")
-    # Do not manufacture JVM options for JDKs unsupported by this image.
-    if [[ -z "$replacement" ]]; then
-        return
-    fi
-    awk -v key="$key" '$0 !~ "^[[:space:]]*" key "[[:space:]]*=" { print }' "$conf" > "$conf.tmp"
-    printf '\n%s\n' "$replacement" >> "$conf.tmp"
-    mv "$conf.tmp" "$conf"
+    sed -E "/$options/{
+        s/=[[:space:]]*[\"']?/&@heap@ /
+        s/[[:space:]]-(Xm[sx]|XX:(Initial|Max)(RAMPercentage|HeapSize)=)[^[:space:]\"']*//g
+        s/@heap@/$heap/
+    }" fe.conf > fe.conf.new
+    mv fe.conf.new fe.conf
 }
-
-adapt_heap JAVA_OPTS "-Xms${FE_HEAP_JDK8_MIB}m -Xmx${FE_HEAP_JDK8_MIB}m" "$FE_HEAP_PRESERVE_JDK8"

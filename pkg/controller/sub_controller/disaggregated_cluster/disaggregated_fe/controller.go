@@ -108,12 +108,10 @@ func (dfc *DisaggregatedFEController) Sync(ctx context.Context, obj client.Objec
 	if err != nil {
 		return err
 	}
-	if resource.IsDisaggregatedFEIPMode(confMap) {
-		if err := dfc.CheckDisaggregatedFEAddressMode(ctx, ddc, dfc.feConfigMapName(ddc), confMap, st, func() ([]*mysql.Frontend, error) {
-			return dfc.readFrontends(ctx, ddc, confMap)
-		}); err != nil {
-			return err
-		}
+	if err := dfc.CheckDisaggregatedFEAddressMode(ctx, ddc, dfc.feConfigMapName(ddc), confMap, st, func() ([]*mysql.Frontend, error) {
+		return dfc.readFrontends(ctx, ddc, confMap)
+	}); err != nil {
+		return err
 	}
 	sc.CheckSystemInitialization(dfc.K8srecorder, ddc, st, false)
 	//initial fe status on start. in resource process step, may be use the status record the process.
@@ -331,7 +329,7 @@ func (dfc *DisaggregatedFEController) reconcileStatefulset(ctx context.Context, 
 		cluster.Status.FEStatus.Phase = v1.Scaling
 		if err := sc.PrepareFrontendScaleIn(ctx, dfc.K8sclient, dfc.reader(), cluster, &est, st, func() (*mysql.DB, error) { return dfc.masterDB(ctx, cluster, confMap) }); err != nil {
 			cluster.Status.FEStatus.Phase = v1.ScaleDownFailed
-			if !sc.IsScaleInHeld(err) {
+			if !sc.IsChangeHeld(err) {
 				return nil, err
 			}
 			held, st = errors.Unwrap(err), keepCount(st, &est)
@@ -462,7 +460,7 @@ func (dfc *DisaggregatedFEController) RenderStatefulSet(ctx context.Context, ddc
 	if err := runtimeuser.Prepare(ctx, dfc.K8sclient, dfc.K8srecorder, ddc, st, init, ddc.Spec.FeSpec.VolumePermissionMigration); err != nil {
 		return nil, err
 	}
-	if err := feheap.Prepare(ddc, st, ddc.Spec.FeSpec.HeapMemory, confMap); err != nil {
+	if err := feheap.Prepare(ddc, st, ddc.Spec.FeSpec.HeapMemory); err != nil {
 		return nil, err
 	}
 	if err := runtimeconfig.Prepare(ctx, dfc.K8sclient, ddc, st, confMap); err != nil {

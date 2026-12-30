@@ -40,7 +40,7 @@ import (
 )
 
 // holdReplicas keeps the count of est in st if it cannot change yet, and returns
-// the ScaleInHeld error that says why.
+// the ChangeHeld error that says why.
 func (dcgs *DisaggregatedComputeGroupsController) holdReplicas(ctx context.Context, st, est *appv1.StatefulSet, cluster *dv1.DorisDisaggregatedCluster, cg *dv1.ComputeGroup) (held, err error) {
 	current, want := *est.Spec.Replicas, *st.Spec.Replicas
 	if want > current {
@@ -53,7 +53,7 @@ func (dcgs *DisaggregatedComputeGroupsController) holdReplicas(ctx context.Conte
 		for _, pod := range pods.Items {
 			if int32(extractOrdinal(pod.Name)) >= current && pod.DeletionTimestamp.IsZero() {
 				st.Spec.Replicas = ptr.To(current)
-				return &sc.ScaleInHeld{Err: condition.Wait(condition.ReasonWaitReplicas,
+				return &sc.ChangeHeld{Err: condition.Wait(condition.ReasonWaitReplicas,
 					fmt.Errorf("%s gets %d replicas after Pod %s of the last scale-in has stopped", est.Name, want, pod.Name))}, nil
 			}
 		}
@@ -113,7 +113,7 @@ func (dcgs *DisaggregatedComputeGroupsController) holdForGracefulAction(ctx cont
 	return sc.HoldScaleIn(est, st, problem, cause)
 }
 
-// waitForRemoval returns a ScaleInHeld error while FE still lists a backend of
+// waitForRemoval returns a ChangeHeld error while FE still lists a backend of
 // the pods from ordinal first up to end that has just been dropped. A pod that
 // starts now would find itself in that list and not join Doris.
 func (dcgs *DisaggregatedComputeGroupsController) waitForRemoval(ctx context.Context, cluster *dv1.DorisDisaggregatedCluster, sts string, first, end int32) error {
@@ -133,7 +133,7 @@ func (dcgs *DisaggregatedComputeGroupsController) waitForRemoval(ctx context.Con
 		return nil
 	}
 	wait := func(err error) error {
-		return &sc.ScaleInHeld{Err: condition.Wait(condition.ReasonWaitReplicas,
+		return &sc.ChangeHeld{Err: condition.Wait(condition.ReasonWaitReplicas,
 			fmt.Errorf("%s gets %d replicas after the backends of the last scale-in are gone from Doris: %w", sts, end, err))}
 	}
 	db, err := dcgs.getMasterSqlClient(ctx, cluster)

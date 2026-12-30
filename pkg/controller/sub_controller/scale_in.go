@@ -42,31 +42,31 @@ import (
 // then remains in SHOW FRONTENDS, and a voting FE still counts for the majority
 // that Doris needs to work. So the Operator asks Doris before it stops FE Pods.
 
-// ScaleInHeld is the error of a component that applied everything except a
-// smaller number of Pods.
-type ScaleInHeld struct{ Err error }
+// ChangeHeld is the error of a component that applied everything except one
+// change, for example a smaller number of Pods, which has to wait.
+type ChangeHeld struct{ Err error }
 
-func (h *ScaleInHeld) Error() string { return h.Err.Error() }
+func (h *ChangeHeld) Error() string { return h.Err.Error() }
 
-func (h *ScaleInHeld) Unwrap() error { return h.Err }
+func (h *ChangeHeld) Unwrap() error { return h.Err }
 
-func IsScaleInHeld(err error) bool {
-	var held *ScaleInHeld
+func IsChangeHeld(err error) bool {
+	var held *ChangeHeld
 	return errors.As(err, &held)
 }
 
-// NewScaleInHeld returns the ScaleInHeld error for a text and its cause. A cause
+// NewChangeHeld returns the ChangeHeld error for a text and its cause. A cause
 // that is classified keeps its reason.
-func NewScaleInHeld(text string, cause error) *ScaleInHeld {
+func NewChangeHeld(text string, cause error) *ChangeHeld {
 	held := &condition.Error{Reason: condition.ReasonScaleInBlocked, Err: fmt.Errorf("%s: %w", text, cause)}
 	if classified, ok := condition.From(cause); ok {
 		held.Reason, held.Waiting = classified.Reason, classified.Waiting
 	}
-	return &ScaleInHeld{held}
+	return &ChangeHeld{held}
 }
 
 // HoldScaleIn keeps the Pods of live in desired, so that the other changes can be
-// applied, and returns the ScaleInHeld error that says why. The target is the
+// applied, and returns the ChangeHeld error that says why. The target is the
 // current count if the user has taken back a scale-in that must end first.
 func HoldScaleIn(live, desired *appv1.StatefulSet, problem string, err error) error {
 	current, target := ptr.Deref(live.Spec.Replicas, 1), ptr.Deref(desired.Spec.Replicas, 1)
@@ -75,14 +75,14 @@ func HoldScaleIn(live, desired *appv1.StatefulSet, problem string, err error) er
 	if target == current {
 		text = fmt.Sprintf("%s cannot finish a scale-in that has begun", live.Name)
 	}
-	return NewScaleInHeld(text+", because "+problem, err)
+	return NewChangeHeld(text+", because "+problem, err)
 }
 
 // PrepareFrontendScaleIn removes the observers from Doris that have no Pod
 // with the smaller replica count of desired, and deletes their claims. It
 // returns a Block error if a voting FE would stop. If the observers cannot be
 // removed now, it keeps the Pods of live in desired, so that the other changes
-// can be applied, and returns a ScaleInHeld error.
+// can be applied, and returns a ChangeHeld error.
 func PrepareFrontendScaleIn(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, live, desired *appv1.StatefulSet, connect func() (*mysql.DB, error)) error {
 	current, target := ptr.Deref(live.Spec.Replicas, 1), ptr.Deref(desired.Spec.Replicas, 1)
 	if target >= current {

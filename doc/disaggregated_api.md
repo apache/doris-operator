@@ -1033,7 +1033,8 @@ k8s.io/apimachinery/pkg/api/resource.Quantity
 <em>(Optional)</em>
 <p>HeapMemory sets the initial and maximum FE heap for JDK 8 and 17.
 Use a positive whole number of MiB below limits.memory, e.g. 4Gi.
-Omit to follow the FE heap policy. Conflicts with explicit JVM options.</p>
+Omit to follow the FE heap policy. It replaces a heap size in fe.conf, and
+conflicts with JVM options in environment variables.</p>
 </td>
 </tr>
 <tr>

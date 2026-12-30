@@ -29,22 +29,17 @@ func TestFQDNModeValue(t *testing.T) {
 		config map[string]interface{}
 		value  string
 		set    bool
-		ddcIP  bool
 	}{
-		{"no fe.conf", map[string]interface{}{}, "", false, false},
-		{"key left out", map[string]interface{}{"http_port": "8030"}, "", false, false},
-		{"true", map[string]interface{}{"enable_fqdn_mode": "true"}, "true", true, false},
-		{"false", map[string]interface{}{"enable_fqdn_mode": " false "}, "false", true, true},
-		// The disaggregated FE image keeps only an exact false.
-		{"other case", map[string]interface{}{"enable_fqdn_mode": "False"}, "False", true, false},
+		{"no fe.conf", map[string]interface{}{}, "", false},
+		{"key left out", map[string]interface{}{"http_port": "8030"}, "", false},
+		{"true", map[string]interface{}{"enable_fqdn_mode": "true"}, "true", true},
+		{"false", map[string]interface{}{"enable_fqdn_mode": " false "}, "false", true},
+		{"other case", map[string]interface{}{"enable_fqdn_mode": "False"}, "False", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			value, set := FQDNModeValue(tc.config)
 			if value != tc.value || set != tc.set {
 				t.Fatalf("FQDNModeValue = %q, %v; want %q, %v", value, set, tc.value, tc.set)
-			}
-			if got := IsDisaggregatedFEIPMode(tc.config); got != tc.ddcIP {
-				t.Fatalf("IsDisaggregatedFEIPMode = %v, want %v", got, tc.ddcIP)
 			}
 		})
 	}

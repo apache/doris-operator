@@ -43,9 +43,7 @@ import (
 
 const (
 	helperName  = "doris-cgroup-helper"
-	configName  = "prepare-helper-config"
 	controlPath = "/doris-helper"
-	configPath  = "/var/lib/doris/helper-config"
 )
 
 // HelperRequirement names the first release that enables restartable init
@@ -55,9 +53,6 @@ const HelperRequirement = helperName + " needs Kubernetes 1.29 or later; set ena
 //go:embed helper-common.sh
 var helperCommon string
 
-//go:embed helper-config.sh
-var helperConfigScript string
-
 //go:embed helper.sh
 var helperScript string
 
@@ -66,9 +61,7 @@ var startScript string
 
 // AttachHelper adds the CPU helper when Workload Group is enabled for a
 // non-root BE, CN, or Compute container. Root containers keep the privileged
-// main container. It is called after configuration initializers, so the
-// helper's prepared config includes persistent runtime configuration and user
-// ConfigMaps.
+// main container.
 // helperResources are both the requests and the limits of the helper. A Pod is
 // Guaranteed only when every container, including restartable init sidecars,
 // requests exactly its limits, so unequal values would demote a Pod whose main
@@ -111,20 +104,18 @@ func attachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 		return fmt.Errorf("HelperConfigInvalid: the Doris entrypoint command is missing")
 	}
 	if slices.ContainsFunc(p.InitContainers, func(c corev1.Container) bool {
-		return c.Name == helperName || c.Name == configName
+		return c.Name == helperName
 	}) {
 		return fmt.Errorf("HelperConfigInvalid: a reserved helper init name is already in use")
 	}
 	for _, m := range main.VolumeMounts {
-		for _, reserved := range []string{controlPath, configPath} {
-			clean := path.Clean(m.MountPath)
-			if clean == reserved || strings.HasPrefix(clean, reserved+"/") || strings.HasPrefix(reserved, clean+"/") || clean == "/" {
-				return fmt.Errorf("HelperConfigInvalid: mount %s overlaps reserved path %s", m.MountPath, reserved)
-			}
+		clean := path.Clean(m.MountPath)
+		if clean == controlPath || strings.HasPrefix(clean, controlPath+"/") || strings.HasPrefix(controlPath, clean+"/") || clean == "/" {
+			return fmt.Errorf("HelperConfigInvalid: mount %s overlaps reserved path %s", m.MountPath, controlPath)
 		}
 	}
 	for _, v := range p.Volumes {
-		if v.Name == "doris-helper" || v.Name == "doris-helper-config" || v.Name == "doris-host-cgroup" {
+		if v.Name == "doris-helper" || v.Name == "doris-host-cgroup" {
 			return fmt.Errorf("volume name %s is reserved", v.Name)
 		}
 	}
@@ -155,20 +146,7 @@ func attachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 	p.NodeSelector[corev1.LabelOSStable] = string(corev1.Linux)
 	p.Volumes = append(p.Volumes,
 		corev1.Volume{Name: "doris-helper", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{Medium: corev1.StorageMediumMemory}}},
-		corev1.Volume{Name: "doris-helper-config", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}},
 		corev1.Volume{Name: "doris-host-cgroup", VolumeSource: corev1.VolumeSource{HostPath: &corev1.HostPathVolumeSource{Path: "/sys/fs/cgroup", Type: ptr.To(corev1.HostPathDirectory)}}})
-	config := corev1.Container{Name: configName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy, SecurityContext: operatorresource.UnprivilegedInitSecurityContext(main.SecurityContext), Resources: main.Resources,
-		Command:                  []string{"/bin/bash", "-ec", shellCommand(helperCommon + "\n" + helperConfigScript), "prepare-helper-config", source},
-		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
-		VolumeMounts:             []corev1.VolumeMount{{Name: "doris-helper-config", MountPath: "/helper-config"}},
-	}
-	for _, m := range main.VolumeMounts {
-		if path.Clean(m.MountPath) == path.Clean(source) {
-			m.ReadOnly = true
-			config.VolumeMounts = append(config.VolumeMounts, m)
-		}
-	}
-	p.InitContainers = append(p.InitContainers, config)
 	h := corev1.Container{Name: helperName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
 		RestartPolicy: ptr.To(corev1.ContainerRestartPolicyAlways), Command: []string{"/bin/bash", "-ec", shellCommand(helperCommon + "\n" + helperScript)},
 		TerminationMessagePolicy: corev1.TerminationMessageFallbackToLogsOnError,
@@ -180,14 +158,12 @@ func attachHelper(st *appsv1.StatefulSet, workloadGroup bool) error {
 		ReadinessProbe:           helperProbe("ready", 2, 1),
 	}
 	p.InitContainers = append(p.InitContainers, h)
-	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: "doris-helper", MountPath: controlPath, MountPropagation: ptr.To(corev1.MountPropagationHostToContainer)}, corev1.VolumeMount{Name: "doris-helper-config", MountPath: configPath})
-	setEnv(main, "CONFIGMAP_MOUNT_PATH", configPath)
-	original := append(append([]string{}, main.Command...), main.Args...)
-	main.Command = []string{"/bin/bash", "-ec", shellCommand(helperCommon + "\n" + startScript), "doris-helper-start"}
-	if main.TerminationMessagePolicy == "" || main.TerminationMessagePolicy == corev1.TerminationMessageReadFile {
-		main.TerminationMessagePolicy = corev1.TerminationMessageFallbackToLogsOnError
+	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: "doris-helper", MountPath: controlPath, MountPropagation: ptr.To(corev1.MountPropagationHostToContainer)})
+	if err := operatorresource.PrepareConfig(p, main, "be", ""); err != nil {
+		return fmt.Errorf("HelperConfigInvalid: %w", err)
 	}
-	main.Args = original
+	// It completes be.conf when the helper has set up the CPU control, so it runs last.
+	operatorresource.RunBeforeDoris(main, "/bin/bash", "-ec", shellCommand(helperCommon+"\n"+startScript), "doris-helper-start")
 	return nil
 }
 

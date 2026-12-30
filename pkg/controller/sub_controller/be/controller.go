@@ -112,8 +112,9 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	if err := be.PrepareRestart(ctx, dcr, v1.Component_BE, oldStatus, config, source, st); err != nil {
-		return err
+	restart := be.PrepareRestart(ctx, be.APIReader, dcr, v1.Component_BE, oldStatus, config, source, st)
+	if restart != nil && !sub_controller.IsChangeHeld(restart) {
+		return restart
 	}
 	if err := be.PublishSharedConfig(ctx, dcr, st, v1.Component_BE, source); err != nil {
 		return err
@@ -127,7 +128,7 @@ func (be *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 		return err
 	}
 
-	return nil
+	return restart
 }
 
 func (be *Controller) UpdateComponentStatus(cluster *v1.DorisCluster) error {

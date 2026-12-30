@@ -114,7 +114,8 @@ const (
 	// FEs, or that the Operator cannot remove the nodes that leave from Doris.
 	ReasonScaleInBlocked = "ScaleInBlocked"
 	// ReasonWaitReplicas is a normal wait of a new replica count for the end of
-	// an earlier change, such as a rolling update.
+	// an earlier change, such as a rolling update, or of a restart for a changed
+	// configuration for a Pod that is not Ready.
 	ReasonWaitReplicas = "WaitReplicas"
 	// ReasonPVCDeleted means that a PVC was deleted while its Pod runs. The Pod
 	// keeps the volume, and the data on it are lost when the Pod stops.

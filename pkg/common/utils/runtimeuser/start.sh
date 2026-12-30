@@ -18,9 +18,12 @@
 
 set -euo pipefail
 
-conf_dir=$CONFIGMAP_MOUNT_PATH
-input="$conf_dir/.doris-helper-be.conf"
-[[ -r "$input" ]] || { echo 'HelperConfigInvalid: missing prepared be.conf' >&2; exit 1; }
+conf=/var/lib/doris/config-prepared/be.conf
+configured_path=$(be_setting "$conf" doris_cgroup_cpu_path)
+if [[ -n "$configured_path" && "$configured_path" != /doris-helper/cgroup ]]; then
+ echo 'HelperConfigInvalid: doris_cgroup_cpu_path must be empty or /doris-helper/cgroup' >&2
+ exit 1
+fi
 start=$(process_start_time /proc "$$")
 request="$$:$start"
 printf '%s\n' "$request" > /doris-helper/request/process
@@ -36,7 +39,7 @@ for ((i=0;i<120;i++)); do
 done
 $ready || { echo 'HelperHandshakeTimeout: CPU delegation and its propagated bind mount were not ready within 120s; check the helper logs' >&2; exit 1; }
 
-configured=$(be_setting "$input" num_cores)
+configured=$(be_setting "$conf" num_cores)
 if [[ "$configured" =~ ^\$\{([a-zA-Z_][a-zA-Z_0-9]*)\}$ ]]; then
  variable=${BASH_REMATCH[1]}
  configured=${!variable-}
@@ -48,8 +51,9 @@ elif [[ -n "$configured" && ! "$configured" =~ ^[-+]?0+$ && ! "$configured" =~ ^
  echo 'HelperConfigInvalid: the effective num_cores must be an integer' >&2
  exit 1
 fi
-sed '/^[[:space:]]*num_cores[[:space:]]*=/d' "$input" > "$conf_dir/be.conf"
-printf '\nnum_cores = %s\n' "$cores" >> "$conf_dir/be.conf"
+sed -E '/^[[:space:]]*(doris_cgroup_cpu_path|num_cores)[[:space:]]*=/d' "$conf" > "$conf.new"
+printf '\ndoris_cgroup_cpu_path = /doris-helper/cgroup\nnum_cores = %s\n' "$cores" >> "$conf.new"
+mv "$conf.new" "$conf"
 # The image entrypoints honor BE_CPU_LIMIT by appending a later assignment.
 # With delegation enabled the verified quota or user value governs.
 unset BE_CPU_LIMIT

@@ -40,10 +40,9 @@ import (
 )
 
 const (
-	RuntimeDir   = "/var/lib/doris/runtime-config"
-	storeDir     = ".doris-runtime-config"
-	configVolume = "runtime-config-prepared"
-	initName     = "prepare-runtime-config"
+	RuntimeDir = "/var/lib/doris/runtime-config"
+	storeDir   = ".doris-runtime-config"
+	initName   = "prepare-runtime-config"
 )
 
 //go:embed prepare.sh
@@ -326,57 +325,28 @@ func preparePod(st *appsv1.StatefulSet, main *corev1.Container, kind string, s s
 			return block("runtimeConfigPersistence needs the name %s for its own init container. Rename yours", initName)
 		}
 	}
-	for _, v := range pod.Volumes {
-		if v.Name == configVolume {
-			return block("runtimeConfigPersistence needs the name %s for its own volume. Rename yours", configVolume)
-		}
-	}
-	source := "/etc/doris"
-	for _, e := range main.Env {
-		if e.Name == "CONFIGMAP_MOUNT_PATH" && e.Value != "" {
-			source = e.Value
-		}
-	}
-	init := corev1.Container{
-		Name: initName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
-		Command: []string{"/bin/bash", "-ec", prepareScript},
-		Env: []corev1.EnvVar{
-			{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}},
-			{Name: "RUNTIME_COMPONENT", Value: kind}, {Name: "RUNTIME_BASE", Value: kind + ".conf"}, {Name: "RUNTIME_HOME", Value: home(kind)},
-		},
-		SecurityContext: resource.UnprivilegedInitSecurityContext(main.SecurityContext), Resources: main.Resources,
-		VolumeMounts: []corev1.VolumeMount{
-			{Name: s.Volume, MountPath: "/runtime-store", SubPath: s.SubPath},
-			{Name: configVolume, MountPath: "/runtime-prepared"},
-		},
-	}
-	foundSource := false
-	for i := range main.VolumeMounts {
-		m := &main.VolumeMounts[i]
+	source := resource.ConfigMountPath(main)
+	for _, m := range main.VolumeMounts {
 		switch path.Clean(m.MountPath) {
-		case path.Clean(source):
-			src := *m
-			src.MountPath = "/runtime-source"
-			src.ReadOnly = true
-			init.VolumeMounts = append(init.VolumeMounts, src)
-			m.Name = configVolume
-			m.ReadOnly = false
-			m.SubPath = ""
-			m.SubPathExpr = ""
-			foundSource = true
 		case RuntimeDir:
 			return block("runtimeConfigPersistence needs the directory %s for itself. Mount volume %s at another one", RuntimeDir, m.Name)
 		case home(kind) + "/conf":
 			return block("runtimeConfigPersistence cannot work with volume %s at %s. Mount it at %s", m.Name, m.MountPath, source)
 		}
 	}
-	if !foundSource {
-		main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: configVolume, MountPath: source})
+	if err := resource.PrepareConfig(pod, main, kind, "component="+kind+"\n"+prepareScript); err != nil {
+		return block("%w", err)
 	}
-	pod.Volumes = append(pod.Volumes, corev1.Volume{Name: configVolume, VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}})
 	main.VolumeMounts = append(main.VolumeMounts, corev1.VolumeMount{Name: s.Volume, MountPath: RuntimeDir, SubPathExpr: s.directory("$(POD_NAME)")})
-	// The initializer must not run the image's normal entrypoint.
-	pod.InitContainers = append(pod.InitContainers, init)
+	// If the directory does not exist, Kubernetes creates it for root, and a non-root Doris
+	// cannot write to it.
+	pod.InitContainers = append(pod.InitContainers, corev1.Container{
+		Name: initName, Image: main.Image, ImagePullPolicy: main.ImagePullPolicy,
+		Command:         []string{"/bin/bash", "-ec", `mkdir -p "/runtime-store/` + storeDir + `/$POD_NAME"`},
+		Env:             []corev1.EnvVar{{Name: "POD_NAME", ValueFrom: &corev1.EnvVarSource{FieldRef: &corev1.ObjectFieldSelector{FieldPath: "metadata.name"}}}},
+		SecurityContext: resource.UnprivilegedInitSecurityContext(main.SecurityContext), Resources: main.Resources,
+		VolumeMounts: []corev1.VolumeMount{{Name: s.Volume, MountPath: "/runtime-store", SubPath: s.SubPath}},
+	})
 	return nil
 }
 

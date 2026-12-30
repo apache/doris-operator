@@ -109,8 +109,13 @@ func (w *nodesWorld) setOnline(value string) {
 
 func (w *nodesWorld) expectOnline(when, value string) {
 	w.t.Helper()
+	w.expectSetting(when, "online", value)
+}
+
+func (w *nodesWorld) expectSetting(when, key, value string) {
+	w.t.Helper()
 	for _, name := range w.members() {
-		if got := w.nodes[name].settings["online"]; got != value {
+		if got := w.nodes[name].settings[key]; got != value {
 			w.t.Errorf("%s: %s has the setting %q, want %q", when, name, got, value)
 		}
 	}

@@ -54,7 +54,7 @@ func TestResourceMetricCountsSidecarsLikeTheHPA(t *testing.T) {
 	}
 	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "cn-0", Namespace: "ns"},
 		Spec: core.PodSpec{
-			InitContainers: []core.Container{{Name: "prepare-helper-config", Resources: cpu("1")},
+			InitContainers: []core.Container{{Name: "default-init", Resources: cpu("1")},
 				{Name: "doris-cgroup-helper", RestartPolicy: &always, Resources: cpu("100m")}},
 			Containers: []core.Container{{Name: "cn", Resources: cpu("500m")}}},
 		Status: core.PodStatus{StartTime: &metav1.Time{Time: now.Add(-time.Hour)}}}

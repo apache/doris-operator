@@ -50,7 +50,7 @@ func TestScaleInRequiresManagementCredentials(t *testing.T) {
 			desired.Spec.Replicas = ptr.To(int32(3))
 			fc, _ := newFeController(t, live)
 			err := fc.prepareScaleIn(context.Background(), cluster, desired, nil)
-			if !sc.IsScaleInHeld(err) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "legacy-password") {
+			if !sc.IsChangeHeld(err) || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "legacy-password") {
 				t.Fatalf("expected the scale-in to wait for %q, got %v", tc.want, err)
 			}
 			if got := *desired.Spec.Replicas; got != 4 {

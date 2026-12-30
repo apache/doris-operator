@@ -15,6 +15,10 @@ limit correctly. Verify the effective heap on your supported image/cgroup
 combination. The 80% heap budget leaves roughly 20% of the limit for other
 container memory usage.
 
+For example, FE with a limit of 8Gi has a heap of about 6.4 GiB, and not the
+8 GiB that the image sets. To give it 8 GiB, set `heapMemory: 8Gi` with a higher
+limit, such as 10Gi, as the next section shows.
+
 No adaptation is performed without a memory limit. `requests.memory` is not a
 heap budget. BE JVM settings are independent.
 
@@ -34,13 +38,18 @@ spec:
 ```
 
 Specify a positive whole number of MiB strictly below `limits.memory`. Leave
-room for native allocations, thread stacks and other non-heap memory. An
-explicit heap uses the image's JVM options for each supported JDK, replacing
-only the heap flags. Use an image that defines the options for the JDK it runs.
-Remove `JAVA_OPTS` and `JAVA_OPTS_FOR_JDK_17` from your own FE configuration
-and environment before setting this field. Conflicting settings, a missing
-limit or an unsupported installation path block the change. Check the cluster
-conditions and the `prepare-fe-heap` init container log.
+room for native allocations, thread stacks and other non-heap memory.
+
+The Operator replaces only the heap flags in `JAVA_OPTS` and
+`JAVA_OPTS_FOR_JDK_17`. It keeps the other JVM options of your `fe.conf`, or
+those of the image if your `fe.conf` leaves the entry out. `heapMemory` wins over
+a heap size in `fe.conf`. The Operator cannot change a heap in an environment
+variable, so remove `JAVA_OPTS` and `JAVA_OPTS_FOR_JDK_17` from `envVars` first.
+
+Such a variable, a missing limit or an unsupported installation path block the
+change. The condition of the cluster says why, and the running FEs keep their
+heap, also when they restart. If FE does not start, see the log of its `fe`
+container.
 
 Setting `heapMemory` opts in to this fixed size even on a `legacy` cluster.
 Changing or clearing it can roll FE Pods. Clearing it restores the recorded
@@ -53,14 +62,12 @@ Both charts take `feSpec.heapMemory`. In the `doris` chart use
 `doris-disaggregated` use `feSpec.resources.limits.memory`. The chart
 renders the limit as `spec.feSpec.limits.memory` in either case.
 
-When no fixed heap is set, the disaggregated chart supplies JDK 17 options
-even for clusters without a heap initializer. With a memory limit it uses the
-80% settings above. Without a limit it retains the previous 8192 MiB setting.
-Upgrading this chart can therefore change the heap on the next FE start even
-for a legacy cluster. Plan the change during a maintenance window and check
-the effective JVM flags. When a fixed heap is set the chart leaves the JVM
-entry to the Operator. Using this option with an older Operator or CRD can
-leave JDK 17 without its required options.
+The disaggregated chart always sets `JAVA_OPTS_FOR_JDK_17` in `fe.conf`. With a
+memory limit, the entry has the 80% settings above. Without a limit, it has the
+previous 8192 MiB. Upgrading this chart can therefore change the heap on the next
+FE start even for a legacy cluster. Plan the change during a maintenance window
+and check the effective JVM flags. With `heapMemory`, the Operator replaces the
+heap in this entry. An older Operator ignores the field.
 
 ## User configuration
 
@@ -69,12 +76,15 @@ example, setting `JAVA_OPTS_FOR_JDK_17` preserves that exact value, whether it
 uses fixed or percentage heap sizes. The operator does not merge defaults into
 that entry or override it even if it equals an old image default. An omitted
 entry is populated from the corresponding image default, if the image has it.
-ConfigMaps and image files are never edited. Other files in the configuration
-mount are copied along with `fe.conf`.
+ConfigMaps and image files are never edited.
 
-The standard `/etc/doris` configuration directory (or a literal
-`CONFIGMAP_MOUNT_PATH`) is prepared using a same-image init container and an
-`emptyDir`. Direct mounts over the FE home/conf directory and custom
+FE then reads a copy of `fe.conf`, which its container prepares at each start. If
+FE cannot start because of a wrong setting, correct the ConfigMap. The container
+reads it when it starts again, and you do not have to delete the Pod. The copy is
+in the standard `/etc/doris` configuration directory (or a literal
+`CONFIGMAP_MOUNT_PATH`), a read-only `emptyDir` in memory with links to your other
+files, which are mounted below `/var/lib/doris/config-source`. Direct mounts over
+the FE home/conf directory and custom
 `DORIS_HOME`/`DORIS_ROOT` environments remain user-managed. Explicit JVM
 environment entries are also left alone; whether the image startup script
 honors them is unchanged. Prefer `fe.conf` for overrides.

@@ -36,6 +36,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/tools/record"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
@@ -73,7 +74,7 @@ func prepareBEConfig(d *SubDefaultController, cluster *dorisv1.DorisCluster, old
 		return nil, err
 	}
 	st := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "test-be", Namespace: cluster.Namespace}}
-	return st, d.PrepareRestart(ctx, cluster, dorisv1.Component_BE, old, config, source, st)
+	return st, d.PrepareRestart(ctx, d.K8sclient, cluster, dorisv1.Component_BE, old, config, source, st)
 }
 
 func TestUnchangedConfigDoesNotRestartDuringConcurrentDdcParsing(t *testing.T) {
@@ -309,6 +310,69 @@ func TestConfigRolloutAcceptsCorrectionsWhileUnready(t *testing.T) {
 	next, err := prepareBEConfig(d, cluster, old)
 	if err != nil || next.Spec.Template.Annotations[CoreConfigHashAnnotation] != expected || cluster.Status.BEStatus.ComponentCondition.Phase != dorisv1.Available {
 		t.Fatalf("duplicate rollout after retry: %v", err)
+	}
+}
+
+// Kubernetes restarts the Pods from the last one down, and waits for each new Pod. So a Pod that
+// does not work stops the restart only if it comes before one that works.
+func TestConfigRestartWaitsOnlyForABrokenPodBelow(t *testing.T) {
+	for _, tc := range []struct{ pods, waitsFor string }{
+		{pods: "+++"}, {pods: "++x"}, {pods: "++-"}, {pods: "+xx"}, {pods: "xxx"}, {pods: "---"}, {pods: "x"}, {pods: ""},
+		{pods: "x++", waitsFor: "test-be-0 is not Ready"},
+		{pods: "+x+", waitsFor: "test-be-1 is not Ready"},
+		{pods: "xx+", waitsFor: "test-be-1 is not Ready"},
+		{pods: "x+x", waitsFor: "test-be-0 is not Ready"},
+		{pods: "-++", waitsFor: "test-be-0 does not exist"},
+	} {
+		t.Run(tc.pods, func(t *testing.T) {
+			d, c, cluster, cm := configRestartFixture(t)
+			ctx := context.Background()
+			old := *cluster.Status.BEStatus.DeepCopy()
+			labels := map[string]string{"app": "be"}
+			var live appsv1.StatefulSet
+			if err := c.Get(ctx, client.ObjectKey{Name: "test-be", Namespace: "test"}, &live); err != nil {
+				t.Fatal(err)
+			}
+			live.UID = "statefulset"
+			live.Spec = appsv1.StatefulSetSpec{Replicas: ptr.To(int32(len(tc.pods))), Selector: &metav1.LabelSelector{MatchLabels: labels}}
+			live.Spec.Template.Annotations = map[string]string{CoreConfigHashAnnotation: old.CoreConfigMapHashValue}
+			if err := c.Update(ctx, &live); err != nil {
+				t.Fatal(err)
+			}
+			for i, state := range tc.pods {
+				if state == '-' {
+					continue
+				}
+				pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("test-be-%d", i), Namespace: "test", Labels: labels,
+					OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(&live, appsv1.SchemeGroupVersion.WithKind("StatefulSet"))}},
+					Status: corev1.PodStatus{Phase: corev1.PodRunning, Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}}}
+				if state == '+' {
+					pod.Status.Conditions[0].Status = corev1.ConditionTrue
+				}
+				if err := c.Create(ctx, pod); err != nil {
+					t.Fatal(err)
+				}
+			}
+			cm.Data["be.conf"] = "component_marker=be\nheartbeat_service_port=9150\n"
+			if err := c.Update(ctx, cm); err != nil {
+				t.Fatal(err)
+			}
+			st, err := prepareBEConfig(d, cluster, old)
+			hash := cluster.Status.BEStatus.CoreConfigMapHashValue
+			if tc.waitsFor == "" {
+				if err != nil || hash == old.CoreConfigMapHashValue || st.Spec.Template.Annotations[CoreConfigHashAnnotation] != hash {
+					t.Fatalf("the restart did not begin: %v", err)
+				}
+				return
+			}
+			held, ok := condition.From(err)
+			if !IsChangeHeld(err) || !ok || held.Reason != condition.ReasonWaitReplicas || !strings.Contains(err.Error(), "but "+tc.waitsFor) {
+				t.Fatalf("got the error %v", err)
+			}
+			if hash != old.CoreConfigMapHashValue || st.Spec.Template.Annotations[CoreConfigHashAnnotation] != hash {
+				t.Errorf("the restart is not kept for later: %+v", st.Spec.Template.Annotations)
+			}
+		})
 	}
 }
 

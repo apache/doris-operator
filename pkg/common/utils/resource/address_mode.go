@@ -39,14 +39,6 @@ func FQDNModeValue(config map[string]interface{}) (string, bool) {
 	return strings.TrimSpace(s), true
 }
 
-// IsDisaggregatedFEIPMode reports whether a fe.conf from a ConfigMap starts
-// a disaggregated FE in IP mode. The disaggregated FE image adds
-// enable_fqdn_mode = true unless the file sets it to false.
-func IsDisaggregatedFEIPMode(config map[string]interface{}) bool {
-	v, ok := FQDNModeValue(config)
-	return ok && v == "false"
-}
-
 // FEStartMode returns the mode, START_MODEL_FQDN or START_MODEL_IP, for which
 // the Operator built the FE Pod of a DorisCluster. The readiness probe of FQDN
 // mode looks up the hostname. Releases before 26.0.0, which did not set
