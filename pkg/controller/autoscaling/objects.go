@@ -139,6 +139,10 @@ func (p *Pool) readPods(ctx context.Context) error {
 		pod := &pods.Items[i]
 		matches := sel.Matches(labels.Set(pod.Labels))
 		if matches != metav1.IsControlledBy(pod, st) {
+			if matches && strings.HasPrefix(pod.Name, st.Name+"-") {
+				// Somebody has deleted the workload. Its Pods end, or the new one adopts them.
+				return Wait("WaitingForPods", fmt.Errorf("Pod %s belongs to a StatefulSet %s that has been deleted", pod.Name, st.Name))
+			}
 			return errors.New("selector does not exclusively cover this StatefulSet")
 		}
 		if matches {
@@ -541,17 +545,20 @@ func (p *Pool) mark(ctx context.Context, enable bool) error {
 	return p.Client.Patch(ctx, p.STS, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
 }
 
+// Guard reports a wait if the parent, the workload or the Pod that leaves has
+// changed since the pass read them. A Pod that is down has no part in the step.
 func (p *Pool) Guard(ctx context.Context) error {
-	if p.Status.Action == nil || p.Pod(p.Status.Action.Ordinal) == nil {
-		return errors.New("missing action or pod")
+	objs := []client.Object{p.Owner, p.STS}
+	if pod := p.Pod(p.Status.Action.Ordinal); pod != nil {
+		objs = append(objs, pod)
 	}
-	for _, obj := range []client.Object{p.Owner, p.STS, p.Pod(p.Status.Action.Ordinal)} {
+	for _, obj := range objs {
 		latest := obj.DeepCopyObject().(client.Object)
 		if err := p.Client.Get(ctx, client.ObjectKeyFromObject(obj), latest); err != nil {
 			return err
 		}
 		if latest.GetUID() != obj.GetUID() || latest.GetResourceVersion() != obj.GetResourceVersion() || !latest.GetDeletionTimestamp().IsZero() {
-			return errors.New("pool snapshot changed, retrying")
+			return Wait("Retrying", fmt.Errorf("%s changed since it was read", obj.GetName()))
 		}
 	}
 	return nil
@@ -561,26 +568,26 @@ func Matches(st *app.StatefulSet, parent client.Object, key string) bool {
 	return st.Annotations[Marker] == string(parent.GetUID())+"/"+key
 }
 
-// ReconcileCount is the only automatic scale-up path. Never send a lower
-// count through normal apply, graceful deletion or manual SQL. In-flight
-// actions also hold back template changes to this workload.
+// ReconcileCount is the only automatic scale-up path. It returns true if the
+// workload must not change otherwise in this pass. If not, it keeps the live
+// count in desired, so that all other changes are applied: they can be what a
+// member needs to start.
 func ReconcileCount(ctx context.Context, c client.Client, reader client.Reader, owner client.Object, desired, existing *app.StatefulSet, key string, status *api.Status) (bool, error) {
 	pool := Find(status, key)
 	if pool == nil || pool.CommittedReplicas == 0 {
-		if existing.Annotations[Marker] != "" {
-			return true, nil
-		}
+		return existing.Annotations[Marker] != "", nil
+	}
+	if !Matches(existing, owner, key) || pool.WorkloadUID != existing.UID || existing.Spec.Replicas == nil {
+		return true, nil
+	}
+	a, n := pool.Action, *existing.Spec.Replicas
+	if a != nil && n == a.From && (a.Stage == "Submitted" || a.Stage == "Decommissioning") && pool.Phase == a.Stage && pool.Reason != "ProgressDeadlineExceeded" {
+		// Members do not restart while another one hands its work over to them.
+		return true, nil
+	}
+	if a == nil || a.Stage != "Adding" || n != a.From || n != pool.CommittedReplicas || a.To != n+1 || pool.Phase == "Blocked" {
+		desired.Spec.Replicas = ptr.To(n)
 		return false, nil
-	}
-	if !Matches(existing, owner, key) || pool.WorkloadUID != existing.UID || existing.Spec.Replicas == nil || *existing.Spec.Replicas != pool.CommittedReplicas || pool.Phase == "Blocked" {
-		return true, nil
-	}
-	a := pool.Action
-	if a == nil {
-		return desired.Spec.Replicas == nil || *desired.Spec.Replicas != pool.CommittedReplicas, nil
-	}
-	if a.Stage != "Adding" || a.From != pool.CommittedReplicas || a.To != a.From+1 || desired.Spec.Replicas == nil || *desired.Spec.Replicas != a.To {
-		return true, nil
 	}
 	live := owner.DeepCopyObject().(client.Object)
 	if err := reader.Get(ctx, client.ObjectKeyFromObject(owner), live); err != nil {

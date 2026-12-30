@@ -37,9 +37,12 @@ import (
 func TestElasticityListsAllMissingAPIs(t *testing.T) {
 	q := resource.MustParse("8")
 	policy := func(pool string) *api.Policy {
-		return &api.Policy{MinReplicas: 1, MaxReplicas: 4, Warmup: &api.Warmup{VerifyPerformance: true}, Metrics: []v2.MetricSpec{{Type: v2.ExternalMetricSourceType,
-			External: &v2.ExternalMetricSource{Metric: v2.MetricIdentifier{Name: "query_demand", Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"cluster": "test", "pool": pool}}},
-				Target: v2.MetricTarget{Type: v2.AverageValueMetricType, AverageValue: &q}}}}}
+		metric := func(name string) v2.MetricSpec {
+			return v2.MetricSpec{Type: v2.ExternalMetricSourceType,
+				External: &v2.ExternalMetricSource{Metric: v2.MetricIdentifier{Name: name, Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"cluster": "test", "pool": pool}}},
+					Target: v2.MetricTarget{Type: v2.AverageValueMetricType, AverageValue: &q}}}
+		}
+		return &api.Policy{MinReplicas: 1, MaxReplicas: 4, Metrics: []v2.MetricSpec{metric("query_demand"), metric("load_demand")}}
 	}
 	cluster := dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "test", Namespace: "ns"}}
 	cluster.Spec.ComputeGroups = []dd.ComputeGroup{{UniqueId: "cg1", Elasticity: policy("cg1")}, {UniqueId: "cg2", Elasticity: policy("cg2")}}
@@ -61,7 +64,7 @@ func TestElasticityListsAllMissingAPIs(t *testing.T) {
 			`; external.metrics.k8s.io/v1beta1 (discovery: `}},
 		{"one external metric missing", []*metav1.APIResourceList{hpa, external}, []string{
 			`missing APIs: autoscaling.doris.apache.org/v1alpha1 (discovery: `,
-			`; external.metrics.k8s.io/v1beta1/doris_compute_group_performance_verified`}},
+			`; external.metrics.k8s.io/v1beta1/load_demand`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := &fakediscovery.FakeDiscovery{Fake: &clienttesting.Fake{Resources: tc.resources}}

@@ -1946,32 +1946,6 @@ spec:
                             enabled:
                               type: boolean
                           type: object
-                        warmup:
-                          properties:
-                            mode:
-                              enum:
-                              - Disabled
-                              - FollowDoris
-                              - Explicit
-                              type: string
-                            tables:
-                              items:
-                                properties:
-                                  database:
-                                    type: string
-                                  partition:
-                                    type: string
-                                  table:
-                                    type: string
-                                required:
-                                - database
-                                - table
-                                type: object
-                              maxItems: 32
-                              type: array
-                            verifyPerformance:
-                              type: boolean
-                          type: object
                       required:
                       - maxReplicas
                       - metrics
@@ -13318,8 +13292,6 @@ spec:
                               type: string
                             backendId:
                               type: string
-                            balanceHash:
-                              type: string
                             cloudUniqueId:
                               type: string
                             containerId:
@@ -13337,8 +13309,6 @@ spec:
                               type: string
                             idleSince:
                               format: date-time
-                              type: string
-                            jobId:
                               type: string
                             lastProgress:
                               format: date-time
@@ -13369,9 +13339,6 @@ spec:
                             startedAt:
                               format: date-time
                               type: string
-                            tableIndex:
-                              format: int32
-                              type: integer
                             to:
                               format: int32
                               type: integer
@@ -13381,32 +13348,6 @@ spec:
                                 it had been idle. The drain then needs a longer quiet window.
                               format: date-time
                               type: string
-                            warmup:
-                              properties:
-                                mode:
-                                  enum:
-                                  - Disabled
-                                  - FollowDoris
-                                  - Explicit
-                                  type: string
-                                tables:
-                                  items:
-                                    properties:
-                                      database:
-                                        type: string
-                                      partition:
-                                        type: string
-                                      table:
-                                        type: string
-                                    required:
-                                    - database
-                                    - table
-                                    type: object
-                                  maxItems: 32
-                                  type: array
-                                verifyPerformance:
-                                  type: boolean
-                              type: object
                           required:
                           - cooldown
                           - from
@@ -13417,8 +13358,6 @@ spec:
                           - startedAt
                           - to
                           type: object
-                        balanceType:
-                          type: string
                         committedReplicas:
                           format: int32
                           type: integer

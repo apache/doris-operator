@@ -30,13 +30,10 @@ import (
 	"testing"
 	"time"
 
-	"github.com/DATA-DOG/go-sqlmock"
 	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dd "github.com/apache/doris-operator/api/disaggregated/v1"
 	dc "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
-	gomysql "github.com/go-sql-driver/mysql"
-	"github.com/jmoiron/sqlx"
 	app "k8s.io/api/apps/v1"
 	core "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -44,79 +41,11 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
-	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
-
-// A cancelled, failed or vanished one-time warmup must neither be submitted
-// again nor wedge the step: Paused ends the step at its committed count.
-func TestEndedWarmupNeedsPausedAndIsNeverResubmitted(t *testing.T) {
-	const show = "SHOW WARM UP JOB WHERE ID = 123"
-	for _, tc := range []struct {
-		name   string
-		stage  string
-		mode   string
-		rows   *sqlmock.Rows
-		reason string
-		done   bool
-	}{
-		{name: "cancelled job blocks with a way out", stage: "Warming", mode: api.Auto, rows: sqlmock.NewRows([]string{"JobId", "Status"}).AddRow("123", "CANCELLED"), reason: "WarmupFailed"},
-		{name: "vanished job blocks with a way out", stage: "Warming", mode: api.Auto, rows: sqlmock.NewRows([]string{"JobId", "Status"}), reason: "WarmupFailed"},
-		{name: "unknown submission blocks with a way out", stage: "SubmittingWarmup", mode: api.Auto, reason: "SubmissionUnknown"},
-		{name: "Paused ends a cancelled job's step", stage: "Warming", mode: api.Paused, rows: sqlmock.NewRows([]string{"JobId", "Status"}).AddRow("123", "CANCELLED"), done: true},
-		{name: "Paused ends a step whose submission is unknown", stage: "SubmittingWarmup", mode: api.Paused, done: true},
-		{name: "rejected submission keeps its reason", stage: "WarmupRejected", mode: api.Auto, reason: "WarmupFailed"},
-		{name: "Paused ends a step whose submission FE rejected", stage: "WarmupRejected", mode: api.Paused, done: true},
-		{name: "running job keeps warming", stage: "Warming", mode: api.Paused, rows: sqlmock.NewRows([]string{"JobId", "Status"}).AddRow("123", "RUNNING")},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer raw.Close()
-			if tc.rows != nil {
-				mock.ExpectQuery(show).WillReturnRows(tc.rows)
-			}
-			pol := policy()
-			pol.Mode = tc.mode
-			recorder := record.NewFakeRecorder(4)
-			warm := &api.Warmup{Mode: "Explicit", Tables: []api.Table{{Database: "sales", Table: "hot"}, {Database: "sales", Table: "cold"}}}
-			p := &Pool{Owner: &dd.DorisDisaggregatedCluster{}, Policy: pol, engine: &Engine{recorder: recorder}, now: time.Now(),
-				Status: &api.PoolStatus{Key: "cg/cg1", Action: &api.Action{From: 2, To: 3, Stage: tc.stage, Warmup: warm, JobID: "123"}}}
-			if tc.stage == "SubmittingWarmup" || tc.stage == "WarmupRejected" {
-				p.Status.Action.JobID = ""
-			}
-			err = p.VerifyGroup(context.Background(), &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}, "cg1", nil)
-			if err := mock.ExpectationsWereMet(); err != nil {
-				t.Fatal(err)
-			}
-			a := p.Status.Action
-			if tc.done {
-				if err != nil || a.Stage != "Completed" || a.TableIndex != 2 || a.JobID != "" {
-					t.Fatalf("step not ended: %v %+v", err, a)
-				}
-				if e := <-recorder.Events; !strings.Contains(e, "ElasticityWarmupAbandoned") {
-					t.Fatalf("missing event %q", e)
-				}
-				return
-			}
-			if tc.reason == "" {
-				if err != nil || a.Stage != "Warming" {
-					t.Fatalf("running job changed: %v %+v", err, a)
-				}
-				return
-			}
-			var b *blockErr
-			if !errors.As(err, &b) || b.reason != tc.reason || !strings.Contains(err.Error(), "Set mode to Paused to keep 3 replicas") || a.Stage == "Completed" {
-				t.Fatalf("got %v, want %s with a way out", err, tc.reason)
-			}
-		})
-	}
-}
 
 // A step is approved only while the Operator can write the target status that
 // the HPA reads; without that permission the pool blocks with a reason that
@@ -161,6 +90,7 @@ func TestFailSeparatesWaitsFromBlocks(t *testing.T) {
 		{fmt.Errorf("wrapped: %w", Wait("WaitingForDrain", errors.New("waiting for zero wal_total_count"))), "Verifying", "WaitingForDrain", "wal_total_count"},
 		{Blocked("DirectTrafficSuspected", errors.New("work came back")), "Blocked", "DirectTrafficSuspected", "work came back"},
 		{errors.New("MS query failed"), "Blocked", "SafetyCheckFailed", "MS query failed"},
+		{fmt.Errorf("apply: %w", apierrors.NewConflict(schema.GroupResource{Group: "apps", Resource: "statefulsets"}, "s", errors.New("changed"))), "Verifying", "Retrying", "changed"},
 		{&meta.NoKindMatchError{GroupKind: schema.GroupKind{Group: "autoscaling.doris.apache.org", Kind: "DorisScaleTarget"}}, "Blocked", "Unsupported", targetCRD},
 		{fmt.Errorf("status: %w", apierrors.NewForbidden(schema.GroupResource{Group: "autoscaling.doris.apache.org", Resource: "dorisscaletargets/status"}, "t", errors.New("RBAC"))),
 			"Blocked", "PermissionDenied", "forbidden"},
@@ -231,8 +161,9 @@ func TestReturningWorkNeedsLongQuietWindow(t *testing.T) {
 	port, _ := strconv.Atoi(portString)
 	start := time.Now()
 	p := &Pool{now: start, STS: &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "c-cn"}},
-		Pods:   map[string]*core.Pod{"c-cn-1": {ObjectMeta: metav1.ObjectMeta{Name: "c-cn-1"}, Status: core.PodStatus{PodIP: host}}},
-		Status: &api.PoolStatus{Action: &api.Action{From: 2, To: 1, Ordinal: 1, Endpoint: "c-cn-1:9050"}}}
+		Pods: map[string]*core.Pod{"c-cn-1": {ObjectMeta: metav1.ObjectMeta{Name: "c-cn-1"}, Status: core.PodStatus{PodIP: host,
+			ContainerStatuses: []core.ContainerStatus{{Name: "cn", State: core.ContainerState{Running: &core.ContainerStateRunning{}}}}}}},
+		Status: &api.PoolStatus{Key: "cn", Action: &api.Action{From: 2, To: 1, Ordinal: 1, Endpoint: "c-cn-1:9050"}}}
 	beat := 0
 	check := func(after time.Duration) (bool, error) {
 		t.Helper()
@@ -295,49 +226,52 @@ func TestReturningWorkNeedsLongQuietWindow(t *testing.T) {
 	}
 }
 
-func TestArbitrationLetsPendingScaleOutGoFirst(t *testing.T) {
+// Groups add members independently of each other. They remove them one after the
+// other, but a step that is stuck does not hold back the other groups.
+func TestArbitration(t *testing.T) {
 	at := func(s int) *metav1.Time { t := metav1.NewTime(time.Unix(int64(s), 0)); return &t }
-	pool := func(key string, waited int, up bool) *Pool {
-		return &Pool{upPending: up, Status: &api.PoolStatus{Key: key, WaitingSince: at(waited)}}
+	planned := func(key string, waited int, from, to int32) *Pool {
+		return &Pool{Status: &api.PoolStatus{Key: key, Phase: "Stable", CommittedReplicas: from, WaitingSince: at(waited), Action: &api.Action{From: from, To: to, Stage: "plan"}}}
 	}
-	down := &api.Action{From: 3, To: 2}
-	upPlan := &api.Action{From: 2, To: 3}
+	working := func(key, phase, reason string, committed int32) *Pool {
+		return &Pool{Status: &api.PoolStatus{Key: key, Phase: phase, Reason: reason, CommittedReplicas: committed, Action: &api.Action{From: 3, To: 2, Stage: "Decommissioning"}}}
+	}
 	for _, tc := range []struct {
-		name   string
-		busy   bool
-		pools  []*Pool
-		plans  map[int]*api.Action
-		winner int
-		queued string
+		name    string
+		pools   []*Pool
+		started string
+		queued  string
 	}{
-		{name: "nothing starts beside a step in progress", busy: true, pools: []*Pool{pool("cg/a", 1, false)}, plans: map[int]*api.Action{0: down}, winner: -1, queued: "in progress"},
-		{name: "a finished pool that still wants more holds back a scale-in", pools: []*Pool{pool("cg/a", 9, true), pool("cg/b", 1, false)}, plans: map[int]*api.Action{1: down}, winner: -1, queued: "a scale-out of cg/a goes first"},
-		{name: "a scale-out beats an older scale-in", pools: []*Pool{pool("cg/a", 9, false), pool("cg/b", 1, false)}, plans: map[int]*api.Action{0: upPlan, 1: down}, winner: 0, queued: "a scale-out of cg/a goes first"},
-		{name: "a pending scale-out does not hold back another scale-out", pools: []*Pool{pool("cg/a", 9, true), pool("cg/b", 1, false)}, plans: map[int]*api.Action{1: upPlan}, winner: 1},
-		{name: "the longest waiting scale-in goes first", pools: []*Pool{pool("cg/a", 9, false), pool("cg/b", 1, false)}, plans: map[int]*api.Action{0: down, 1: {From: 4, To: 3}}, winner: 1, queued: "cg/b goes first"},
-		{name: "a lone scale-in goes", pools: []*Pool{pool("cg/a", 9, false), pool("cg/b", 1, false)}, plans: map[int]*api.Action{1: down}, winner: 1},
+		{"scale-outs start at once", []*Pool{planned("cg/a", 9, 2, 3), planned("cg/b", 1, 2, 3)}, "cg/a cg/b", ""},
+		{"a scale-in does not hold back a scale-out", []*Pool{working("cg/a", "Decommissioning", "", 3), planned("cg/b", 1, 2, 3)}, "cg/b", ""},
+		{"a scale-out does not hold back a scale-in", []*Pool{planned("cg/a", 9, 2, 3), planned("cg/b", 1, 3, 2)}, "cg/a cg/b", ""},
+		{"one scale-in after the other", []*Pool{working("cg/a", "Decommissioning", "", 3), planned("cg/b", 1, 3, 2)}, "", "cg/b: the scale-in of cg/a goes first"},
+		{"the longest waiting scale-in goes first", []*Pool{planned("cg/a", 9, 3, 2), planned("cg/b", 1, 4, 3)}, "cg/b", "cg/a: the scale-in of cg/b goes first"},
+		{"a blocked scale-in holds nobody back", []*Pool{working("cg/a", "Blocked", "StatementFailed", 3), planned("cg/b", 1, 3, 2)}, "cg/b", ""},
+		{"nor does an overdue one", []*Pool{working("cg/a", "Decommissioning", "ProgressDeadlineExceeded", 3), planned("cg/b", 1, 3, 2)}, "cg/b", ""},
+		{"nor one whose member has gone", []*Pool{working("cg/a", "Balancing", "", 2), planned("cg/b", 1, 3, 2)}, "cg/b", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			plans := map[*Pool]*api.Action{}
-			for i, a := range tc.plans {
-				plans[tc.pools[i]] = a
-			}
-			got := arbitrate(tc.busy, tc.pools, plans)
-			want := (*Pool)(nil)
-			if tc.winner >= 0 {
-				want = tc.pools[tc.winner]
-			}
-			if got != want {
-				t.Fatalf("winner %v, want %v", got, want)
-			}
-			queued := ""
 			for _, p := range tc.pools {
-				if p.Status.Reason == "Queued" {
-					queued = p.Status.Message
+				if p.Status.Action.Stage == "plan" {
+					plans[p], p.Status.Action = p.Status.Action, nil
 				}
 			}
-			if !strings.Contains(queued, tc.queued) || tc.queued == "" && queued != "" {
-				t.Fatalf("queued message %q, want %q", queued, tc.queued)
+			var started, queued []string
+			for _, p := range arbitrate(tc.pools, plans) {
+				started = append(started, p.Status.Key)
+			}
+			for _, p := range tc.pools {
+				if p.Status.Reason == "Queued" {
+					queued = append(queued, p.Status.Key+": "+p.Status.Message)
+				}
+			}
+			if got := strings.Join(started, " "); got != tc.started {
+				t.Errorf("started %q, want %q", got, tc.started)
+			}
+			if got := strings.Join(queued, " "); got != tc.queued {
+				t.Errorf("queued %q, want %q", got, tc.queued)
 			}
 		})
 	}
@@ -446,158 +380,6 @@ func TestScaleInAllowed(t *testing.T) {
 	p.Behavior = nil
 	if !scaleInAllowed(p) {
 		t.Fatal("nil behavior refused")
-	}
-}
-
-// Only a missing or old performance window is a wait. A metrics API error,
-// such as a missing permission, or a failed window blocks the pool.
-func TestPerformanceGateSeparatesWaitsFromFailures(t *testing.T) {
-	ctx := context.Background()
-	for _, tc := range []struct {
-		status int
-		body   string
-		wait   bool
-		block  bool
-	}{
-		{200, `{"items":[]}`, true, false},
-		{404, `{"kind":"Status"}`, true, false},
-		{403, `{"kind":"Status"}`, false, true},
-		{200, `{"items":[{"timestamp":"%s","value":"0"}]}`, false, true},
-		{200, `{"items":[{"timestamp":"%s","value":"1"}]}`, false, false},
-	} {
-		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			w.WriteHeader(tc.status)
-			body := tc.body
-			if strings.Contains(body, "%s") {
-				body = fmt.Sprintf(body, time.Now().UTC().Format(time.RFC3339))
-			}
-			fmt.Fprint(w, body)
-		}))
-		p := &Pool{engine: &Engine{metrics: metricReader{server.URL, server.Client()}}, now: time.Now().Add(time.Second),
-			Owner: &dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "c"}}, STS: &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Namespace: "ns"}},
-			Pods: map[string]*core.Pod{"x": {}}, Status: &api.PoolStatus{Key: "cg/cg1", ComputeGroupID: "id"}}
-		err := p.performance(ctx)
-		server.Close()
-		_, wait := waiting(err)
-		var b *blockErr
-		if wait != tc.wait || errors.As(err, &b) != tc.block || !tc.wait && !tc.block && err != nil {
-			t.Errorf("%d %s: %v", tc.status, tc.body, err)
-		}
-	}
-}
-
-// A WARM UP that FE rejects reports FE's own error as WarmupFailed, because no
-// job exists; only a lost answer leaves the submission unknown.
-func TestWarmupSubmissionSeparatesRejectionsFromLostAnswers(t *testing.T) {
-	const query = "WARM UP COMPUTE GROUP `cg1` WITH TABLE `sales`.`nosuch`"
-	for _, tc := range []struct {
-		name     string
-		expect   func(*sqlmock.ExpectedQuery)
-		reason   string
-		contains string
-		id       string
-	}{
-		{"FE rejects the table", func(q *sqlmock.ExpectedQuery) {
-			q.WillReturnError(&gomysql.MySQLError{Number: 1105, Message: "errCode = 2, detailMessage = Unknown table 'nosuch'"})
-		}, "WarmupFailed", "Unknown table 'nosuch'", ""},
-		{"FE rejects the partition", func(q *sqlmock.ExpectedQuery) {
-			q.WillReturnError(&gomysql.MySQLError{Number: 1105, Message: "errCode = 2, detailMessage = The partition p_nosuch doesn't exist"})
-		}, "WarmupFailed", "The partition p_nosuch doesn't exist", ""},
-		{"forwarding to the master failed", func(q *sqlmock.ExpectedQuery) {
-			q.WillReturnError(&gomysql.MySQLError{Number: 1105, Message: "errCode = 2, detailMessage = failed to forward stmt to master: read timed out"})
-		}, "SubmissionUnknown", "does not show whether the master FE created the job", ""},
-		{"answer lost", func(q *sqlmock.ExpectedQuery) { q.WillReturnError(errors.New("connection reset by peer")) }, "SubmissionUnknown", "connection reset by peer", ""},
-		{"no JobId", func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(sqlmock.NewRows([]string{"JobId"})) }, "SubmissionUnknown", "returned 0 rows", ""},
-		{"accepted", func(q *sqlmock.ExpectedQuery) { q.WillReturnRows(sqlmock.NewRows([]string{"JobId"}).AddRow("123")) }, "", "", "123"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			raw, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
-			if err != nil {
-				t.Fatal(err)
-			}
-			defer raw.Close()
-			tc.expect(mock.ExpectQuery(query))
-			p := &Pool{Status: &api.PoolStatus{Key: "cg/cg1", Action: &api.Action{From: 2, To: 3, Stage: "SubmittingWarmup"}}}
-			id, err := p.submitWarmup(&mysql.DB{DB: sqlx.NewDb(raw, "mysql")}, query)
-			if tc.reason == "" {
-				if err != nil || id != tc.id {
-					t.Fatalf("got %q %v", id, err)
-				}
-				return
-			}
-			if reason, ok := BlockReason(err); !ok || reason != tc.reason || !strings.Contains(err.Error(), tc.contains) || !strings.Contains(err.Error(), "Paused to keep 3 replicas") {
-				t.Fatalf("got %v, want %s with %q", err, tc.reason, tc.contains)
-			}
-		})
-	}
-}
-
-// A WARM UP that FE rejected stays WarmupFailed on later passes and after a
-// restart, with FE's answer while the status still has it, and is never sent
-// again.
-func TestRejectedWarmupKeepsItsReason(t *testing.T) {
-	ctx := context.Background()
-	const query = "WARM UP COMPUTE GROUP `cg1` WITH TABLE `sales`.`nosuch`"
-	raw, mock, err := sqlmock.New(sqlmock.QueryMatcherOption(sqlmock.QueryMatcherEqual))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer raw.Close()
-	mock.ExpectQuery(query).WillReturnError(&gomysql.MySQLError{Number: 1105, Message: "errCode = 2, detailMessage = Unknown table 'nosuch'"})
-	s := runtime.NewScheme()
-	for _, add := range []func(*runtime.Scheme) error{core.AddToScheme, app.AddToScheme, dd.AddToScheme} {
-		if err := add(s); err != nil {
-			t.Fatal(err)
-		}
-	}
-	owner := &dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Name: "ddc", Namespace: "ns", UID: "owner"}}
-	st := &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "ddc-cg1", Namespace: "ns", UID: "sts"}}
-	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "ddc-cg1-2", Namespace: "ns", UID: "pod"}}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(owner, st, pod).Build()
-	for _, obj := range []client.Object{owner, st, pod} {
-		if err := c.Get(ctx, client.ObjectKeyFromObject(obj), obj); err != nil {
-			t.Fatal(err)
-		}
-	}
-	saves := 0
-	warm := &api.Warmup{Mode: "Explicit", Tables: []api.Table{{Database: "sales", Table: "nosuch"}}}
-	pol := policy()
-	pol.Mode = api.Auto
-	p := &Pool{Client: c, Owner: owner, STS: st, Pods: map[string]*core.Pod{pod.Name: pod}, Policy: pol, now: time.Now(),
-		Save:   func(context.Context) error { saves++; return nil },
-		Status: &api.PoolStatus{Key: "cg/cg1", Action: &api.Action{From: 2, To: 3, Ordinal: 2, Stage: "VerifyingService", Warmup: warm}}}
-	db := &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}
-	err = p.VerifyGroup(ctx, db, "cg1", nil)
-	if reason, ok := BlockReason(err); !ok || reason != "WarmupFailed" || !strings.Contains(err.Error(), "Unknown table 'nosuch'") ||
-		p.Status.Action.Stage != "WarmupRejected" || saves != 2 {
-		t.Fatalf("submission: %v, stage %s, saves %d", err, p.Status.Action.Stage, saves)
-	}
-	first := err.Error()
-	// The next pass keeps FE's answer from the status it wrote.
-	p.lastMessage = first
-	if err := p.VerifyGroup(ctx, db, "cg1", nil); err == nil || err.Error() != first {
-		t.Fatalf("next pass: got %v, want %q", err, first)
-	}
-	// Without that message, for example after a lost status update, the
-	// statement is still named.
-	p.lastMessage = ""
-	err = p.VerifyGroup(ctx, db, "cg1", nil)
-	if reason, ok := BlockReason(err); !ok || reason != "WarmupFailed" ||
-		!strings.Contains(err.Error(), "FE rejected "+query+" during step 2->3; its answer is in the first ElasticityBlocked Warning event") {
-		t.Fatalf("without the message: %v", err)
-	}
-	if err := mock.ExpectationsWereMet(); err != nil {
-		t.Fatal(err)
-	}
-}
-
-// An unknown warmup submission blocks with the same typed reason and way out
-// whether it is noticed at once or after a restart.
-func TestUnknownWarmupSubmissionBlocksAtOnce(t *testing.T) {
-	p := &Pool{Status: &api.PoolStatus{Key: "cg/cg1", Action: &api.Action{From: 2, To: 3, Stage: "SubmittingWarmup"}}}
-	err := p.submissionUnknown("the submission returned no unique JobId")
-	if reason, ok := BlockReason(err); !ok || reason != "SubmissionUnknown" || !strings.Contains(err.Error(), "returned no unique JobId") || !strings.Contains(err.Error(), "Set mode to Paused to keep 3 replicas") {
-		t.Fatalf("got %v", err)
 	}
 }
 

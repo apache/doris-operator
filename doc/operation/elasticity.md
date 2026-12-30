@@ -16,10 +16,11 @@ Helm uses `computeGroupOverrides.<name>.elasticity` and `cnSpec.elasticity`.
 Keep the full group list on updates. The classic chart enables the legacy
 CN HPA by default. To migrate, pin the old HPA at its live count, align
 `replicas`, disable `cnSpec.autoScalingPolicy.enable`, and wait for the old
-HPA to disappear before adding the policy. Keep
-`cnSpec.autoScalingPolicy.enable: false` in your values after you release
-the pool and remove `elasticity`: the chart default `true` creates the
-legacy HPA again.
+HPA to disappear before adding the policy. A CN with both settings is a
+configuration problem: `Reconciled` reports `InvalidConfiguration`, and the
+CNs stay as they are until you remove one of them. Keep
+`cnSpec.autoScalingPolicy.enable: false` in your values after you remove
+`elasticity`: the chart default `true` creates the legacy HPA again.
 
 Start with this fragment in a compute group. Keep its current replica
 count in the specified range and set a CPU request for the main container.
@@ -53,8 +54,7 @@ The Operator sends SQL as the cluster's management identity (`adminUser`,
 `authSecret` or `authSecretProviderClass`). Use `root`, or give that
 identity both ADMIN_PRIV and NODE_PRIV. With Doris 4.1.5, the Operator
 reads FE configuration with `ADMIN SHOW FRONTEND CONFIG` before it takes
-over a pool, which needs ADMIN_PRIV; ADMIN_PRIV also covers the USAGE and
-SELECT that `Explicit` warmup needs. In a local test, an identity with
+over a pool, which needs ADMIN_PRIV. In a local test, an identity with
 NODE_PRIV and USAGE on the group, but without ADMIN_PRIV, left the pool
 `Blocked` with `SafetyCheckFailed` and FE's `Access denied` message before
 the Operator changed anything. NODE_PRIV is needed to stop and restore CN
@@ -78,13 +78,17 @@ StatefulSet selector and observed count. In Observe mode the declared
 replica count still controls the workload.
 
 Change to `Auto` to transfer control at the current stable count. Each
-action changes one replica. Leave the declared count alone during Auto.
-The cooldown starts after the action finishes and defaults to 15 minutes
-for compute groups and 5 minutes for CN. A new action requires fresh
-metric samples, also after a rollout or restart of the pool. One action can
-run per parent. A scale-out goes first: while one pool cools down or waits
-for fresh samples with a recommendation above its count, the scale-ins of
-other pools show `reason: Queued`.
+action changes one replica. Leave the declared count alone during Auto. If
+somebody deletes the StatefulSet, the Operator creates it again with the last
+count of the pool. The cooldown starts after the action finishes and defaults
+to 15 minutes for compute groups and 5 minutes for CN. A new action requires
+fresh metric samples, also after a rollout or restart of the pool.
+
+Each pool scales out on its own. A new member that cannot start in one
+compute group does not hold back the other groups. Members leave a cluster
+one at a time: while a backend leaves one pool, the scale-ins of the other
+pools show `reason: Queued`. They go on once the StatefulSet has the lower
+count, or if that step needs attention.
 
 `maxReplicas` limits scale-out. If you lower it below the live count, the
 pool removes members only while scale-in is enabled and fresh demand fits
@@ -94,34 +98,41 @@ This differs from a plain HPA, which shrinks a workload at once.
 `phase: Blocked` and Warning events mean that the Operator needs attention.
 Expected waits keep their phase and show the reason: `WaitingForWorkload`,
 `WaitingForPods`, `WaitingForRegistration` for a member that became Ready
-less than five minutes ago, `WaitingForMetrics`, `WaitingForPerformance`,
-`WaitingForDrain` and `WaitingForFESync`. While the HPA keeps a
-recommendation because of its stabilization window or a rate policy, fresh
-samples may not support the step yet: the pool waits with
-`WaitingForMetrics` and quotes the HPA's reason. Right after demand changes,
-the HPA may not have reported that reason yet, so the pool waits up to 45
-seconds. It blocks only when fresh samples keep disagreeing with the HPA
-for no such reason. A step without progress
-for 15 minutes reports `ProgressDeadlineExceeded` with a Warning. When the
-cluster is not ready, the pool waits with `WaitingForCluster` and says why:
-the cluster controller has not reconciled the current generation or is
-blocked, for example by a quota or an invalid group (the pool quotes its
-`Reconciled` condition), a PVC permission migration is in progress, or a
-DDC rollout is unfinished. While the `VolumeExpansion` condition reports
+less than five minutes ago, `WaitingForMetrics`, `WaitingForBalance`,
+`WaitingForDrain` and `WaitingForFESync`. A step without progress for 15
+minutes reports `ProgressDeadlineExceeded` with a Warning that names what the
+step waits for. See
+[Leave a step that does not go on](#leave-a-step-that-does-not-go-on).
+
+The HPA keeps a recommendation during its stabilization window, under a rate
+policy and while the load is close to the target. Fresh samples may not
+support a step then: the pool waits with `WaitingForMetrics` and keeps its
+count. It waits in the same way while samples are missing or too old. It
+blocks when the metrics API refuses the request, for example because of a
+missing permission.
+
+When the cluster is not ready, the pool waits with `WaitingForCluster` and
+says why: the cluster controller has not reconciled the current generation or
+is blocked, for example by a quota or an invalid setting of this pool (the
+pool quotes the `Reconciled` condition), a PVC permission migration of this
+pool is in progress, or the meta service or the FEs of a
+DorisDisaggregatedCluster are not ready. What only other components wait for
+does not count. While the `VolumeExpansion` condition reports
 `ExpansionBlocked` for the pool's StatefulSet or one of its claims, the
 cluster controller does not create new members, so the pool does not start
 a scale-out and waits with `WaitingForCluster`; scale-in still works. If the
 cluster controller refuses a step that already started, before it adds a
 member, the step ends with a Warning event `ElasticityStepRefused` and the
-pool waits for two minutes before it plans again. While a new member is
-Pending, the message names the Pod, the scheduler's reason, a Pending PVC
-with its StorageClass (and whether that StorageClass exists) and the latest
-Warning event of the claim, such as `ProvisioningFailed`. Reading these
-needs the `get` and `list` permissions on events and `get` on StorageClasses
-that the Operator's ClusterRole grants; a single-namespace installation
-cannot read StorageClasses. During a change of `mode`, the pool shows
-`phase: SwitchingMode` until the HPA and scale target of the old mode are
-removed.
+pool waits for two minutes before it plans again.
+
+While a new member is Pending, the message names the Pod, the scheduler's
+reason, a Pending PVC with its StorageClass (and whether that StorageClass
+exists) and the latest Warning event of the claim, such as
+`ProvisioningFailed`. Reading these needs the `get` and `list` permissions on
+events and `get` on StorageClasses that the Operator's ClusterRole grants; a
+single-namespace installation cannot read StorageClasses. During a change of
+`mode`, the pool shows `phase: SwitchingMode` until the HPA and scale target
+of the old mode are removed.
 
 Events about a pool use the reason `Elasticity` followed by the phase, for
 example `ElasticityWaitingForDrain`; the message names the pool, the step
@@ -248,83 +259,84 @@ Set `scaleIn.enabled` to true only after these checks. Automatic compute
 group removal always uses MS decommission and all registered FE views,
 including when `enableDecommission` is false. CN requires automatic backend
 removal after decommission and waits for scheduling to stop before
-submission. Stopping and restoring CN scheduling needs NODE privilege. The
-Operator shows a failed statement in the pool status and sends it again.
-To cancel before submission, set the mode to `Paused`. The Operator then
-restores scheduling. Allow access to FE SQL, MS management HTTP for
-compute groups, BE HTTP metrics and BRPC bvars. Investigate uncertain
-submissions using the persisted action, FE audit log and MS state. If a
-compute group DECOMMISSION was recorded but neither MS nor FE shows it, for
-example because the Operator stopped in between, the pool reports
-`SubmissionUnknown` and names the statement. The Operator never sends it
-again: if the FE audit log does not contain it, submit it once by hand and
-the step continues. Never clear an action or force-delete its Pod to
-bypass a wait.
+submission. Stopping and restoring CN scheduling needs NODE privilege. Allow
+access to FE SQL, MS management HTTP for compute groups, BE HTTP metrics and
+BRPC bvars.
 
-Compute groups follow the Doris balance policy. `warmup.mode` defaults
-to `FollowDoris`. Neither this mode nor `Disabled` sends extra warmup SQL.
-With `FollowDoris`, a step completes when Doris has balanced the tablets.
-That does not mean that the caches of the new members are warm: with the
-group's `balance_type` set to `async_warmup`, Doris moves a tablet without
-its cache once `balance_warm_up_task_timeout` passes, and queries on the new
-member then read from object storage. Use `warmup.verifyPerformance` when a
-step must not end before the group performs as expected.
-For `Explicit`, give the management identity USAGE on the group and SELECT
-on each table. Specify up to 32 entries in `warmup.tables`, each with
-`database`, `table` and optionally `partition`. Check byte budgets before
-use. Expansion runs one job at a time and waits for its recorded JobId.
-The Operator observes tablet counts over three minutes. Verify the
-rebalancer and data placement separately, especially for colocated tables.
-The Operator never submits a job twice. Before a scale-out, while the HPA
-recommends more members, the Operator checks each entry of the list in FE
-(`information_schema.tables` and `SHOW PARTITIONS`, at most once a minute
-for the same list). A missing table or partition, or an FE error, blocks
-the scale-out with `WarmupFailed` before a member is added; correct
-`warmup.tables` and the pool continues. If FE cannot be reached, the check
-is left to the step. If FE rejects the statement during a step, for
-example because a table was dropped after the check, the pool reports
-`WarmupFailed` with FE's error until the step ends. A step keeps the table list that it
-started with, so a corrected `warmup.tables` applies from the next step. If the job is cancelled, fails or disappears, the pool also
-reports `WarmupFailed`; if a submission got no answer or no JobId was
-recorded, it reports `SubmissionUnknown`. An FE error about forwarding the
-statement to the master FE, a timeout or a lost connection also counts as
-no answer, because the master may have created the job. Set the mode to `Paused` to end the
-step at its new count without the remaining warmup. An event records this,
-and you can then release the pool or return to `Auto`. A `FINISHED` job only
-means that FE counted its batches as done. In Doris 4.1.5 a job also
-finishes when the BE could not download the files, for example when object
-storage is too slow ([apache/doris#72127](https://github.com/apache/doris/issues/72127)),
-so `FINISHED` does not prove a warm cache. Use `warmup.verifyPerformance`
-when that matters.
+Until the Operator sends the DECOMMISSION, a scale-in can still end without a
+change: when you set the mode to `Paused`, when the HPA no longer recommends
+it, or when anything unexpected happens to a member. A CN then gets queries
+and loads again. After the statement the backend leaves, because Doris cannot
+take a decommission back on a compute group. The step goes on to the end, also
+when you set the mode to `Paused`, and also when Pods of the pool restart: a
+restarted Pod is still the same backend, and the Operator removes no other
+one.
 
-Optional `warmup.verifyPerformance` requires a trusted external metric
-`doris_compute_group_performance_verified` selected by cluster and
-compute_group_id. Grant the Operator `list` on it like the other external
-metrics. Publish 1 only for a complete successful window per your P95,
-error and remote-read budgets. Omit the series on missing data. A missing
-or old window is a wait (`WaitingForPerformance`), including a metrics API
-that answers 404 because no series of the metric exists. A value other
-than 1 or another metrics API error, such as a missing permission, blocks
-the pool with `WarmupUnverified`. This check gates further actions. It does not roll
-back a completed step.
+If the connection breaks or the Operator stops while it sends the statement,
+the Operator looks in FE and MS whether the statement has arrived, and sends
+it again if not. If FE refuses the statement, the pool is `Blocked` with
+`StatementFailed` and FE's answer. The Operator asks again, so the step goes
+on once you have granted the privilege. `Paused` ends it too, because Doris
+has not begun.
 
-## Release before removing a group or downgrading
+## The end of a scale-out
 
-1. Set mode to `Paused`. Wait for the HPA to disappear and the action to finish.
-2. Set the declared count in the parent and deployment source to the live
-   count. Wait for `releaseReady: true`.
-3. Remove the policy. Verify that the pool record, target and
-   `autoscaling.doris.apache.org/managed-pool` annotation on the StatefulSet
-   have disappeared before changing manual replicas or reverting the binary.
+A CN step ends when every FE lists the new CN as alive. A step of a compute
+group ends when Doris has kept its tablets balanced for three minutes, by the
+FE settings `cloud_rebalance_number_threshold` and
+`cloud_rebalance_percent_threshold`. Until then the pool shows
+`WaitingForBalance` and the tablet count of each backend. New tables and
+partitions do not extend the wait. Only an imbalance does.
 
-An early removal can produce `ReleaseBlocked`. Restore the same pool key
-and policy, then follow the release steps. Resolve any unexpected changes
-of Pod, backend or workload identity before continuing.
+A finished step does not mean that the caches of the new members are warm.
+With the group's `balance_type` set to `async_warmup`, Doris moves a tablet
+without its cache once `balance_warm_up_task_timeout` passes, and queries on
+the new member then read from object storage. The Operator sends no warmup
+statements.
 
-A retirement stops for good when its member changes during the step: a new
-Pod UID, a restarted container, a new BackendId or endpoint, or a change of
-a retained member. The message names the ordinal and Pod and shows the
-recorded and the current values. The Operator sends no further SQL for this
-step. Check the backend in `SHOW BACKENDS`, the MS node list for compute
-groups, and the Pod's restarts before you decide how to finish the
-retirement by hand.
+## Leave a step that does not go on
+
+`status.elasticity.pools` and the Warning event name what the step waits for.
+Remove that cause if you can: the step then goes on by itself. Changes to the
+cluster definition are applied during a step, except to a pool while Doris
+decommissions one of its backends. For example, if no machine has room for a
+new member (`Insufficient memory`), a smaller request reaches the waiting Pod,
+and the step completes. The other members get the smaller request with a
+rolling restart, as after every change of the resources.
+
+Otherwise leave the step in one of these ways:
+
+- Set the mode to `Paused`. A scale-out ends at once and keeps the higher
+  count. A scale-in that has already lowered the count and waits for the
+  remaining members ends at once, too. The Operator removes no member, and
+  changes to the cluster definition still reach a member that has not started.
+- Reduce `maxReplicas`, or let the load fall. The Operator takes back a new
+  member whose container has never started and which Doris does not know. As
+  for every scale-in, `scaleIn.enabled` must be true.
+- Remove `elasticity`. The count then follows `replicas`, as described in the
+  next section.
+
+A backend that Doris already decommissions leaves in any case. If it stays in
+`SHOW BACKENDS`, look for the cause there and in the MS node list, for example
+tablets that no other backend of the group can take. If the backend is down for
+good, it takes longer: FE 4.1.5 waits three minutes for it each time it checks
+the decommission, and it moves some of the tablets of a compute group between
+two checks.
+
+## Stop autoscaling, remove a pool or downgrade
+
+Remove `elasticity` to stop autoscaling. The Operator removes the HPA, the
+target and the `autoscaling.doris.apache.org/managed-pool` annotation of the
+StatefulSet, and the count follows `replicas` again. **Set `replicas` to the
+count that you want in the same edit.** An old, lower value removes members at
+once. To keep the live count, read it from the StatefulSet. If the load can
+still change it, set the mode to `Paused` first and wait for
+`releaseReady: true`, which means that `replicas` equals the live count.
+
+If you remove the CNs or a compute group from the cluster definition, the
+Operator deletes them together with their HPA and target. This also works
+during a step.
+
+Before you downgrade to an Operator without autoscaling, remove `elasticity`
+from every pool. Verify that the HPAs, the targets and the `managed-pool`
+annotations have disappeared. Then change the binary.

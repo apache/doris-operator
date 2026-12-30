@@ -41,11 +41,11 @@ type (
 
 // Simulate replaces the connections to FE and the commands in Pods during a test.
 func Simulate(t *testing.T, connect ConnectFunc, exec ExecFunc) {
-	oldSQL, oldMaster, oldExec, oldSave := connectDoris, connectDorisMaster, execInPod, sc.ExecInPod
+	oldSQL, oldMaster, oldExec := connectDoris, connectDorisMaster, sc.ExecInPod
 	t.Cleanup(func() {
-		connectDoris, connectDorisMaster, execInPod, sc.ExecInPod = oldSQL, oldMaster, oldExec, oldSave
+		connectDoris, connectDorisMaster, sc.ExecInPod = oldSQL, oldMaster, oldExec
 	})
-	connectDoris, connectDorisMaster, execInPod, sc.ExecInPod = connect, connect, exec, exec
+	connectDoris, connectDorisMaster, sc.ExecInPod = connect, connect, exec
 }
 
 // NewSimulated returns the controller that New returns for a manager.

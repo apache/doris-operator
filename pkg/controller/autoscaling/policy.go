@@ -30,7 +30,6 @@ import (
 	"k8s.io/utils/ptr"
 )
 
-var identifier = regexp.MustCompile("^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 var metricName = regexp.MustCompile("^[a-zA-Z_:][a-zA-Z0-9_:.-]*$")
 
 func mode(p *api.Policy) string {
@@ -69,38 +68,6 @@ func Validate(p *api.Policy, key, cluster, groupID string) error {
 	}
 	if cooldown(p, key) < 0 {
 		return fmt.Errorf("cooldown must be nonnegative")
-	}
-	if w := p.Warmup; w != nil {
-		if key == "cn" {
-			return fmt.Errorf("warmup is only supported for compute groups")
-		}
-		switch w.Mode {
-		case "", "FollowDoris", "Explicit", "Disabled":
-		default:
-			return fmt.Errorf("invalid warmup.mode")
-		}
-		switch {
-		case w.Mode == "Explicit" && len(w.Tables) == 0:
-			return fmt.Errorf("warmup.mode Explicit needs at least one warmup.tables entry")
-		case w.Mode != "Explicit" && len(w.Tables) > 0:
-			return fmt.Errorf("warmup.tables is only used with warmup.mode Explicit")
-		case len(w.Tables) > 32:
-			return fmt.Errorf("warmup.tables has %d entries; at most 32 are allowed", len(w.Tables))
-		case w.Mode == "Disabled" && w.VerifyPerformance:
-			return fmt.Errorf("warmup.verifyPerformance needs warmup.mode FollowDoris or Explicit")
-		}
-		seen := map[api.Table]int{}
-		for i, t := range w.Tables {
-			if first, ok := seen[t]; ok {
-				return fmt.Errorf("warmup.tables[%d] repeats warmup.tables[%d]", i, first)
-			}
-			for _, f := range []struct{ field, name string }{{"database", t.Database}, {"table", t.Table}, {"partition", t.Partition}} {
-				if (f.name != "" || f.field != "partition") && !identifier.MatchString(f.name) {
-					return fmt.Errorf("warmup.tables[%d].%s %q is not a plain identifier: use letters, digits and _, start with a letter or _, at most 128 characters", i, f.field, f.name)
-				}
-			}
-			seen[t] = i
-		}
 	}
 	if len(p.Metrics) == 0 {
 		return fmt.Errorf("metrics must be nonempty")

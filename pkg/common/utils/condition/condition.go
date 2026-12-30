@@ -68,6 +68,20 @@ func NamesStatefulSet(message, sts string) bool {
 	return regexp.MustCompile(`(StatefulSet ` + name + `|-` + name + `-[0-9]+)($|[^-a-z0-9])`).MatchString(message)
 }
 
+// Concerns reports whether a condition message that lists components as "label:
+// text", in the order of the spec, matters to the component with this label. MS,
+// FE and the cluster as a whole matter to every component. A BE, CN, Broker or
+// compute group matters only to itself.
+func Concerns(message, label string) bool {
+	for _, other := range []string{"spec.beSpec", "spec.cnSpec", "spec.brokerSpec", "spec.computeGroups["} {
+		if strings.HasPrefix(message, other) {
+			// The end of a long message is missing.
+			return strings.Contains(message, label+":") || strings.HasSuffix(message, "...")
+		}
+	}
+	return true
+}
+
 // Reasons of the Reconciled condition. A blocking reason is also the reason
 // of the Warning event recorded for it.
 const (

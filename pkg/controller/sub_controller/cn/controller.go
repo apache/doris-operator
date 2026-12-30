@@ -19,11 +19,13 @@ package cn
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	"time"
 
 	dorisv1 "github.com/apache/doris-operator/api/doris/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/k8s"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/common/utils/runtimeuser"
@@ -61,7 +63,10 @@ func New(k8sclient client.Client, k8srecorder record.EventRecorder) *Controller 
 
 func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volumes *sub_controller.ExpansionReport) error {
 	if dcr.Spec.CnSpec != nil && dcr.Spec.CnSpec.AutoScalingPolicy != nil && (dcr.Spec.CnSpec.Elasticity != nil || scaling.Find(dcr.Status.Elasticity, "cn") != nil) {
-		return nil
+		if dcr.Spec.CnSpec.Elasticity != nil {
+			return condition.Block(condition.ReasonInvalidConfiguration, errors.New("spec.cnSpec: autoScalingPolicy and elasticity are both set; remove one of them"))
+		}
+		return nil // The pool of elasticity is still being released.
 	}
 	if dcr.Spec.CnSpec == nil {
 		if _, err := cn.ClearResources(ctx, dcr); err != nil {
@@ -149,7 +154,9 @@ func (cn *Controller) Sync(ctx context.Context, dcr *dorisv1.DorisCluster, volum
 
 	//create autoscaler.
 	if cnSpec.AutoScalingPolicy != nil {
-		err = cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, cnStatefulSet, dcr)
+		if err := cn.deployAutoScaler(ctx, *cnSpec.AutoScalingPolicy, cnStatefulSet, dcr); err != nil {
+			return err
+		}
 	}
 
 	return restart
@@ -246,25 +253,6 @@ func (cn *Controller) deployAutoScaler(ctx context.Context, policy dorisv1.AutoS
 }
 
 func (cn *Controller) ClearResources(ctx context.Context, dcr *dorisv1.DorisCluster) (bool, error) {
-	if dcr.Spec.CnSpec == nil && dcr.DeletionTimestamp.IsZero() {
-		if s := scaling.Find(dcr.Status.Elasticity, "cn"); s != nil && s.CommittedReplicas > 0 {
-			return true, nil
-		}
-		// Most clusters without cnSpec never had a CN, so do not ask the API
-		// server about it on every reconcile.
-		var reader client.Reader = cn.K8sclient
-		if cn.Reader != nil && dcr.Status.CnStatus != nil {
-			reader = cn.Reader
-		}
-		var live appv1.StatefulSet
-		if err := reader.Get(ctx, client.ObjectKey{Namespace: dcr.Namespace, Name: dorisv1.GenerateComponentStatefulSetName(dcr, dorisv1.Component_CN)}, &live); err == nil {
-			if live.Annotations[scaling.Marker] != "" {
-				return true, nil
-			}
-		} else if !apierrors.IsNotFound(err) {
-			return false, err
-		}
-	}
 	// clear autoscaler when autoscaler config deleted or the doriscluster deleted.
 	// guard the dereference, only calls ClearResources when CnSpec is nil.
 	if dcr.Spec.CnSpec == nil || dcr.Spec.CnSpec.AutoScalingPolicy == nil || !dcr.DeletionTimestamp.IsZero() {

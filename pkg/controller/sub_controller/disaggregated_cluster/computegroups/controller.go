@@ -607,32 +607,6 @@ func (dcgs *DisaggregatedComputeGroupsController) ClearResources(ctx context.Con
 		return false, err
 	}
 
-	if ddc.DeletionTimestamp.IsZero() {
-		for _, st := range stss {
-			if st.Annotations[scaling.Marker] != "" && ownerReference2ddc(&st, ddc) {
-				key := "cg/" + getUniqueIdFromClientObject(&st)
-				if s := scaling.Find(ddc.Status.Elasticity, key); s == nil || s.CommittedReplicas == 0 {
-					return true, nil
-				}
-			}
-		}
-		if ddc.Status.Elasticity != nil {
-			for _, s := range ddc.Status.Elasticity.Pools {
-				if s.CommittedReplicas == 0 {
-					continue
-				}
-				found := false
-				for _, cg := range ddc.Spec.ComputeGroups {
-					if "cg/"+cg.UniqueId == s.Key {
-						found = true
-					}
-				}
-				if !found {
-					return true, nil
-				}
-			}
-		}
-	}
 	//clear unused service and statefulset.
 	delSvcNames := dcgs.findUnusedSvcs(svcs, ddc)
 	delStsNames, delUniqueIds := dcgs.findUnusedStssAndUniqueIds(stss, ddc)

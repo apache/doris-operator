@@ -92,22 +92,9 @@ type Policy struct {
 	Behavior *v2.HorizontalPodAutoscalerBehavior `json:"behavior,omitempty"`
 	ScaleIn  ScaleIn                             `json:"scaleIn,omitempty"`
 	Cooldown *metav1.Duration                    `json:"cooldown,omitempty"`
-	Warmup   *Warmup                             `json:"warmup,omitempty"`
 }
 type ScaleIn struct {
 	Enabled bool `json:"enabled,omitempty"`
-}
-type Warmup struct {
-	// +kubebuilder:validation:Enum=Disabled;FollowDoris;Explicit
-	Mode              string `json:"mode,omitempty"`
-	VerifyPerformance bool   `json:"verifyPerformance,omitempty"`
-	// +kubebuilder:validation:MaxItems=32
-	Tables []Table `json:"tables,omitempty"`
-}
-type Table struct {
-	Database  string `json:"database"`
-	Table     string `json:"table"`
-	Partition string `json:"partition,omitempty"`
 }
 
 type Status struct {
@@ -137,7 +124,6 @@ type PoolStatus struct {
 	NextActionAt        *metav1.Time `json:"nextActionAt,omitempty"`
 	WaitingSince        *metav1.Time `json:"waitingSince,omitempty"`
 	ReleaseReady        bool         `json:"releaseReady,omitempty"`
-	BalanceType         string       `json:"balanceType,omitempty"`
 	Action              *Action      `json:"action,omitempty"`
 }
 
@@ -161,10 +147,6 @@ type Action struct {
 	Heartbeat     string          `json:"heartbeat,omitempty"`
 	IdleSince     *metav1.Time    `json:"idleSince,omitempty"`
 	AbsentSince   *metav1.Time    `json:"absentSince,omitempty"`
-	Warmup        *Warmup         `json:"warmup,omitempty"`
-	TableIndex    int32           `json:"tableIndex,omitempty"`
-	JobID         string          `json:"jobId,omitempty"`
-	BalanceHash   string          `json:"balanceHash,omitempty"`
 	StableSince   *metav1.Time    `json:"stableSince,omitempty"`
 	// TrafficAt records when work reappeared on the retiring backend after
 	// it had been idle. The drain then needs a longer quiet window.

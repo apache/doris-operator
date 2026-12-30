@@ -30,6 +30,7 @@ import (
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	"github.com/jmoiron/sqlx"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -375,9 +376,9 @@ func TestNewStatefulset_UsesDefaultRollingUpdateStrategy(t *testing.T) {
 
 func TestGracefulRolloutReconcile_DisablesGracefulActionWhenSentinelUnsupported(t *testing.T) {
 	dcgs, cluster, cg, cgStatus, desired, existing := newGracefulScaleDownTestObjects(t)
-	oldExecInPod := execInPod
-	t.Cleanup(func() { execInPod = oldExecInPod })
-	execInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
+	oldExecInPod := sc.ExecInPod
+	t.Cleanup(func() { sc.ExecInPod = oldExecInPod })
+	sc.ExecInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
 		return "", "missing sentinel", fmt.Errorf("unsupported sentinel")
 	}
 
@@ -401,9 +402,9 @@ func TestGracefulRolloutReconcile_DisablesGracefulActionWhenSentinelUnsupported(
 
 func TestGracefulRolloutReconcile_EnablesGracefulActionWhenSentinelSupported(t *testing.T) {
 	dcgs, cluster, cg, cgStatus, desired, existing := newGracefulScaleDownTestObjects(t)
-	oldExecInPod := execInPod
-	t.Cleanup(func() { execInPod = oldExecInPod })
-	execInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
+	oldExecInPod := sc.ExecInPod
+	t.Cleanup(func() { sc.ExecInPod = oldExecInPod })
+	sc.ExecInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
 		return "supported", "", nil
 	}
 
