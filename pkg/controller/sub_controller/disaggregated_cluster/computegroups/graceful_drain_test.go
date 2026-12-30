@@ -222,9 +222,9 @@ type recordedExec struct {
 func stubExecInPod(t *testing.T, drainStdout string, drainErr error) *[]recordedExec {
 	t.Helper()
 	calls := &[]recordedExec{}
-	oldExecInPod := execInPod
-	t.Cleanup(func() { execInPod = oldExecInPod })
-	execInPod = func(_ context.Context, _ *rest.Config, _, _, _ string, command []string, timeout time.Duration) (string, string, error) {
+	oldExecInPod := sc.ExecInPod
+	t.Cleanup(func() { sc.ExecInPod = oldExecInPod })
+	sc.ExecInPod = func(_ context.Context, _ *rest.Config, _, _, _ string, command []string, timeout time.Duration) (string, string, error) {
 		*calls = append(*calls, recordedExec{command: command, timeout: timeout})
 		if len(*calls) == 1 {
 			return "", "", nil

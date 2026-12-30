@@ -100,8 +100,6 @@ const (
 	quietRestarts  = 2
 )
 
-var execInPod = k8s.ExecInPod
-
 var errBackendNotFound = errors.New("backend not found")
 
 // startBEGraceScript starts stop_be.sh --grace in the background and returns
@@ -481,7 +479,7 @@ func (dcgs *DisaggregatedComputeGroupsController) triggerDrain(
 ) bool {
 	// Write the terminating sentinel first, so a kubelet-triggered restart inside the same
 	// terminating pod exits before starting a new BE generation.
-	sentinelStdout, sentinelStderr, sentinelErr := execInPod(ctx, restConfig,
+	sentinelStdout, sentinelStderr, sentinelErr := sc.ExecInPod(ctx, restConfig,
 		cluster.Namespace, ga.CurrentPod, beMainContainerName,
 		[]string{"sh", "-c", fmt.Sprintf("mkdir -p %s && touch %s", gracefulRuntimeMountPath, beTerminatingSentinelPath)},
 		execTimeout)
@@ -498,7 +496,7 @@ func (dcgs *DisaggregatedComputeGroupsController) triggerDrain(
 		ga.CurrentPod, ga.InitialPodUID, ga.InitialContainerID, ga.InitialBackendStartTime, ga.InitialBackendEpoch, ga.SentinelWritten)
 	// Do not wait for the drain inside the exec: the drain outlasts execTimeout,
 	// and a blocked reconcile cannot delete other drained pods in time.
-	stdout, stderr, execErr := execInPod(ctx, restConfig,
+	stdout, stderr, execErr := sc.ExecInPod(ctx, restConfig,
 		cluster.Namespace, ga.CurrentPod, beMainContainerName,
 		[]string{"sh", "-c", startBEGraceScript(stopBEGraceCommand, stopBEGraceOutputPath, stopBEGraceEarlyExitSeconds)},
 		execTimeout)
@@ -1029,7 +1027,7 @@ test -f /opt/apache-doris/be_disaggregated_entrypoint.sh &&
 grep -q "TERMINATING_SENTINEL_PATH" /opt/apache-doris/be_disaggregated_entrypoint.sh &&
 grep -q "exit_if_terminating_sentinel_exists" /opt/apache-doris/be_disaggregated_entrypoint.sh
 `}
-	stdout, stderr, err := execInPod(ctx, restConfig, cluster.Namespace, podName, beMainContainerName, cmd, execTimeout)
+	stdout, stderr, err := sc.ExecInPod(ctx, restConfig, cluster.Namespace, podName, beMainContainerName, cmd, execTimeout)
 	if err != nil {
 		return false, fmt.Sprintf("pod %s image does not support terminating sentinel, stdout=%q stderr=%q err=%v", podName, stdout, stderr, err)
 	}

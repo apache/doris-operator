@@ -75,7 +75,6 @@ func TestPolicyBoundaries(t *testing.T) {
 		"unknown source":  func(p *api.Policy) { p.Metrics[0].Type = "Unknown" },
 		"empty target":    func(p *api.Policy) { p.Metrics[0].External.Target.AverageValue = nil },
 		"mixed sources":   func(p *api.Policy) { p.Metrics[0].Resource = &v2.ResourceMetricSource{} },
-		"no warmup on cn": func(p *api.Policy) { p.Warmup = &api.Warmup{Mode: "Explicit"} },
 		"window":          func(p *api.Policy) { p.Behavior.ScaleDown.StabilizationWindowSeconds = ptr.To(int32(3601)) },
 	} {
 		bad := p.DeepCopy()
@@ -89,7 +88,11 @@ func TestPolicyBoundaries(t *testing.T) {
 	}
 }
 
-type recordingExecutor struct{ calls int }
+type recordingExecutor struct {
+	calls      int
+	refusal    string
+	registered bool
+}
 
 func (x *recordingExecutor) Inspect(_ context.Context, p *Pool) error {
 	p.Status.ServingReplicas = *p.STS.Spec.Replicas
@@ -100,12 +103,20 @@ func (x *recordingExecutor) Inspect(_ context.Context, p *Pool) error {
 	}
 	return nil
 }
-func (x *recordingExecutor) Advance(_ context.Context, p *Pool, approved bool) error {
-	if approved {
-		x.calls++
-		p.Stage("Decommissioning")
+func (x *recordingExecutor) Advance(_ context.Context, p *Pool, refusal string) error {
+	if x.refusal = refusal; p.Status.Action.Stage != "Draining" {
+		return nil
 	}
+	if refusal != "" {
+		p.Cancel(refusal)
+		return nil
+	}
+	x.calls++
+	p.Stage("Decommissioning")
 	return nil
+}
+func (x *recordingExecutor) Registered(context.Context, *Pool, int32) (bool, error) {
+	return x.registered, nil
 }
 
 func testPool(t *testing.T) (*Engine, *dc.DorisCluster, *app.StatefulSet) {
@@ -236,18 +247,19 @@ func TestObserveTakeoverOneStepAndRelease(t *testing.T) {
 	if *owner.Spec.CnSpec.Replicas != 4 {
 		t.Fatal("bootstrap replicas overwritten")
 	}
-	owner.Spec.CnSpec.Elasticity = nil
-	update()
-	if s = run(); s.Reason != "ReleaseBlocked" || *Effective(owner.Status.Elasticity, "cn", nil) != 3 {
-		t.Fatalf("lost ownership %+v", s)
-	}
-	owner.Spec.CnSpec.Elasticity = policy()
 	owner.Spec.CnSpec.Elasticity.Mode = api.Paused
+	update()
+	run()
+	if s = run(); s.Phase != api.Paused || s.ReleaseReady || *Effective(owner.Status.Elasticity, "cn", owner.Spec.CnSpec.Replicas) != 3 {
+		t.Fatalf("Paused changed the count: %+v", s)
+	}
 	owner.Spec.CnSpec.Replicas = ptr.To(int32(3))
 	update()
 	if s = run(); !s.ReleaseReady {
 		t.Fatalf("pause %+v", s)
 	}
+	// Without a policy the count follows replicas again, whatever it is.
+	owner.Spec.CnSpec.Replicas = ptr.To(int32(2))
 	owner.Spec.CnSpec.Elasticity = nil
 	update()
 	run()
@@ -350,20 +362,13 @@ func TestMetricRecheckRejectsMissingStaleAndRebound(t *testing.T) {
 	}
 }
 
-func TestIdentityAndWarmup(t *testing.T) {
+func TestPoolIdentity(t *testing.T) {
 	owner := &dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{UID: "uid", Name: "c"}}
 	p := Pool{Owner: owner, Status: &api.PoolStatus{Key: "cg/a_b"}}
 	first := p.childKey()
 	p.Status.Key = "cg/a-b"
 	if first == p.childKey() {
 		t.Fatal("normalized keys collided")
-	}
-	query, err := warmupSQL("bi", api.Table{Database: "sales", Table: "orders", Partition: "today"})
-	if err != nil || !strings.Contains(query, "PARTITION `today`") {
-		t.Fatal(query, err)
-	}
-	if _, err := warmupSQL("bi", api.Table{Database: "sales", Table: "orders", Partition: "x; drop table t"}); err == nil {
-		t.Fatal("accepted SQL text")
 	}
 }
 
@@ -395,10 +400,10 @@ func TestBEProbeRequestsBRPCConsoleOutput(t *testing.T) {
 	}
 }
 
-// While the HPA keeps a recommendation on purpose (stabilization window or
-// rate policy), fresh samples that do not support the step are a normal wait;
-// without such a reason the disagreement blocks the pool.
-func TestHPAHoldIsAWaitNotABlock(t *testing.T) {
+// The HPA keeps a recommendation during its stabilization window, under a rate
+// policy and while the load is within its tolerance. Samples that do not support
+// the step are a normal wait then, however long it takes.
+func TestUnsupportedRecommendationIsAWait(t *testing.T) {
 	ctx := context.Background()
 	e, owner, _ := testPool(t)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -444,21 +449,22 @@ func TestHPAHoldIsAWaitNotABlock(t *testing.T) {
 	if s := run(); s.Phase != "Observing" {
 		t.Fatalf("observe %+v", s)
 	}
-	recommend(5, "ScaleDownStabilized")
-	if s := run(); s.Phase != "Observing" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "the HPA still recommends 5 replicas (ScaleDownStabilized: held by the test)") ||
-		!strings.Contains(s.Message, "fresh samples do not support this step") {
-		t.Fatalf("a held recommendation blocked the pool: %+v", s)
+	for _, reason := range []string{"ScaleDownStabilized", "ReadyForNewScale"} {
+		recommend(5, reason)
+		if s := run(); s.Phase != "Observing" || s.Reason != "WaitingForMetrics" ||
+			s.Message != "the HPA recommends 5 replicas, but fresh samples do not support this step, so the pool stays at 4 for now" {
+			t.Fatalf("a recommendation with the reason %s that the samples do not support: %+v", reason, s)
+		}
 	}
-	recommend(5, "ReadyForNewScale")
-	// The HPA may not have synced the condition that explains its
-	// recommendation yet, so the first passes wait.
-	if s := run(); s.Phase != "Observing" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "waiting up to 45s for the HPA to report") {
-		t.Fatalf("a fresh disagreement blocked at once: %+v", s)
+	// A pool that needs help keeps Blocked, until the mode changes.
+	owner.Spec.CnSpec.Elasticity.Metrics = nil
+	if err := e.Update(ctx, owner); err != nil {
+		t.Fatal(err)
 	}
-	e.memo[string(owner.UID)+"/cn"].disagreeSince = time.Now().Add(-hpaGrace)
-	if s := run(); s.Phase != "Blocked" || s.Reason != "WaitingForMetrics" || !strings.Contains(s.Message, "fresh samples do not support this step") {
-		t.Fatalf("a real disagreement did not block: %+v", s)
+	if s := run(); s.Phase != "Blocked" {
+		t.Fatalf("a policy without metrics: %+v", s)
 	}
+	owner.Spec.CnSpec.Elasticity.Metrics = policy().Metrics
 	// A mode change never keeps the Blocked phase of the old mode while the
 	// old HPA and target are removed.
 	owner.Spec.CnSpec.Elasticity.Mode = api.Auto
@@ -637,40 +643,6 @@ func TestWaitingForPodsNamesThePodAndItsPVC(t *testing.T) {
 	}
 }
 
-// A CN pool has no meta service, so its messages send a DBA only to SHOW
-// BACKENDS.
-func TestMemberListsNameTheMSOnlyForComputeGroups(t *testing.T) {
-	if got := (&Pool{}).memberLists(); got != "SHOW BACKENDS" {
-		t.Fatalf("CN: %q", got)
-	}
-	if got := (&Pool{Group: &dd.ComputeGroup{UniqueId: "cg1"}}).memberLists(); got != "SHOW BACKENDS and the MS node list" {
-		t.Fatalf("compute group: %q", got)
-	}
-}
-
-// Rejected warmup tables name the entry, the field and the rule.
-func TestWarmupTableErrorsNameTheEntry(t *testing.T) {
-	explicit := func(tables ...api.Table) *api.Warmup { return &api.Warmup{Mode: "Explicit", Tables: tables} }
-	for name, tc := range map[string]struct {
-		warmup *api.Warmup
-		want   string
-	}{
-		"explicit without tables": {explicit(), "warmup.mode Explicit needs at least one warmup.tables entry"},
-		"tables without explicit": {&api.Warmup{Mode: "FollowDoris", Tables: []api.Table{{Database: "d", Table: "t"}}}, "warmup.tables is only used with warmup.mode Explicit"},
-		"disabled verification":   {&api.Warmup{Mode: "Disabled", VerifyPerformance: true}, "warmup.verifyPerformance needs warmup.mode FollowDoris or Explicit"},
-		"duplicate":               {explicit(api.Table{Database: "d", Table: "a"}, api.Table{Database: "d", Table: "b"}, api.Table{Database: "d", Table: "a"}), "warmup.tables[2] repeats warmup.tables[0]"},
-		"hyphen in table":         {explicit(api.Table{Database: "d", Table: "a"}, api.Table{Database: "d", Table: "sales-2024"}), `warmup.tables[1].table "sales-2024" is not a plain identifier`},
-		"space in partition":      {explicit(api.Table{Database: "d", Table: "a", Partition: "p 1"}), `warmup.tables[0].partition "p 1" is not a plain identifier`},
-		"missing database":        {explicit(api.Table{Table: "a"}), `warmup.tables[0].database "" is not a plain identifier`},
-	} {
-		bad := policy()
-		bad.Warmup = tc.warmup
-		if err := Validate(bad, "cg-unique-id", "test", ""); err == nil || !strings.Contains(err.Error(), tc.want) {
-			t.Errorf("%s: got %v, want %q", name, err, tc.want)
-		}
-	}
-}
-
 // A rejected Object metric Service is named, with the rule it breaks.
 func TestMetricServiceErrorsNameTheService(t *testing.T) {
 	ctx := context.Background()
@@ -719,74 +691,53 @@ func TestMetricServiceErrorsNameTheService(t *testing.T) {
 	}
 }
 
-// A pool that waits for the cluster says what it waits for, and a migration
-// whose claims are all verified no longer holds it back.
+// A pool that waits for the cluster says what it waits for. What only other
+// components wait for does not hold it back, nor does a migration whose claims
+// are all verified.
 func TestClusterUnreadyNamesTheGate(t *testing.T) {
-	dcr := &dc.DorisCluster{ObjectMeta: metav1.ObjectMeta{Generation: 2}}
 	reconciled := metav1.Condition{Type: "Reconciled", Status: metav1.ConditionTrue, ObservedGeneration: 2}
 	old := reconciled
 	old.ObservedGeneration = 1
-	failed := reconciled
-	failed.Status, failed.Reason, failed.Message = metav1.ConditionFalse, "VolumePermissionMigrationBlocked", "spec.cnSpec: target image has no pullable digest"
-	migrating := metav1.Condition{Type: "VolumePermissionMigration", Status: metav1.ConditionTrue, Reason: "InProgress", Message: "spec.cnSpec: 0 of 2 PVCs verified"}
-	verified := migrating
-	verified.Status, verified.Reason, verified.Message = metav1.ConditionFalse, "Verified", "spec.cnSpec: 2 of 2 PVCs verified"
+	failed := func(message string) metav1.Condition {
+		c := reconciled
+		c.Status, c.Reason, c.Message = metav1.ConditionFalse, "InvalidConfiguration", message
+		return c
+	}
+	migrating := func(message string) metav1.Condition {
+		return metav1.Condition{Type: "VolumePermissionMigration", Status: metav1.ConditionTrue, Reason: "InProgress", Message: message}
+	}
+	verified := migrating("spec.cnSpec: 2 of 2 PVCs verified")
+	verified.Status, verified.Reason = metav1.ConditionFalse, "Verified"
+	dcr := &dc.DorisCluster{ObjectMeta: metav1.ObjectMeta{Generation: 2}}
+	ddc := &dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Generation: 2}}
+	ddc.Status.MetaServiceStatus.Phase, ddc.Status.FEStatus.Phase = dd.Ready, dd.Ready
+	starting := ddc.DeepCopy()
+	starting.Status.FEStatus.Phase = dd.Reconciling
 	for _, tc := range []struct {
+		owner      client.Object
+		key        string
 		conditions []metav1.Condition
 		want       string
 	}{
-		{nil, "the cluster controller has not reported the Reconciled condition yet"},
-		{[]metav1.Condition{old}, "the cluster controller has not reconciled generation 2 yet"},
-		{[]metav1.Condition{failed}, "the cluster controller reports VolumePermissionMigrationBlocked: spec.cnSpec: target image has no pullable digest"},
-		{[]metav1.Condition{reconciled, migrating}, "a PVC permission migration is in progress: spec.cnSpec: 0 of 2 PVCs verified"},
-		{[]metav1.Condition{reconciled, verified}, ""},
+		{dcr, "cn", nil, "the cluster controller has not reported the Reconciled condition yet"},
+		{dcr, "cn", []metav1.Condition{old}, "the cluster controller has not reconciled generation 2 yet"},
+		{dcr, "cn", []metav1.Condition{failed("spec.cnSpec: bad")}, "the cluster controller reports InvalidConfiguration: spec.cnSpec: bad"},
+		{dcr, "cn", []metav1.Condition{failed("spec.feSpec: bad")}, "the cluster controller reports InvalidConfiguration: spec.feSpec: bad"},
+		{dcr, "cn", []metav1.Condition{failed("spec.beSpec: bad; spec.cnSpec: bad")}, "the cluster controller reports InvalidConfiguration: spec.beSpec: bad; spec.cnSpec: bad"},
+		{dcr, "cn", []metav1.Condition{failed("spec.beSpec: bad")}, ""},
+		{dcr, "cn", []metav1.Condition{reconciled, migrating("spec.cnSpec: 0 of 2 PVCs verified")}, "a PVC permission migration is in progress: spec.cnSpec: 0 of 2 PVCs verified"},
+		{dcr, "cn", []metav1.Condition{reconciled, migrating("spec.beSpec: 0 of 2 PVCs verified")}, ""},
+		{dcr, "cn", []metav1.Condition{reconciled, verified}, ""},
+		{ddc, "cg/b", []metav1.Condition{failed("spec.computeGroups[a]: bad")}, ""},
+		{ddc, "cg/b", []metav1.Condition{failed("spec.computeGroups[a]: bad; spec.computeGroups[b]: bad")}, "the cluster controller reports InvalidConfiguration: spec.computeGroups[a]: bad; spec.computeGroups[b]: bad"},
+		{ddc, "cg/b", []metav1.Condition{failed("spec.computeGroups[a]: bad...")}, "the cluster controller reports InvalidConfiguration: spec.computeGroups[a]: bad..."},
+		{ddc, "cg/b", []metav1.Condition{failed("spec.metaService: bad")}, "the cluster controller reports InvalidConfiguration: spec.metaService: bad"},
+		{ddc, "cg/b", []metav1.Condition{failed("two groups have the same name")}, "the cluster controller reports InvalidConfiguration: two groups have the same name"},
+		{starting, "cg/b", []metav1.Condition{reconciled}, "the frontends are not ready"},
 	} {
-		if got := clusterUnready(dcr, tc.conditions); got != tc.want {
-			t.Errorf("DorisCluster %+v: got %q, want %q", tc.conditions, got, tc.want)
+		if got := clusterUnready(tc.owner, tc.conditions, tc.key); got != tc.want {
+			t.Errorf("%s %+v: got %q, want %q", tc.key, tc.conditions, got, tc.want)
 		}
-	}
-	ddc := &dd.DorisDisaggregatedCluster{ObjectMeta: metav1.ObjectMeta{Generation: 2}}
-	rollout := metav1.Condition{Type: "RolloutComplete", Status: metav1.ConditionFalse, Message: "spec.computeGroups[cg1] is rolling"}
-	if got := clusterUnready(ddc, []metav1.Condition{reconciled}); got != "the rollout of the cluster is not complete" {
-		t.Errorf("DDC without RolloutComplete: %q", got)
-	}
-	if got := clusterUnready(ddc, []metav1.Condition{reconciled, rollout}); got != "the rollout of the cluster is not complete: spec.computeGroups[cg1] is rolling" {
-		t.Errorf("DDC rolling: %q", got)
-	}
-	rollout.Status = metav1.ConditionTrue
-	if got := clusterUnready(ddc, []metav1.Condition{reconciled, verified, rollout}); got != "" {
-		t.Errorf("ready DDC: %q", got)
-	}
-}
-
-func TestAutomaticJournalDoesNotCancelItsOwnDrain(t *testing.T) {
-	c := &dd.DorisDisaggregatedCluster{}
-	c.Spec.ComputeGroups = []dd.ComputeGroup{{UniqueId: "bi"}, {UniqueId: "ingest"}}
-	c.Status.Conditions = []metav1.Condition{{Type: "Reconciled", Status: metav1.ConditionTrue}, {Type: "RolloutComplete", Status: metav1.ConditionFalse}}
-	c.Status.FEStatus.Phase = dd.Ready
-	c.Status.MetaServiceStatus.Phase = dd.Ready
-	c.Status.ComputeGroupStatuses = []dd.ComputeGroupStatus{{UniqueId: "bi", ComputeGroupId: "abc"}, {UniqueId: "ingest"}}
-	g := &c.Status.ComputeGroupStatuses[0]
-	g.Phase = dd.Decommissioning
-	g.Replicas, g.AvailableReplicas, g.UpdatedReplicas = 3, 3, 3
-	c.Status.ComputeGroupStatuses[1].Phase = dd.Ready
-	p := Pool{Owner: c, Group: &c.Spec.ComputeGroups[0], STS: &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Annotations: map[string]string{decommission: "prepared"}}}, Status: &api.PoolStatus{Key: "cg/bi", ComputeGroupID: "abc", Action: &api.Action{Stage: "Draining", From: 3, To: 2}}}
-	if !p.canContinueDrain() {
-		t.Fatal("the prepared journal blocked its own submission")
-	}
-	g.UpdatedReplicas = 2
-	if p.canContinueDrain() {
-		t.Fatal("ignored rollout")
-	}
-	g.UpdatedReplicas = 3
-	c.Status.ComputeGroupStatuses[1].Phase = dd.GracefulRolling
-	if p.canContinueDrain() {
-		t.Fatal("ignored peer rollout")
-	}
-	c.Status.ComputeGroupStatuses[1].Phase = dd.Ready
-	c.Generation++
-	if p.canContinueDrain() {
-		t.Fatal("used stale parent conditions")
 	}
 }
 
@@ -924,22 +875,17 @@ func TestRefusedScaleOutWaitsAndEnds(t *testing.T) {
 }
 
 // The memo of a pool that no pass needed for an hour, for example of a deleted
-// cluster, is dropped; a pool that still disagrees with the HPA keeps its start.
+// cluster, is dropped.
 func TestMemoDropsIdlePools(t *testing.T) {
 	e := &Engine{}
 	start := time.Now()
 	e.refuse("old/cn", "refused", start)
-	e.disagreement("busy/cn", 3, start)
-	later := start.Add(memoIdle + time.Minute)
-	e.disagreement("busy/cn", 3, later.Add(-time.Minute))
-	e.refuse("new/cn", "refused", later)
+	e.refuse("busy/cn", "refused", start.Add(2*time.Minute))
+	e.refuse("new/cn", "refused", start.Add(memoIdle+time.Minute))
 	if _, ok := e.memo["old/cn"]; ok {
 		t.Fatal("idle memo was kept")
 	}
 	if _, ok := e.memo["busy/cn"]; !ok {
 		t.Fatal("memo in use was dropped")
-	}
-	if since := e.disagreement("busy/cn", 3, later); !since.Equal(start) {
-		t.Fatalf("disagreement restarted at %v, want %v", since, start)
 	}
 }

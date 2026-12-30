@@ -34,6 +34,7 @@ import (
 	ms "github.com/apache/doris-operator/pkg/common/utils/metaservice"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
+	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -143,8 +144,8 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileDecommissionScaleDown
 		action = decommissionAction{Source: "Manual", FromReplicas: current, Replicas: want}
 	} else if err := json.Unmarshal([]byte(raw), &action); err != nil {
 		return true, errors.New("invalid decommission action annotation")
-	} else if action.Source != "" && action.Source != "Manual" {
-		return true, errors.New("automatic decommission requires its persisted parent action")
+	} else if pool := scaling.Find(cluster.Status.Elasticity, "cg/"+cg.UniqueId); action.Source == "Auto" && pool != nil && pool.Action != nil && pool.Action.ID == action.ActionID {
+		return false, nil // The autoscaling step goes on with it.
 	}
 	hold := func(problem string, err error) (bool, error) {
 		if look {
@@ -587,7 +588,7 @@ func (dcgs *DisaggregatedComputeGroupsController) decommissionSnapshot(ctx conte
 	}
 	for _, fe := range frontends {
 		if !fe.Alive {
-			return nil, fmt.Errorf("waiting for FE %s to become alive and synchronize", fe.Host)
+			return nil, scaling.Wait("WaitingForFESync", fmt.Errorf("waiting for FE %s to become alive and synchronize", fe.Host))
 		}
 		view := snapshot.Backends
 		feDB := sqlClient
@@ -716,7 +717,6 @@ func advanceDecommission(action *decommissionAction, snapshot *decommissionSnaps
 		return false, errors.New("FE observations and a synchronization interval are required before decommission")
 	}
 	allAbsent := true
-	manual := action.Source != "Auto"
 	var refused error
 	for i := range action.Targets {
 		target := &action.Targets[i]
@@ -725,7 +725,7 @@ func advanceDecommission(action *decommissionAction, snapshot *decommissionSnaps
 			if action.Rejoin {
 				continue // It has joined again.
 			}
-			if manual && target.Phase != decommissionPrepared && (target.CompletedAt != nil || target.CloudUniqueID != "" && target.CloudUniqueID != node.CloudUniqueID) {
+			if target.Phase != decommissionPrepared && (target.CompletedAt != nil || target.CloudUniqueID != "" && target.CloudUniqueID != node.CloudUniqueID) {
 				// The container started again after the backend had left Doris.
 				*target = decommissionTarget{Ordinal: target.Ordinal, Phase: decommissionPrepared}
 			}
@@ -744,9 +744,6 @@ func advanceDecommission(action *decommissionAction, snapshot *decommissionSnaps
 			}
 		}
 		if !inMS && !inFE && backend == nil {
-			if action.Source == "Auto" && (target.CompletedAt == nil || target.Phase != decommissionDropping) {
-				return false, errors.New("automatic target disappeared without completed retirement and drain evidence")
-			}
 			// Some MS versions implement state changes using a remove/add pair.
 			// A single missing observation must not be mistaken for a durable DROP.
 			if target.AbsentSince == nil {
@@ -793,7 +790,7 @@ func advanceDecommission(action *decommissionAction, snapshot *decommissionSnaps
 				}
 			}
 			// The statement had no effect if MS shows none after a while.
-			lost := manual && !manuallyStarted && target.Phase == decommissionSubmitted && target.SubmittedAt != nil && !target.unclear(snapshot, now)
+			lost := !manuallyStarted && target.Phase == decommissionSubmitted && target.SubmittedAt != nil && !target.unclear(snapshot, now)
 			if !lost && (manuallyStarted || target.Phase == decommissionSubmitted) {
 				if target.SubmitError != "" && !manuallyStarted {
 					refused = target.refusal(snapshot)
@@ -814,9 +811,6 @@ func advanceDecommission(action *decommissionAction, snapshot *decommissionSnaps
 				return false, err
 			}
 			if err := sqlClient.DecommissionBE([]*mysql.Backend{backend}); err != nil {
-				if !manual {
-					return false, fmt.Errorf("decommission submission result is uncertain; inspect backend %s before retrying: %w", backend.Host, err)
-				}
 				target.SubmitError = strings.Join(strings.Fields(err.Error()), " ") // It can have several lines.
 				refused = target.refusal(snapshot)
 				if err := save(); err != nil {

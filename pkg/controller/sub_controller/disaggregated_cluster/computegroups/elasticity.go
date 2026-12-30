@@ -24,14 +24,14 @@ import (
 	"fmt"
 	"time"
 
-	api "github.com/apache/doris-operator/api/autoscaling/v1alpha1"
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
+	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	ms "github.com/apache/doris-operator/pkg/common/utils/metaservice"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
+	gomysql "github.com/go-sql-driver/mysql"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
 // Use direct reads for the SQL identity, credentials and the MS/FE snapshots.
@@ -153,7 +153,7 @@ func checkMembers(p *scaling.Pool, snap *decommissionSnapshot, retire bool) erro
 			}
 		}
 		if i < n-1 {
-			retained = append(retained, be.BackendID, scaling.Endpoint(be), node.CloudUniqueID, string(p.Pod(i).UID), p.ContainerID(p.Pod(i)))
+			retained = append(retained, be.BackendID, scaling.Endpoint(be), node.CloudUniqueID)
 		}
 		if !target {
 			p.Status.ServingReplicas++
@@ -174,10 +174,8 @@ func checkMembers(p *scaling.Pool, snap *decommissionSnapshot, retire bool) erro
 	p.Last = snap.Backends[n-1]
 	p.CloudID = snap.Nodes[n-1].CloudUniqueID
 	p.RetainedHash = scaling.Digest(retained)
-	if a := p.Status.Action; retire && p.RetainedHash != a.RetainedHash {
-		return fmt.Errorf("a retained member of %s changed during step %d->%d (stage %s): its BackendId, endpoint, MS node, Pod UID or container differs from the recorded set. "+
-			"The Operator sends no further SQL for this step. A DBA must check ordinals 0 to %d in SHOW BACKENDS, the MS node list and Pod restarts before anything continues",
-			p.STS.Name, a.From, a.To, a.Stage, n-2)
+	if retire && p.RetainedHash != p.Status.Action.RetainedHash {
+		return fmt.Errorf("another backend took the place of a member of %s that stays", p.STS.Name)
 	}
 	return nil
 }
@@ -192,32 +190,47 @@ func (dcgs *DisaggregatedComputeGroupsController) Inspect(ctx context.Context, p
 	if err := checkMembers(p, snap, false); err != nil {
 		return err
 	}
-	group, err := scaling.GroupProperties(db, p)
-	if err != nil {
-		return err
-	}
-	a := p.Status.Action
-	if a == nil {
-		p.CheckWarmupTables(ctx, db)
-	}
-	if a != nil && a.Stage != "Planned" {
-		counts := make([]int64, len(snap.Backends))
-		for i, b := range snap.Backends {
-			counts[i] = b.TabletNum
+	if a := p.Status.Action; a != nil && a.Stage != "Planned" {
+		var counts []int64
+		for i := int32(0); i < *p.STS.Spec.Replicas; i++ {
+			counts = append(counts, snap.Backends[i].TabletNum)
 		}
-		return p.VerifyGroup(ctx, db, group, counts)
+		return p.VerifyBalance(db, counts)
 	}
 	p.CheckShrink = func() error { return scaling.CheckDrainSignals(ctx, p.Pod(*p.STS.Spec.Replicas-1), p.Last) }
 	return nil
 }
 
-// Advance uses the same journal and all-FE synchronization protocol as a
-// manual decommission, independent of the cluster-wide manual switch.
-func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p *scaling.Pool, approved bool) error {
+// Registered reports whether the master FE or MS has a backend of the ordinal.
+func (dcgs *DisaggregatedComputeGroupsController) Registered(ctx context.Context, p *scaling.Pool, ordinal int32) (bool, error) {
+	var task decommissionAction
+	db, snap, err := dcgs.live(p).observe(ctx, p, &task)
+	if err != nil {
+		return false, err
+	}
+	db.Close()
+	_, inMS := snap.Nodes[ordinal]
+	return inMS || snap.Backends[ordinal] != nil, nil
+}
+
+// Advance uses the same journal and rules as a manual decommission, independent
+// of the cluster-wide manual switch. Unlike that, it waits until every FE has
+// forgotten the backend. Before the statement is sent, anything unexpected ends
+// the step. Afterwards only the backend that leaves matters.
+func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p *scaling.Pool, refusal string) error {
 	d := dcgs.live(p)
 	a := p.Status.Action
 	est := p.STS
 	raw := est.Annotations[decommissionActionAnnotation]
+	cancel := func(why string) error {
+		if raw != "" {
+			if err := d.finishDecommissionAction(ctx, est, a.From); err != nil {
+				return err
+			}
+		}
+		p.Cancel(why)
+		return nil
+	}
 	task := decommissionAction{Source: "Auto", ActionID: a.ID, FromReplicas: a.From, Replicas: a.To, ComputeGroupID: p.Status.ComputeGroupID}
 	if raw != "" {
 		task = decommissionAction{}
@@ -230,31 +243,18 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 		if task.Source != "Auto" || task.ActionID != a.ID || task.InstanceID != p.Status.InstanceID {
 			return errors.New("decommission journal and parent disagree")
 		}
-		t := task.Targets[0]
-		if t.BackendID != a.BackendID || t.CloudUniqueID != a.CloudUniqueID {
-			return fmt.Errorf("the decommission journal of %s names BackendId %s (MS node %s), but step %d->%d recorded BackendId %s (MS node %s). "+
-				"The Operator sends no further SQL for this step. A DBA must check the journal annotation %s and the backend before anything continues",
-				est.Name, t.BackendID, t.CloudUniqueID, a.From, a.To, a.BackendID, a.CloudUniqueID, decommissionActionAnnotation)
-		}
-	} else if a.Stage != "Draining" {
-		return errors.New("automatic decommission journal missing")
 	}
-	if raw == "" || task.Targets[0].Phase == decommissionPrepared {
-		if !approved {
-			if raw != "" {
-				before := est.DeepCopy()
-				delete(est.Annotations, decommissionActionAnnotation)
-				if err := p.Client.Patch(ctx, est, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{})); err != nil {
-					return err
-				}
-			}
-			p.Status.Action = nil
-			p.Status.Phase = "Cancelled"
-			return nil
-		}
-	} else {
+	sent := raw != "" && task.Targets[0].Phase != decommissionPrepared
+	switch {
+	case !sent && refusal != "":
+		return cancel(refusal)
+	case !sent && a.Stage != "Draining":
+		p.Stage("Draining") // The next pass checks whether the step is still wanted.
+		return nil
+	case sent:
 		p.Stage("Decommissioning")
 	}
+	p.NoteRestart()
 	save := func() error { return d.saveDecommissionAction(ctx, est, &task) }
 	db, snap, err := d.observe(ctx, p, &task)
 	if err != nil {
@@ -274,8 +274,13 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 		return err
 	}
 	defer db.Close()
-	if err := checkMembers(p, snap, true); err != nil {
-		return err
+	if !sent {
+		if err := checkMembers(p, snap, true); err != nil {
+			return cancel(err.Error())
+		}
+		if err := p.Guard(ctx); err != nil {
+			return err
+		}
 	}
 	if raw == "" {
 		t := decommissionTarget{Ordinal: a.Ordinal, Phase: decommissionPrepared}
@@ -283,44 +288,49 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 			return err
 		}
 		if t.BackendID != a.BackendID || t.CloudUniqueID != a.CloudUniqueID {
-			return fmt.Errorf("retiring backend %d is now BackendId %s (MS node %s), but step %d->%d recorded BackendId %s (MS node %s). "+
-				"The Operator sends no SQL for this step. A DBA must check whether the backend registered again before anything continues",
-				a.Ordinal, t.BackendID, t.CloudUniqueID, a.From, a.To, a.BackendID, a.CloudUniqueID)
+			return cancel(fmt.Sprintf("another backend took the place of backend %d", a.Ordinal))
 		}
 		task.Targets = []decommissionTarget{t}
+		return save()
 	}
+
+	now := time.Now()
 	t := &task.Targets[0]
-	node := snap.Nodes[a.Ordinal]
-	if t.Phase == decommissionPrepared {
-		if node.Status != ms.Running || p.Last == nil || p.Last.SystemDecommissioned {
-			return errors.New("target is already retiring or missing")
+	node, inMS := snap.Nodes[a.Ordinal]
+	be := snap.Backends[a.Ordinal]
+	other := inMS && node.CloudUniqueID != t.CloudUniqueID || be != nil && be.BackendID != t.BackendID
+	switch {
+	case !sent:
+	case node.Status == ms.Running && (t.CompletedAt != nil || other):
+		return cancel(fmt.Sprintf("backend %d started again after it had left Doris, and has joined anew", a.Ordinal))
+	case node.Status == ms.Running && t.Phase == decommissionSubmitted && !submissionSeen(be, snap, a.Ordinal) && !t.unclear(snap, now):
+		// Doris has not taken the statement. The next pass checks whether the
+		// step is still wanted, and sends it again.
+		var refused error
+		if t.SubmitError != "" {
+			refused = scaling.Blocked("StatementFailed", t.refusal(snap))
 		}
-		for _, view := range snap.FEViews {
-			if b := view[a.Ordinal]; b == nil || b.SystemDecommissioned {
-				return errors.New("FE target changed before submission")
-			}
-		}
-		if err := p.Guard(ctx); err != nil {
+		*t = decommissionTarget{Ordinal: a.Ordinal, Phase: decommissionPrepared}
+		p.Stage("Draining")
+		if err := save(); err != nil {
 			return err
 		}
-		if raw == "" {
-			return save()
-		}
+		return refused
+	case other:
+		// MS can remove a node and add it again to change its state.
+		t.CloudUniqueID, t.BackendID = "", ""
 	}
-	if node.Status == ms.Decommissioned && t.CompletedAt != nil && p.Last != nil {
-		ready, err := p.Drained(ctx, p.Last)
+	if err := task.waitsForPod(est.Name, snap); err != nil {
+		return scaling.Wait("WaitingForPods", fmt.Errorf("no backend can take over the work: %w", err))
+	}
+	if node.Status == ms.Decommissioned && t.CompletedAt != nil && be != nil {
+		ready, err := p.Drained(ctx, be)
 		if err != nil || !ready {
 			p.Status.Reason = "WaitingForDrain"
 			return err
 		}
 	}
 	p.Status.Reason = "WaitingForMS"
-	if t.Phase == decommissionSubmitted && node.Status == ms.Running && !submissionSeen(p.Last, snap, a.Ordinal) {
-		// The intent was saved before the statement, so the Operator may have
-		// stopped in between. It never sends the statement again.
-		p.Stage("Decommissioning")
-		return unknownSubmission(a)
-	}
 	if t.Phase == decommissionWaitFESync {
 		p.Status.Reason = "WaitingForFESync"
 	}
@@ -328,39 +338,25 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 		p.Status.Reason = "VerifyingRemoval"
 	}
 	before := t.Phase
-	sql := guardedSQL{db: db, check: func() error { return p.Guard(ctx) }}
-	done, err := advanceDecommission(&task, snap, time.Now(), sql, save)
+	done, err := advanceDecommission(&task, snap, now, db, save)
 	if t.Phase != decommissionPrepared {
 		p.Stage("Decommissioning")
 	}
 	if before != t.Phase {
 		a.LastProgress = metav1.Now()
 	}
+	var answer *gomysql.MySQLError
+	if err != nil && !condition.Transient(err) && (t.SubmitError != "" || errors.As(err, &answer)) {
+		return scaling.Blocked("StatementFailed", err)
+	}
 	if err != nil || !done {
 		return err
 	}
-	if err := p.Guard(ctx); err != nil {
+	// The next pass recognizes the lower count by the saved stage.
+	if err := p.Save(ctx); err != nil {
 		return err
 	}
 	return d.finishDecommissionAction(ctx, est, a.To)
-}
-
-type guardedSQL struct {
-	db    *mysql.DB
-	check func() error
-}
-
-func (g guardedSQL) DecommissionBE(nodes []*mysql.Backend) error {
-	if err := g.check(); err != nil {
-		return err
-	}
-	return g.db.DecommissionBE(nodes)
-}
-func (g guardedSQL) DropBE(nodes []*mysql.Backend) error {
-	if err := g.check(); err != nil {
-		return err
-	}
-	return g.db.DropBE(nodes)
 }
 
 // submissionSeen reports whether the master or any FE already shows the
@@ -376,12 +372,4 @@ func submissionSeen(master *mysql.Backend, snap *decommissionSnapshot, ordinal i
 		}
 	}
 	return false
-}
-
-// unknownSubmission blocks a step whose DECOMMISSION was recorded but is not
-// visible in MS or FE.
-func unknownSubmission(a *api.Action) error {
-	return scaling.Blocked("SubmissionUnknown", fmt.Errorf("the DECOMMISSION of backend %d (%s) was recorded during step %d->%d, but neither MS nor FE shows it, so the statement may never have been sent. "+
-		"The Operator does not send it again. Check the FE audit log for ALTER SYSTEM DECOMMISSION BACKEND \"%s\"; if it is absent, a DBA can submit that statement once and the step continues",
-		a.Ordinal, a.Endpoint, a.From, a.To, a.Endpoint))
 }

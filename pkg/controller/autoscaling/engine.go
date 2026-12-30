@@ -54,11 +54,14 @@ import (
 const Poll = 10 * time.Second
 
 // Executor is implemented by the CN and compute group subcontrollers.
-// Inspect validates membership and verifies a committed step. Advance resumes
-// an existing retirement intent.
+// Inspect validates membership and verifies a committed step. Advance goes on
+// with a scale-in. refusal says why it must not begin. Once Doris has begun, a
+// scale-in finishes. Registered reports whether Doris has a backend of the
+// ordinal, whether or not its Pod runs.
 type Executor interface {
-	Inspect(context.Context, *Pool) error
-	Advance(context.Context, *Pool, bool) error
+	Inspect(ctx context.Context, p *Pool) error
+	Advance(ctx context.Context, p *Pool, refusal string) error
+	Registered(ctx context.Context, p *Pool, ordinal int32) (bool, error)
 }
 
 type Engine struct {
@@ -66,29 +69,17 @@ type Engine struct {
 	executor Executor
 	metrics  metricReader
 	recorder record.EventRecorder
-	// memo keeps short-lived observations of a pool between passes: since when
-	// fresh samples disagree with the HPA, when the cluster controller last
-	// refused a scale-out, and the last check of the warmup list. A restart
-	// forgets them, which only delays a decision.
+	// memo keeps when the cluster controller last refused a scale-out of a
+	// pool. A restart forgets it, which only delays a decision.
 	mu   sync.Mutex
 	memo map[string]*poolMemo
 }
 
 type poolMemo struct {
-	used          time.Time
-	disagreeSince time.Time
-	disagreeFor   int32
-	refusedAt     time.Time
-	refusal       string
-	tablesHash    string
-	tablesAt      time.Time
-	tablesProblem string
+	used      time.Time
+	refusedAt time.Time
+	refusal   string
 }
-
-// hpaGrace covers the HPA sync period (15 seconds) three times. Until then a
-// recommendation that fresh samples do not support may still get the HPA's
-// stabilization or rate-limit condition.
-const hpaGrace = 45 * time.Second
 
 // refusalHold keeps a pool from planning the scale-out that the cluster
 // controller refused, while VolumeExpansion names another workload.
@@ -116,49 +107,11 @@ func (e *Engine) memoFor(key string, now time.Time) *poolMemo {
 	return m
 }
 
-// disagreement returns since when fresh samples have not supported the HPA's
-// recommendation of rec replicas.
-func (e *Engine) disagreement(key string, rec int32, now time.Time) time.Time {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	m := e.memoFor(key, now)
-	if m.disagreeSince.IsZero() || m.disagreeFor != rec {
-		m.disagreeSince, m.disagreeFor = now, rec
-	}
-	return m.disagreeSince
-}
-
-func (e *Engine) agree(key string) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if m := e.memo[key]; m != nil {
-		m.disagreeSince = time.Time{}
-	}
-}
-
 func (e *Engine) refuse(key, why string, now time.Time) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	m := e.memoFor(key, now)
 	m.refusedAt, m.refusal = now, why
-}
-
-// checkedTables returns the result of the last check of the warmup list with
-// this hash, while it is recent.
-func (e *Engine) checkedTables(key, hash string, now time.Time) (string, bool) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	if m := e.memo[key]; m != nil && m.tablesHash == hash && now.Sub(m.tablesAt) < tablesRecheck {
-		return m.tablesProblem, true
-	}
-	return "", false
-}
-
-func (e *Engine) rememberTables(key, hash, problem string, now time.Time) {
-	e.mu.Lock()
-	defer e.mu.Unlock()
-	m := e.memoFor(key, now)
-	m.tablesHash, m.tablesAt, m.tablesProblem = hash, now, problem
 }
 
 func (e *Engine) refused(key string, now time.Time) string {
@@ -253,11 +206,14 @@ type Pool struct {
 	engine                *Engine
 	now                   time.Time
 	declared              int32
-	legacy, healthy       bool
+	legacy                bool
 	workload              string
+	// removed says that the component is not in the cluster definition any more.
+	removed bool
 	// parent is the reason and message of the parent's Reconciled=False
-	// condition. The pool quotes it while it waits for the cluster controller.
-	// parentWaiting marks a normal wait of the cluster controller.
+	// condition, if it concerns this pool. The pool quotes it while it waits
+	// for the cluster controller. parentWaiting marks a normal wait of the
+	// cluster controller.
 	parent        string
 	parentWaiting bool
 	// parentReason and parentMessage are the reason and message of the
@@ -269,23 +225,13 @@ type Pool struct {
 	storageBlocked string
 	// memoKey identifies the pool in the engine's short-lived memo.
 	memoKey string
-	// warmupProblem names an entry of the Explicit warmup list that FE does
-	// not have. The pool adds no member until the list is corrected.
-	warmupProblem string
-	// unready says why the cluster is not healthy, for example an older
-	// generation, a running PVC permission migration or an unfinished DDC
-	// rollout. The pool quotes it while it waits for the cluster.
+	// unready says why the cluster is not ready for a step of this pool, for
+	// example an older generation, a running PVC permission migration or an
+	// FE rollout. What other pools wait for does not concern it.
 	unready string
 	// hpaWait says why the HPA recommendation cannot be used yet, quoting the
 	// HPA's own conditions where it reports them.
 	hpaWait string
-	// lastMessage is the status message of the previous pass, which this pass
-	// clears before it decides again.
-	lastMessage string
-	// upPending marks a pool that is cooling down or waiting for fresh samples
-	// while its recommendation is still above the live count. Other pools'
-	// scale-ins wait behind it.
-	upPending bool
 }
 
 func (p *Pool) timestamp() *metav1.Time {
@@ -349,22 +295,18 @@ func pools(owner client.Object) (**api.Status, map[string]*Pool) {
 			all["cg/"+g.UniqueId] = &Pool{Group: g, Policy: g.Elasticity, declared: ptr.Deref(g.Replicas, 0), workload: c.GetCGStatefulsetName(g)}
 		}
 	}
-	unready := clusterUnready(owner, conditions)
-	healthy := unready == ""
 	reconciled := meta.FindStatusCondition(conditions, condition.Reconciled)
-	parent, parentWaiting, parentReason, parentMessage := "", false, "", ""
-	if reconciled != nil && reconciled.Status == metav1.ConditionFalse {
-		parent, parentWaiting = reconciled.Reason+": "+reconciled.Message, parentWaits[reconciled.Reason]
-		parentReason, parentMessage = reconciled.Reason, reconciled.Message
-	}
 	storage := ""
 	if v := meta.FindStatusCondition(conditions, condition.VolumeExpansion); v != nil && v.Status == metav1.ConditionFalse &&
 		v.Reason == condition.ReasonExpansionBlocked && v.ObservedGeneration == owner.GetGeneration() {
 		storage = v.Message
 	}
 	for key, p := range all {
-		p.healthy, p.unready = healthy, unready
-		p.parent, p.parentWaiting, p.parentReason, p.parentMessage = parent, parentWaiting, parentReason, parentMessage
+		p.unready = clusterUnready(owner, conditions, key)
+		if reconciled != nil && reconciled.Status == metav1.ConditionFalse && condition.Concerns(reconciled.Message, label(key)) {
+			p.parent, p.parentWaiting = reconciled.Reason+": "+reconciled.Message, parentWaits[reconciled.Reason]
+			p.parentReason, p.parentMessage = reconciled.Reason, reconciled.Message
+		}
 		if storage != "" && condition.NamesStatefulSet(storage, p.workload) {
 			p.storageBlocked = storage
 		}
@@ -375,45 +317,57 @@ func pools(owner client.Object) (**api.Status, map[string]*Pool) {
 	if *status != nil {
 		for _, s := range (*status).Pools {
 			if all[s.Key] == nil {
-				all[s.Key] = &Pool{}
+				all[s.Key] = &Pool{removed: true, workload: workloadOf(owner, s.Key)}
 			}
 		}
 	}
 	return status, all
 }
 
-// memberLists names where a DBA finds the members of the pool: SHOW BACKENDS,
-// and for a compute group also the node list of the meta service.
-func (p *Pool) memberLists() string {
-	if p.Group == nil {
-		return "SHOW BACKENDS"
+// workloadOf names the StatefulSet of a pool whose component is not in the
+// cluster definition any more.
+func workloadOf(owner client.Object, key string) string {
+	switch c := owner.(type) {
+	case *v1.DorisCluster:
+		return v1.GenerateComponentStatefulSetName(c, v1.Component_CN)
+	case *dv1.DorisDisaggregatedCluster:
+		return c.GetCGStatefulsetName(&dv1.ComputeGroup{UniqueId: strings.TrimPrefix(key, "cg/")})
 	}
-	return "SHOW BACKENDS and the MS node list"
+	return ""
 }
 
-// clusterUnready says why the cluster is not ready for an elastic step, or
-// returns "" when it is: the cluster controller reconciled the current
-// generation without an error, no PVC permission migration is in progress,
-// and the rollout of a DDC is complete.
-func clusterUnready(owner client.Object, conditions []metav1.Condition) string {
+// label names the component of a pool as the conditions of the cluster do.
+func label(key string) string {
+	if id, ok := strings.CutPrefix(key, "cg/"); ok {
+		return "spec.computeGroups[" + id + "]"
+	}
+	return "spec.cnSpec"
+}
+
+// clusterUnready says why the cluster is not ready for an elastic step of a pool,
+// or returns "" when it is: the cluster controller reconciled the current
+// generation without an error, no PVC permission migration is in progress, and
+// the MS and FE of a DDC are ready. What only other components wait for does not
+// count: their Pods and backends have no part in the step.
+func clusterUnready(owner client.Object, conditions []metav1.Condition, key string) string {
 	reconciled := meta.FindStatusCondition(conditions, condition.Reconciled)
 	switch {
 	case reconciled == nil:
 		return "the cluster controller has not reported the Reconciled condition yet"
 	case reconciled.ObservedGeneration != owner.GetGeneration():
 		return fmt.Sprintf("the cluster controller has not reconciled generation %d yet", owner.GetGeneration())
-	case reconciled.Status != metav1.ConditionTrue:
+	case reconciled.Status != metav1.ConditionTrue && condition.Concerns(reconciled.Message, label(key)):
 		return fmt.Sprintf("the cluster controller reports %s: %s", reconciled.Reason, reconciled.Message)
 	}
-	if m := meta.FindStatusCondition(conditions, condition.VolumePermissionMigration); m != nil && m.Status == metav1.ConditionTrue {
+	if m := meta.FindStatusCondition(conditions, condition.VolumePermissionMigration); m != nil && m.Status == metav1.ConditionTrue && condition.Concerns(m.Message, label(key)) {
 		return "a PVC permission migration is in progress: " + m.Message
 	}
-	if _, ok := owner.(*dv1.DorisDisaggregatedCluster); ok {
-		if r := meta.FindStatusCondition(conditions, condition.RolloutComplete); r == nil || r.Status != metav1.ConditionTrue {
-			if r == nil || r.Message == "" {
-				return "the rollout of the cluster is not complete"
-			}
-			return "the rollout of the cluster is not complete: " + r.Message
+	if ddc, ok := owner.(*dv1.DorisDisaggregatedCluster); ok {
+		switch {
+		case ddc.Status.MetaServiceStatus.Phase != dv1.Ready:
+			return "the meta service is not ready"
+		case ddc.Status.FEStatus.Phase != dv1.Ready:
+			return "the frontends are not ready"
 		}
 	}
 	return ""
@@ -457,7 +411,6 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 	sort.Strings(keys)
 	updated := &api.Status{Pools: make([]api.PoolStatus, len(keys))}
 	*status = updated
-	busy := false
 	now := time.Now()
 	for i, key := range keys {
 		s := &updated.Pools[i]
@@ -465,9 +418,6 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 			old.DeepCopyInto(s)
 		} else {
 			s.Key = key
-		}
-		if s.Action != nil {
-			busy = true
 		}
 		p := all[key]
 		p.Status, p.Owner, p.Client, p.engine, p.now, p.Save = s, owner, e.Client, e, now, save
@@ -484,12 +434,7 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		}
 		if a == nil {
 			if a := p.Status.Action; a != nil && p.Status.Phase != "Blocked" && p.now.Sub(a.LastProgress.Time) > 15*time.Minute {
-				last := ""
-				if p.Status.Reason != "" {
-					last = fmt.Sprintf(" Last wait: %s: %s.", p.Status.Reason, p.Status.Message)
-				}
-				p.Status.Reason = "ProgressDeadlineExceeded"
-				p.Status.Message = "No stage change for 15 minutes." + last + " Check scheduling, registration, and database progress."
+				p.overdue()
 			}
 			p.Status.WaitingSince = nil
 			continue
@@ -499,10 +444,10 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		}
 		plans[p] = a
 	}
-	if winner := arbitrate(busy, ordered, plans); winner != nil {
-		winner.Status.Action = plans[winner]
-		winner.Status.WaitingSince = nil
-		winner.Stage("Planned")
+	for _, p := range arbitrate(ordered, plans) {
+		p.Status.Action = plans[p]
+		p.Status.WaitingSince = nil
+		p.Stage("Planned")
 	}
 	keep := updated.Pools[:0]
 	for _, s := range updated.Pools {
@@ -528,6 +473,22 @@ func (e *Engine) Sync(ctx context.Context, owner client.Object) (bool, error) {
 		}
 	}
 	return true, nil
+}
+
+// overdue reports a step without progress, and how to leave it.
+func (p *Pool) overdue() {
+	s, a := p.Status, p.Status.Action
+	message := "No stage change for 15 minutes."
+	if s.Message != "" {
+		message += fmt.Sprintf(" Last wait: %s: %s.", s.Reason, strings.TrimSuffix(s.Message, "."))
+	} else if s.Reason != "" {
+		message += fmt.Sprintf(" Last wait: %s.", s.Reason)
+	}
+	message += " Check scheduling, registration, and database progress."
+	if a.To > a.From || s.CommittedReplicas == a.To {
+		message += " Mode Paused ends the step and keeps the count."
+	}
+	s.Reason, s.Message = "ProgressDeadlineExceeded", message
 }
 
 // eventMessage names the step or the cooldown, so that the parent's event
@@ -565,6 +526,9 @@ var parentWaits = map[string]bool{
 // fail reports a failed check. An expected wait keeps the phase and only
 // records the reason. Anything else blocks the pool.
 func (p *Pool) fail(err error) {
+	if condition.Transient(err) {
+		err = Wait("Retrying", err)
+	}
 	if w, ok := waiting(err); ok {
 		p.wait(w)
 		return
@@ -587,47 +551,44 @@ func (p *Pool) fail(err error) {
 	p.Block(reason, err)
 }
 
-// arbitrate approves at most one plan per parent. Nothing starts while a pool
-// of the parent has an action. A scale-out goes before a scale-in. A pool that
-// cools down or waits for fresh samples while its recommendation is still
-// above its live count also keeps the scale-ins of other pools waiting, so a
-// step that just finished does not hand the next turn to a queued scale-in.
-// Among the rest, the pool that has waited longest goes first. pools must be
-// sorted by key.
-func arbitrate(busy bool, pools []*Pool, plans map[*Pool]*api.Action) *Pool {
-	up := ""
+// retiring reports whether the pool takes a member out of Doris now. A step that
+// needs help or makes no progress does not count, so that it cannot hold back
+// the other pools for good.
+func (p *Pool) retiring() bool {
+	s, a := p.Status, p.Status.Action
+	return a != nil && a.To < a.From && s.CommittedReplicas == a.From && s.Phase != "Blocked" && s.Reason != "ProgressDeadlineExceeded"
+}
+
+// arbitrate returns the pools whose plans start now. Every pool adds members on
+// its own. Members leave a parent one at a time, so that a wrong signal cannot
+// shrink every pool at once; the pool that has waited longest goes first. pools
+// must be sorted by key.
+func arbitrate(pools []*Pool, plans map[*Pool]*api.Action) []*Pool {
+	var started []*Pool
+	var first *Pool // The pool whose scale-in goes first.
 	for _, p := range pools {
-		if a := plans[p]; up == "" && (p.upPending || a != nil && a.To > a.From) {
-			up = p.Status.Key
+		if p.retiring() {
+			first = p
 		}
 	}
-	var winner *Pool
 	for _, p := range pools {
-		a := plans[p]
-		if a == nil {
-			continue
+		switch a := plans[p]; {
+		case a == nil:
+		case a.To > a.From:
+			started = append(started, p)
+		case first == nil || plans[first] != nil && p.Status.WaitingSince.Before(first.Status.WaitingSince):
+			first = p
 		}
-		if busy {
-			p.Status.Reason, p.Status.Message = "Queued", "waiting for the step in progress in this cluster"
-			continue
-		}
-		if a.To < a.From && up != "" && up != p.Status.Key {
-			p.Status.Reason, p.Status.Message = "Queued", fmt.Sprintf("a scale-out of %s goes first", up)
-			continue
-		}
-		if winner == nil {
-			winner = p
-			continue
-		}
-		w := plans[winner]
-		if a.To > a.From && w.To < w.From || (a.To > a.From) == (w.To > w.From) && p.Status.WaitingSince.Before(winner.Status.WaitingSince) {
-			winner.Status.Reason, winner.Status.Message = "Queued", fmt.Sprintf("%s goes first", p.Status.Key)
-			winner = p
-			continue
-		}
-		p.Status.Reason, p.Status.Message = "Queued", fmt.Sprintf("%s goes first", winner.Status.Key)
 	}
-	return winner
+	if plans[first] != nil {
+		started = append(started, first)
+	}
+	for _, p := range pools {
+		if a := plans[p]; a != nil && a.To < a.From && p != first {
+			p.Status.Reason, p.Status.Message = "Queued", fmt.Sprintf("the scale-in of %s goes first", first.Status.Key)
+		}
+	}
+	return started
 }
 
 func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
@@ -636,24 +597,21 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	desired := mode(policy)
 	managed := s.CommittedReplicas > 0
 	s.ObservedGeneration = p.Owner.GetGeneration()
-	p.lastMessage = s.Message
 	s.Reason, s.Message = "", ""
-	if p.workload == "" {
-		if managed {
-			_, _ = p.remove(ctx, false)
-			p.Block("ReleaseBlocked", errors.New("restore the pool, pause and align replicas before removal"))
-			return nil, nil
-		}
-		return nil, p.release(ctx)
+	if p.legacy && policy != nil {
+		p.Block("PolicyConflict", errors.New("autoScalingPolicy and elasticity are both set; remove one of them"))
+		return nil, nil
 	}
 	st := &app.StatefulSet{}
 	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.Owner.GetNamespace(), Name: p.workload}, st); err != nil {
-		if apierrors.IsNotFound(err) && !managed {
+		if apierrors.IsNotFound(err) {
+			s.Action = nil // No step survives the workload.
 			if policy == nil {
 				return nil, p.release(ctx)
 			}
-			// A new group or CN component: the cluster controller has not
-			// created the workload yet. Quote its block if it has one.
+			// A new group or CN component, or somebody has deleted the workload.
+			// The cluster controller has not created it yet. Quote its block if
+			// it has one.
 			if p.parent != "" && !p.parentWaiting {
 				p.Block("WorkloadNotCreated", fmt.Errorf("StatefulSet %s does not exist and the cluster is not reconciled: %s", p.workload, p.parent))
 				return nil, nil
@@ -667,6 +625,11 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		return nil, err
 	}
 	p.STS = st
+	if p.removed {
+		// The cluster controller deletes the workload, maybe not at once.
+		s.Action = nil
+		return nil, p.release(ctx)
+	}
 	if st.Spec.Replicas == nil {
 		return nil, errors.New("missing workload replicas")
 	}
@@ -677,49 +640,36 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		return nil, errors.New("workload ownership marker disagrees with parent status")
 	}
 	if managed && s.WorkloadUID != st.UID {
-		return nil, errors.New("StatefulSet identity changed")
+		// Somebody has deleted the workload, and the cluster controller has
+		// created it again with the same count.
+		s.Action, s.WorkloadUID = nil, st.UID
+	}
+	if a := s.Action; a != nil && n != s.CommittedReplicas && n == a.To && st.Annotations[decommission] == "" &&
+		(a.Stage == "Adding" || a.Stage == "Decommissioning" || a.Stage == "Withdrawing") {
+		s.CommittedReplicas = n
+		p.Stage("Verifying")
+	}
+	if a := s.Action; a != nil && desired != api.Auto && (a.To > a.From || a.Stage == "Planned" || a.Stage == "Withdrawing" || n == a.To) {
+		// A new member needs nothing more from the Operator, so the count stays.
+		// Only a scale-in that has begun must finish.
+		p.endStep()
+	}
+	if s.Action == nil && (desired == "" || managed && desired == api.Observe) {
+		return nil, p.release(ctx)
+	}
+	if managed && n != s.CommittedReplicas {
+		return nil, fmt.Errorf("StatefulSet %s was changed from %d to %d replicas by hand. Set it back to %d", st.Name, s.CommittedReplicas, n, s.CommittedReplicas)
 	}
 	if managed && !marked {
-		if s.Phase == "Releasing" && s.Action == nil && s.ReleaseReady && n == s.CommittedReplicas && p.declared == n && (desired == "" || desired == api.Observe) {
-			s.Phase = "Released"
-			return nil, nil
-		}
-		if s.Phase != "TakingOver" || s.Action != nil || n != s.CommittedReplicas {
-			return nil, errors.New("missing ownership marker")
+		if err := k8s.ValidateResourceOwner(p.Owner, st); err != nil {
+			return nil, err
 		}
 		if err := p.mark(ctx, true); err != nil {
 			return nil, err
 		}
 	}
-	if managed && n != s.CommittedReplicas {
-		if a := s.Action; a == nil || a.To != n || (a.To > a.From && a.Stage != "Adding") || (a.To < a.From && a.Stage != "Decommissioning") || st.Annotations[decommission] != "" {
-			return nil, errors.New("workload count changed outside the approved step")
-		}
-		s.CommittedReplicas = n
-		p.Stage("Verifying")
-	}
-	if a := s.Action; a != nil && a.Stage == "Planned" && (desired != api.Auto || p.legacy) {
-		s.Action = nil
-	}
-	if s.Action == nil && (desired == "" || managed && desired == api.Observe || p.legacy) {
-		if managed && (s.Mode != api.Paused || !s.ReleaseReady || p.declared != n || p.legacy || st.Annotations[decommission] != "" || st.Annotations[graceful] != "") {
-			_, _ = p.remove(ctx, false)
-			p.Block("ReleaseBlocked", errors.New("pause and align declared, committed and live replicas before releasing"))
-			return nil, nil
-		}
-		if p.legacy && policy != nil {
-			p.Block("PolicyConflict", errors.New("remove autoScalingPolicy before enabling elasticity"))
-			return nil, nil
-		}
-		if managed {
-			if err := p.readPods(ctx); err != nil {
-				return nil, err
-			}
-			if !p.stable() {
-				return nil, Wait("WaitingForPods", errors.New("waiting for stable workload before release: "+p.waitForPods(ctx)))
-			}
-		}
-		return nil, p.release(ctx)
+	if s.Action == nil && desired == api.Paused {
+		return nil, p.pause(ctx, n)
 	}
 	if err := p.readPods(ctx); err != nil {
 		return nil, err
@@ -734,38 +684,6 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 				s.Action = nil
 			}
 		}()
-	}
-	if desired == api.Paused {
-		if !managed {
-			// Nothing was taken over, so there is nothing to pause. Paused
-			// keeps the pool unmanaged: no target, no HPA, no step.
-			done, err := p.remove(ctx, true)
-			if err != nil {
-				return nil, err
-			}
-			s.Mode, s.ReleaseReady, s.RecommendedReplicas, s.LastSample = api.Paused, false, 0, nil
-			s.Phase, s.Reason = "Pausing", "NotManaged"
-			if done {
-				s.Phase = api.Paused
-			}
-			s.Message = "the pool was never taken over; the Operator does not manage it while Paused"
-			return nil, nil
-		}
-		s.Mode = api.Paused
-		s.ReleaseReady = false
-		done, err := p.remove(ctx, false)
-		if err != nil {
-			return nil, err
-		}
-		s.Phase = "Pausing"
-		if done && p.stable() && st.Annotations[decommission] == "" {
-			s.Phase = api.Paused
-			s.ReleaseReady = p.declared == n && !p.legacy
-			if s.ReleaseReady {
-				s.DeclaredReplicas = n
-			}
-		}
-		return nil, nil
 	}
 	if err := Validate(policy, s.Key, p.Owner.GetName(), s.ComputeGroupID); err != nil {
 		return nil, err
@@ -787,7 +705,8 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	s.Mode = desired
 	s.ReleaseReady = false
 	if managed && p.declared != s.DeclaredReplicas {
-		p.Block("ManualReplicaConflict", errors.New("replicas changed during Auto management"))
+		p.Block("ManualReplicaConflict", fmt.Errorf("replicas was changed from %d to %d, but in mode Auto the HPA sets the count between minReplicas and maxReplicas. Set replicas back to %d. To set the count by hand, remove elasticity",
+			s.DeclaredReplicas, p.declared, s.DeclaredReplicas))
 		return nil, nil
 	}
 	if st.Annotations[decommission] != "" {
@@ -798,7 +717,10 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		s.Message = p.waitForPods(ctx)
 		var err error
 		if s.HPAName != "" {
-			_, err = p.syncTarget(ctx)
+			var recommended bool
+			if recommended, err = p.syncTarget(ctx); err == nil && managed {
+				err = p.withdraw(ctx, recommended)
+			}
 		}
 		// A rollout or restart changes what the members serve. The next
 		// step needs samples taken after the workload has settled.
@@ -808,7 +730,8 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		return nil, err
 	}
 	if !managed && (n != p.declared || n < policy.MinReplicas || n > policy.MaxReplicas) {
-		return nil, errors.New("initial live replicas must match declared replicas and policy bounds")
+		return nil, fmt.Errorf("Auto can take over only a pool whose live count equals replicas and lies between minReplicas and maxReplicas: live %d, replicas %d, minReplicas %d, maxReplicas %d",
+			n, p.declared, policy.MinReplicas, policy.MaxReplicas)
 	}
 	if err := p.engine.executor.Inspect(ctx, p); err != nil {
 		p.refreshRecommendation(ctx)
@@ -834,9 +757,9 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		}
 	}
 	if desired == api.Auto && !managed {
-		if !p.healthy || s.HPAName == "" {
+		if p.unready != "" || s.HPAName == "" {
 			s.Phase = "WaitingForCluster"
-			if !p.healthy {
+			if p.unready != "" {
 				s.Message = "waiting for the cluster: " + p.unready
 			}
 			return nil, nil
@@ -856,7 +779,6 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	to := step(policy, n, s.RecommendedReplicas)
 	if s.NextActionAt != nil && p.now.Before(s.NextActionAt.Time) {
 		s.Phase = "CoolingDown"
-		p.upPending = to > n
 		return nil, nil
 	}
 	if to == n {
@@ -870,60 +792,30 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		}
 		return nil, nil
 	}
-	if !p.healthy {
+	if p.unready != "" {
 		s.Reason, s.Message = "WaitingForCluster", "waiting for the cluster: "+p.unready
-		return nil, nil
-	}
-	if to > n && p.warmupProblem != "" {
-		p.Block("WarmupFailed", fmt.Errorf("%s, checked before step %d->%d. The pool adds no member until warmup.tables is corrected", p.warmupProblem, n, to))
 		return nil, nil
 	}
 	if to > n {
 		// The cluster controller refuses to create members of this workload
 		// while a storage change is unresolved. A step would only wait in
-		// Adding and keep every other pool of the parent from acting.
+		// Adding.
 		if refusal := p.storageRefusal(); refusal != "" {
 			s.Reason, s.Message = "WaitingForCluster", fmt.Sprintf("the HPA recommends %s, but %s", replicaCount(s.RecommendedReplicas), refusal)
 			return nil, nil
 		}
 	}
 	if err := p.verifyMetrics(ctx, to); err != nil {
-		if w, ok := waiting(err); ok {
-			s.Reason, s.Message = w.reason, w.err.Error()
-			p.upPending = to > n
+		w, ok := waiting(err)
+		if !ok {
+			p.Block("WaitingForMetrics", err)
 			return nil, nil
 		}
-		var unsupported unsupportedStep
-		if errors.As(err, &unsupported) {
-			if held := p.hpaHolds(ctx); held != "" {
-				s.Reason = "WaitingForMetrics"
-				s.Message = fmt.Sprintf("the HPA still recommends %s (%s); %s, so the pool stays at %d until the HPA recommends again",
-					replicaCount(s.RecommendedReplicas), held, unsupported, n)
-				p.upPending = to > n
-				return nil, nil
-			}
-			// Right after the demand changes, the HPA may not have synced the
-			// stabilization or rate-limit condition that explains its
-			// recommendation. Give it a few sync periods before blocking.
-			if since := p.engine.disagreement(p.memoKey, s.RecommendedReplicas, p.now); p.now.Sub(since) < hpaGrace {
-				s.Reason = "WaitingForMetrics"
-				s.Message = fmt.Sprintf("the HPA recommends %s, but %s; waiting up to %s for the HPA to report a stabilization window or rate limit before the pool blocks",
-					replicaCount(s.RecommendedReplicas), unsupported, hpaGrace)
-				p.upPending = to > n
-				return nil, nil
-			}
-		}
-		if to < n && n > policy.MaxReplicas {
-			err = fmt.Errorf("%w; %d replicas exceed maxReplicas %d, and a member is removed only when fresh demand fits %s", err, n, policy.MaxReplicas, replicaCount(to))
-		}
-		p.Block("WaitingForMetrics", err)
+		// The HPA and the Operator read the metrics at different times. The HPA
+		// also keeps a recommendation during its stabilization window, under a
+		// rate policy, or while the load is within its tolerance.
+		s.Reason, s.Message = w.reason, fmt.Sprintf("the HPA recommends %s, but %s, so the pool stays at %d for now", replicaCount(s.RecommendedReplicas), w.Error(), n)
 		return nil, nil
-	}
-	p.engine.agree(p.memoKey)
-	if policy.Warmup != nil && policy.Warmup.VerifyPerformance {
-		if err := p.performance(ctx); err != nil {
-			return nil, err
-		}
 	}
 	if desired == api.Observe {
 		s.Message = fmt.Sprintf("would scale from %d to %d", n, to)
@@ -934,7 +826,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	if err := p.canWriteTargetStatus(ctx); err != nil {
 		return nil, err
 	}
-	a := &api.Action{From: n, To: to, Ordinal: min(n, to), StartedAt: *p.timestamp(), LastProgress: *p.timestamp(), Cooldown: metav1.Duration{Duration: cooldown(policy, s.Key)}, Warmup: policy.Warmup.DeepCopy()}
+	a := &api.Action{From: n, To: to, Ordinal: min(n, to), StartedAt: *p.timestamp(), LastProgress: *p.timestamp(), Cooldown: metav1.Duration{Duration: cooldown(policy, s.Key)}}
 	a.ID = Digest([]any{p.identity(), p.Owner.GetResourceVersion(), n, to})[:20]
 	if to < n {
 		if p.CheckShrink == nil || p.Last == nil {
@@ -949,7 +841,7 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 	}
 	if old := s.Action; old != nil {
 		if old.To != to || old.From != n || old.PodUID != a.PodUID || old.ContainerID != a.ContainerID || old.BackendID != a.BackendID || old.Endpoint != a.Endpoint || old.CloudUniqueID != a.CloudUniqueID || old.RetainedHash != a.RetainedHash {
-			return nil, errors.New("planned step changed")
+			return nil, Wait("Retrying", errors.New("a member changed while the step was planned"))
 		}
 		if to > n {
 			p.Stage("Adding")
@@ -992,13 +884,74 @@ func (p *Pool) cancelRefusedStep() {
 	s.Reason, s.Message = "WaitingForCluster", why
 }
 
+// NoteRestart starts the search for an idle backend again if the container of
+// the member that leaves is a new one. Its counters start again too.
+func (p *Pool) NoteRestart() {
+	a := p.Status.Action
+	pod := p.Pod(a.Ordinal)
+	if pod == nil {
+		return
+	}
+	if id := p.ContainerID(pod); id != "" && (id != a.ContainerID || pod.UID != a.PodUID) {
+		a.PodUID, a.ContainerID = pod.UID, id
+		a.IdleSince, a.Heartbeat, a.LoadRequests, a.TrafficAt = nil, "", nil, nil
+	}
+}
+
+// Cancel ends a scale-in that Doris has not begun, or whose backend has joined
+// again. The count stays.
+func (p *Pool) Cancel(why string) {
+	p.Status.Action = nil
+	p.Status.Phase = "Cancelled"
+	p.Status.Message = why
+}
+
+// endStep ends the step of a pool that leaves Auto. The count stays.
+func (p *Pool) endStep() {
+	s, a := p.Status, p.Status.Action
+	if p.engine != nil && p.engine.recorder != nil {
+		p.engine.recorder.Eventf(p.Owner, core.EventTypeNormal, "ElasticityStepEnded", "%s step %d->%d started %s ended with %s, because the mode is not %s any more",
+			s.Key, a.From, a.To, a.StartedAt.UTC().Format(time.RFC3339), replicaCount(*p.STS.Spec.Replicas), api.Auto)
+	}
+	s.Action = nil
+}
+
+// pause removes the HPA and keeps the count. It does not wait for the members.
+func (p *Pool) pause(ctx context.Context, n int32) error {
+	s := p.Status
+	managed := s.CommittedReplicas > 0
+	// Nothing was taken over in an unmanaged pool, so there is nothing to pause.
+	// It stays unmanaged: no target, no HPA, no step.
+	done, err := p.remove(ctx, !managed)
+	if err != nil {
+		return err
+	}
+	s.Mode, s.ReleaseReady, s.RecommendedReplicas, s.LastSample = api.Paused, false, 0, nil
+	s.Phase = "Pausing"
+	if !managed {
+		s.Reason, s.Message = "NotManaged", "the pool was never taken over; the Operator does not manage it while Paused"
+	}
+	if !done {
+		return nil
+	}
+	s.Phase = api.Paused
+	if managed {
+		s.ReleaseReady = p.declared == n
+		if s.ReleaseReady {
+			s.DeclaredReplicas = n
+		}
+	}
+	return nil
+}
+
+// release gives the count back to the cluster definition.
 func (p *Pool) release(ctx context.Context) error {
+	p.Status.Phase = "Releasing"
 	done, err := p.remove(ctx, true)
 	if !done || err != nil {
 		return err
 	}
-	if p.Status.CommittedReplicas > 0 {
-		p.Status.Phase = "Releasing"
+	if p.STS != nil && p.STS.Annotations[Marker] == p.identity() {
 		if err := p.Save(ctx); err != nil {
 			return err
 		}
@@ -1010,55 +963,99 @@ func (p *Pool) release(ctx context.Context) error {
 	return nil
 }
 
+// withdraw takes back the last member while its container has never started, if
+// the HPA wants fewer members and the policy allows that. Doris does not know
+// such a member, so nothing has to leave it. The plan is saved first.
+func (p *Pool) withdraw(ctx context.Context, recommended bool) error {
+	s, a, n := p.Status, p.Status.Action, *p.STS.Spec.Replicas
+	last := p.Pod(n - 1)
+	ok := recommended && step(p.Policy, n, s.RecommendedReplicas) < n && last != nil && !started(last, s.Key)
+	if ok {
+		known, err := p.engine.executor.Registered(ctx, p, n-1)
+		if err != nil {
+			return err
+		}
+		ok = !known
+	}
+	planned := a != nil && a.Stage == "Withdrawing"
+	switch {
+	case !ok && planned:
+		p.Cancel(fmt.Sprintf("Pod %s-%d has started, or the HPA wants it again", p.STS.Name, n-1))
+		return nil
+	case !ok:
+		return nil
+	case !planned:
+		s.Action = &api.Action{From: n, To: n - 1, Ordinal: n - 1, StartedAt: *p.timestamp(), Cooldown: metav1.Duration{Duration: cooldown(p.Policy, s.Key)}}
+		s.Action.ID = Digest([]any{p.identity(), p.Owner.GetResourceVersion(), n, n - 1})[:20]
+		p.Stage("Withdrawing")
+		return nil
+	}
+	if err := p.Guard(ctx); err != nil {
+		return err
+	}
+	before := p.STS.DeepCopy()
+	p.STS.Spec.Replicas = &a.To
+	return p.Client.Patch(ctx, p.STS, client.MergeFromWithOptions(before, client.MergeFromWithOptimisticLock{}))
+}
+
+// started reports whether the main container of a Pod runs or has run.
+func started(pod *core.Pod, key string) bool {
+	for _, c := range pod.Status.ContainerStatuses {
+		if c.Name == mainContainer(key) {
+			return c.State.Waiting == nil || c.LastTerminationState.Terminated != nil || c.RestartCount > 0
+		}
+	}
+	return false
+}
+
 func (p *Pool) resume(ctx context.Context) error {
 	s, a := p.Status, p.Status.Action
-	if a.From < 1 || a.To < 1 || a.Ordinal != min(a.From, a.To) || max(a.From, a.To)-a.Ordinal != 1 || a.ID == "" {
+	n := *p.STS.Spec.Replicas
+	if a.From < 1 || a.To < 1 || a.Ordinal != min(a.From, a.To) || max(a.From, a.To)-a.Ordinal != 1 || a.ID == "" || n != a.From && n != a.To {
 		return errors.New("invalid persisted step")
 	}
 	p.Stage(a.Stage)
-	approved := false
-	if mode(p.Policy) == api.Auto && !p.legacy && Validate(p.Policy, s.Key, p.Owner.GetName(), s.ComputeGroupID) == nil {
-		ready, err := p.syncTarget(ctx)
-		if err == nil && ready && (a.Stage == "Draining" || a.Stage == "Disabling" || a.Stage == "WaitingForDrain") && p.declared == s.DeclaredReplicas && p.canContinueDrain() && step(p.Policy, a.From, s.RecommendedReplicas) == a.To {
-			approved = p.verifyMetrics(ctx, a.To) == nil
+	recommended := false
+	if mode(p.Policy) == api.Auto {
+		err := Validate(p.Policy, s.Key, p.Owner.GetName(), s.ComputeGroupID)
+		if err == nil {
+			recommended, err = p.syncTarget(ctx)
+		}
+		if err != nil {
+			recommended, p.hpaWait = false, err.Error()
 		}
 	} else {
 		_, _ = p.remove(ctx, false)
 	}
+	if n == a.From && a.To < a.From && a.Stage != "Withdrawing" {
+		refusal := ""
+		if a.Stage == "Draining" || a.Stage == "Disabling" || a.Stage == "WaitingForDrain" {
+			refusal = p.refusal(ctx, recommended)
+		}
+		return p.engine.executor.Advance(ctx, p, refusal)
+	}
 	if !p.stable() {
+		a.StableSince = nil
 		s.Reason = "WaitingForPods"
 		s.Message = p.waitForPods(ctx)
-		return nil
+		return p.withdraw(ctx, recommended)
 	}
-	if *p.STS.Spec.Replicas == a.From {
-		if a.To > a.From {
-			if p.parentReason == condition.ReasonExpansionBlocked && condition.NamesStatefulSet(p.parentMessage, p.workload) {
-				// The cluster controller refuses to create the member, so no
-				// member was added. End the step instead of holding the parent.
-				p.cancelRefusedStep()
-				return nil
-			}
-			// The cluster controller applies the new count.
-			s.Reason = "WaitingForWorkload"
-			if p.parent != "" {
-				s.Message = "waiting for the cluster controller: " + p.parent
-			}
+	if a.Stage == "Withdrawing" {
+		return p.withdraw(ctx, false) // The member has started.
+	}
+	if n == a.From {
+		if p.parentReason == condition.ReasonExpansionBlocked && condition.NamesStatefulSet(p.parentMessage, p.workload) {
+			// The cluster controller refuses to create the member, so no
+			// member was added. End the step.
+			p.cancelRefusedStep()
 			return nil
 		}
-		pod := p.Pod(a.Ordinal)
-		if pod == nil || pod.UID != a.PodUID || p.ContainerID(pod) != a.ContainerID {
-			now := "no ready Pod"
-			if pod != nil {
-				now = fmt.Sprintf("UID %s, container %s", pod.UID, shortID(p.ContainerID(pod)))
-			}
-			return fmt.Errorf("retiring Pod %s-%d changed during step %d->%d (stage %s): recorded UID %s, container %s; now %s. "+
-				"The Operator sends no further SQL for this step. A DBA must check backend %s (%s) in %s before anything continues",
-				p.STS.Name, a.Ordinal, a.From, a.To, a.Stage, a.PodUID, shortID(a.ContainerID), now, a.BackendID, a.Endpoint, p.memberLists())
+		// The cluster controller applies the new count.
+		s.Reason = "WaitingForWorkload"
+		if p.parent != "" {
+			s.Message = "waiting for the cluster controller: " + p.parent
 		}
-		return p.engine.executor.Advance(ctx, p, approved)
-	}
-	if *p.STS.Spec.Replicas != a.To {
-		return errors.New("unexpected replicas during verification")
+		return nil
 	}
 	if err := p.engine.executor.Inspect(ctx, p); err != nil {
 		return err
@@ -1074,36 +1071,26 @@ func (p *Pool) resume(ctx context.Context) error {
 	return nil
 }
 
-// Preparing the DDC journal changes the component phase to Decommissioning.
-// This revokes RolloutComplete even with every replica at the latest revision.
-// Allow only the existing drain to resume. Advance validates the journal's
-// action ID, source and member identities again before any SQL.
-func (p *Pool) canContinueDrain() bool {
-	if p.healthy {
-		return true
+// refusal says why a scale-in that Doris has not begun must not go on, or
+// returns "".
+func (p *Pool) refusal(ctx context.Context, recommended bool) string {
+	s, a := p.Status, p.Status.Action
+	switch {
+	case mode(p.Policy) != api.Auto:
+		return "the mode is not " + api.Auto + " any more"
+	case !recommended && p.hpaWait != "":
+		return p.hpaWait
+	case !recommended || step(p.Policy, a.From, s.RecommendedReplicas) != a.To:
+		return fmt.Sprintf("the HPA does not recommend %s any more", replicaCount(a.To))
+	case p.unready != "":
+		return p.unready
+	case p.declared != s.DeclaredReplicas:
+		return "replicas was changed"
+	case !p.stable():
+		return p.waitForPods(ctx)
 	}
-	ddc, ok := p.Owner.(*dv1.DorisDisaggregatedCluster)
-	if !ok || p.Group == nil || p.Status.Action == nil || p.Status.Action.Stage != "Draining" || p.STS.Annotations[decommission] == "" {
-		return false
+	if err := p.verifyMetrics(ctx, a.To); err != nil {
+		return err.Error()
 	}
-	status := &ddc.Status
-	c := meta.FindStatusCondition(status.Conditions, condition.Reconciled)
-	if c == nil || c.ObservedGeneration != ddc.Generation || c.Status != metav1.ConditionTrue || meta.IsStatusConditionTrue(status.Conditions, condition.VolumePermissionMigration) {
-		return false
-	}
-	if status.FEStatus.Phase != dv1.Ready || status.MetaServiceStatus.Phase != dv1.Ready || len(status.ComputeGroupStatuses) != len(ddc.Spec.ComputeGroups) {
-		return false
-	}
-	found := false
-	for _, g := range status.ComputeGroupStatuses {
-		if g.UniqueId == p.Group.UniqueId {
-			if found || g.Phase != dv1.Decommissioning || g.ComputeGroupId != p.Status.ComputeGroupID || g.Replicas != p.Status.Action.From || g.AvailableReplicas != g.Replicas || g.UpdatedReplicas != g.Replicas {
-				return false
-			}
-			found = true
-		} else if g.Phase != dv1.Ready {
-			return false
-		}
-	}
-	return found
+	return ""
 }

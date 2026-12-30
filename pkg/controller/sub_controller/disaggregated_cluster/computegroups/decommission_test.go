@@ -206,7 +206,6 @@ func TestDecommissionBlocksUnsafeTransitions(t *testing.T) {
 		{name: "no FE observations", prepare: func(a *decommissionAction, s *decommissionSnapshot) { s.FEViews = nil }},
 		{name: "persistence failed", saveErr: true},
 		{name: "SQL submission uncertain", sqlErr: true},
-		{name: "automatic SQL submission uncertain", sqlErr: true, prepare: func(a *decommissionAction, s *decommissionSnapshot) { a.Source = "Auto" }},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -232,14 +231,13 @@ func TestDecommissionBlocksUnsafeTransitions(t *testing.T) {
 				t.Fatal("SQL sent after persistence failure")
 			}
 			if tt.sqlErr {
-				// MS shows no effect. Only a manual scale-in sends the statement again,
-				// and not before MS must have shown one.
+				// MS shows no effect. The statement is sent again, but not before MS must
+				// have shown one.
 				sql.decommissionErr = nil
-				auto := action.Source == "Auto"
-				if _, err := advanceDecommission(action, snapshot, time.Now(), sql, save); (err == nil) != auto || sql.decommissionCalls != 1 {
+				if _, err := advanceDecommission(action, snapshot, time.Now(), sql, save); err == nil || sql.decommissionCalls != 1 {
 					t.Fatalf("uncertain SQL was retried at once: err=%v SQL=%+v", err, sql)
 				}
-				if _, err := advanceDecommission(action, snapshot, time.Now().Add(snapshot.SyncWait), sql, save); err != nil || (sql.decommissionCalls == 1) != auto {
+				if _, err := advanceDecommission(action, snapshot, time.Now().Add(snapshot.SyncWait), sql, save); err != nil || sql.decommissionCalls != 2 {
 					t.Fatalf("err=%v SQL=%+v", err, sql)
 				}
 			}
@@ -468,34 +466,5 @@ func TestDecommissionTransientMSRemovalDoesNotShrinkOrResubmit(t *testing.T) {
 	}
 	if action.Targets[0].AbsentSince != nil || sql.decommissionCalls != 0 || sql.dropCalls != 0 {
 		t.Fatal("transient MS removal advanced the task or repeated SQL")
-	}
-}
-
-func TestAutomaticDecommissionNeedsCompletedDrainBeforeAbsence(t *testing.T) {
-	task, snapshot := decommissionFixture()
-	task.Source = "Auto"
-	task.Targets[0].Phase = decommissionSubmitted
-	delete(snapshot.Nodes, 1)
-	delete(snapshot.Backends, 1)
-	now := time.Now()
-	sql := &decommissionSQLRecorder{}
-	save := func() error { return nil }
-	for _, ts := range []time.Time{now, now.Add(time.Minute)} {
-		done, err := advanceDecommission(task, snapshot, ts, sql, save)
-		if done || err == nil || task.Targets[0].AbsentSince != nil {
-			t.Fatal("unexpected disappearance accepted")
-		}
-	}
-	task.Targets[0].Phase = decommissionDropping
-	then := metav1.NewTime(now.Add(-time.Minute))
-	task.Targets[0].CompletedAt = &then
-	if done, err := advanceDecommission(task, snapshot, now, sql, save); done || err != nil {
-		t.Fatalf("first absence %v %v", done, err)
-	}
-	if done, err := advanceDecommission(task, snapshot, now.Add(21*time.Second), sql, save); !done || err != nil {
-		t.Fatalf("second absence %v %v", done, err)
-	}
-	if sql.dropCalls != 0 || sql.decommissionCalls != 0 {
-		t.Fatal("replayed SQL after absence")
 	}
 }

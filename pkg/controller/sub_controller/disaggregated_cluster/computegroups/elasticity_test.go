@@ -58,10 +58,9 @@ func TestManualRetirementIsNeverJoining(t *testing.T) {
 	}
 }
 
-// A DECOMMISSION recorded as submitted but visible neither in MS nor in any
-// FE may never have been sent: the step blocks and says how to continue.
-// Any FE that shows it decommissioned is evidence of a submission.
-func TestUnknownDecommissionSubmissionNeedsEvidence(t *testing.T) {
+// Any FE that shows a backend decommissioned is evidence that Doris took the
+// statement.
+func TestSubmissionSeen(t *testing.T) {
 	target := &mysql.Backend{Host: "ddc-cg1-2.ddc-cg1.ns.svc.cluster.local", HeartbeatPort: 9050}
 	seen := *target
 	seen.SystemDecommissioned = true
@@ -73,10 +72,5 @@ func TestUnknownDecommissionSubmissionNeedsEvidence(t *testing.T) {
 	}
 	if !submissionSeen(target, &decommissionSnapshot{FEViews: []map[int32]*mysql.Backend{{2: target}, {2: &seen}}}, 2) {
 		t.Fatal("an observer shows it")
-	}
-	err := unknownSubmission(&api.Action{From: 3, To: 2, Ordinal: 2, Endpoint: "ddc-cg1-2.ddc-cg1.ns.svc.cluster.local:9050"})
-	if reason, ok := scaling.BlockReason(err); !ok || reason != "SubmissionUnknown" ||
-		!strings.Contains(err.Error(), `ALTER SYSTEM DECOMMISSION BACKEND "ddc-cg1-2.ddc-cg1.ns.svc.cluster.local:9050"`) || !strings.Contains(err.Error(), "does not send it again") {
-		t.Fatalf("got %v", err)
 	}
 }

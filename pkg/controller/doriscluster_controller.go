@@ -85,11 +85,12 @@ var (
 // DorisClusterReconciler reconciles a DorisCluster object
 type DorisClusterReconciler struct {
 	client.Client
-	Recorder   record.EventRecorder
-	Scheme     *runtime.Scheme
-	Scs        map[string]sub_controller.SubController
-	held       heldStates
-	elasticity *scaling.Engine
+	Recorder record.EventRecorder
+	Scheme   *runtime.Scheme
+	Scs      map[string]sub_controller.SubController
+	held     heldStates
+	// Elasticity does the autoscaling. SetupWithManager creates it.
+	Elasticity *scaling.Engine
 }
 
 var (
@@ -165,7 +166,7 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.stop(ctx, dcr, []componentResult{{err: err}})
 	}
 
-	active, err := r.elasticity.Sync(ctx, dcr)
+	active, err := r.Elasticity.Sync(ctx, dcr)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -452,13 +453,13 @@ func (r *DorisClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	}
 	if executor, ok := r.Scs[cnControllerName].(scaling.Executor); ok {
 		var err error
-		r.elasticity, err = scaling.New(mgr, executor, name)
+		r.Elasticity, err = scaling.New(mgr, executor, name)
 		if err != nil {
 			return err
 		}
 	}
 	builder := r.resourceBuilder(ctrl.NewControllerManagedBy(mgr))
-	builder = r.elasticity.Watch(builder, false)
+	builder = r.Elasticity.Watch(builder, false)
 	builder = r.watchPodBuilder(builder)
 	builder = r.watchFEEndpointsBuilder(builder)
 	builder = r.watchConfigMapBuilder(builder)

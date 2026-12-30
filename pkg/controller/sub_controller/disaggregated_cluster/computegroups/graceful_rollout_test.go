@@ -25,6 +25,7 @@ import (
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
+	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	appv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -191,14 +192,14 @@ func TestDrainDeadlineFollowsTheConfiguration(t *testing.T) {
 		replicas := int32(1)
 		setGracefulAction(existing, &dv1.GracefulAction{Type: dv1.GracefulActionScaleDown, Phase: dv1.GracefulPhaseTriggerDrain, DesiredReplicas: &replicas, DrainTriggered: true,
 			CurrentPod: pod.Name, CurrentOrdinal: 1})
-		exec := execInPod
-		execInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
+		exec := sc.ExecInPod
+		sc.ExecInPod = func(context.Context, *rest.Config, string, string, string, []string, time.Duration) (string, string, error) {
 			return "", "", nil
 		}
 		if _, err := dcgs.gracefulRolloutReconcile(ctx, &rest.Config{}, desired, existing, cluster, cg, cgStatus); err != nil {
 			t.Fatal(err)
 		}
-		execInPod = exec
+		sc.ExecInPod = exec
 		action, err := getGracefulAction(desired)
 		if err != nil || action == nil || action.Phase != dv1.GracefulPhaseWaitDrain {
 			t.Fatalf("the drain did not start: %+v, %v", action, err)

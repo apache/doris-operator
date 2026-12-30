@@ -107,20 +107,27 @@ func TestSchedulingChangeIsSentAgainUntilAnFEShowsIt(t *testing.T) {
 		}
 	}
 	owner := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Name: "d", Namespace: "ns", UID: "cluster"}}
-	st := &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-cn", Namespace: "ns", UID: "workload"}, Spec: app.StatefulSetSpec{Replicas: ptr.To(int32(2))}}
+	st := &app.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: "d-cn", Namespace: "ns", UID: "workload"}, Spec: app.StatefulSetSpec{Replicas: ptr.To(int32(2)), ServiceName: "d-cn-internal"}}
 	pod := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "d-cn-1", Namespace: "ns", UID: "pod"}}
-	c := fake.NewClientBuilder().WithScheme(s).WithObjects(owner, st, pod).Build()
+	other := &core.Pod{ObjectMeta: metav1.ObjectMeta{Name: "d-cn-0", Namespace: "ns", UID: "other"}}
+	c := fake.NewClientBuilder().WithScheme(s).WithObjects(owner, st, pod, other).Build()
 	// Guard compares resource versions with this snapshot.
-	for _, o := range []client.Object{owner, st, pod} {
+	for _, o := range []client.Object{owner, st, pod, other} {
 		if err := c.Get(ctx, client.ObjectKeyFromObject(o), o); err != nil {
 			t.Fatal(err)
 		}
 	}
-	view := func(disabled bool) cnView {
-		return cnView{last: &mysql.Backend{BackendID: "10", Status: fmt.Sprintf(`{"isQueryDisabled":%t,"isLoadDisabled":%t,"currentFragmentNum":0}`, disabled, disabled)}}
+	stays := &mysql.Backend{BackendID: "9", Host: "d-cn-0.d-cn-internal.ns", NodeRole: "computation", Alive: true, HeartbeatPort: 9050, LastHeartbeat: ptr.To("2026-12-17 01:00:00"),
+		Status: `{"isQueryDisabled":false,"isLoadDisabled":false,"currentFragmentNum":0}`}
+	const endpoint = "d-cn-1.d-cn-internal.ns:9050"
+	view := func(disabled bool) []*mysql.Backend {
+		leaves := *stays
+		leaves.BackendID, leaves.Host = "10", "d-cn-1.d-cn-internal.ns"
+		leaves.Status = fmt.Sprintf(`{"isQueryDisabled":%t,"isLoadDisabled":%t,"currentFragmentNum":0}`, disabled, disabled)
+		return []*mysql.Backend{stays, &leaves}
 	}
-	// The master view comes first.
-	none, all, masterOnly := []cnView{view(false), view(false)}, []cnView{view(true), view(true)}, []cnView{view(true), view(false)}
+	// The list of the master comes first.
+	none, all, masterOnly := [][]*mysql.Backend{view(false), view(false)}, [][]*mysql.Backend{view(true), view(true)}, [][]*mysql.Backend{view(true), view(false)}
 	modify := func(disabled bool) string {
 		return fmt.Sprintf(`ALTER SYSTEM MODIFY BACKEND "10" SET ("disable_query"="%t","disable_load"="%t")`, disabled, disabled)
 	}
@@ -130,7 +137,7 @@ func TestSchedulingChangeIsSentAgainUntilAnFEShowsIt(t *testing.T) {
 		name     string
 		stage    string
 		approved bool
-		views    []cnView
+		views    [][]*mysql.Backend
 		sql      func(sqlmock.Sqlmock)
 		err      string
 		next     string
@@ -157,9 +164,9 @@ func TestSchedulingChangeIsSentAgainUntilAnFEShowsIt(t *testing.T) {
 		{name: "failed restore is sent again", stage: "Restoring", views: all, sql: func(m sqlmock.Sqlmock) {
 			m.ExpectExec(modify(false)).WillReturnError(denied)
 		}, err: "NODE privilege", next: "Restoring"},
-		{name: "partial restore waits for the other FEs", stage: "Restoring", views: []cnView{view(false), view(true)}, next: "Restoring"},
+		{name: "partial restore waits for the other FEs", stage: "Restoring", views: [][]*mysql.Backend{view(false), view(true)}, next: "Restoring"},
 		{name: "restore on every FE cancels", stage: "Restoring", views: none},
-		{name: "a later change by someone else is not overridden", stage: "WaitingForDrain", approved: true, views: none, err: "CN scheduling flags changed", next: "WaitingForDrain"},
+		{name: "a later change by someone else is not overridden", stage: "WaitingForDrain", approved: true, views: none},
 		{name: "Paused restores after the disable", stage: "WaitingForDrain", views: all, sql: func(m sqlmock.Sqlmock) {
 			m.ExpectExec(modify(false)).WillReturnResult(sqlmock.NewResult(0, 0))
 		}, next: "Restoring", saves: 1},
@@ -174,10 +181,16 @@ func TestSchedulingChangeIsSentAgainUntilAnFEShowsIt(t *testing.T) {
 				tc.sql(mock)
 			}
 			saves := 0
-			p := &scaling.Pool{Client: c, Owner: owner.DeepCopy(), STS: st.DeepCopy(), Pods: map[string]*core.Pod{pod.Name: pod.DeepCopy()},
-				Status: &api.PoolStatus{Key: "cn", Phase: tc.stage, Action: &api.Action{ID: "a", From: 2, To: 1, Ordinal: 1, Stage: tc.stage, BackendID: "10"}},
+			p := &scaling.Pool{Client: c, Owner: owner.DeepCopy(), STS: st.DeepCopy(), Pods: map[string]*core.Pod{pod.Name: pod.DeepCopy(), other.Name: other.DeepCopy()},
+				Status: &api.PoolStatus{Key: "cn", Phase: tc.stage, Action: &api.Action{ID: "a", From: 2, To: 1, Ordinal: 1, Stage: tc.stage, BackendID: "10", Endpoint: endpoint}},
 				Save:   func(context.Context) error { saves++; return nil }}
-			err = advance(ctx, p, &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}, tc.views, tc.approved)
+			view, _ := readView(p, tc.views[0], true)
+			p.Status.Action.RetainedHash = view.retained
+			refusal := ""
+			if !tc.approved {
+				refusal = "the mode is not Auto any more"
+			}
+			err = advance(ctx, p, &mysql.DB{DB: sqlx.NewDb(raw, "mysql")}, tc.views, refusal)
 			if tc.err == "" && err != nil || tc.err != "" && (err == nil || !strings.Contains(err.Error(), tc.err)) {
 				t.Fatalf("error %v, want %q", err, tc.err)
 			}

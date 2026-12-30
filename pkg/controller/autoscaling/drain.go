@@ -27,12 +27,14 @@ import (
 	"math"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/apache/doris-operator/pkg/common/utils/mysql"
 	core "k8s.io/api/core/v1"
+	"k8s.io/utils/ptr"
 )
 
 func Endpoint(be *mysql.Backend) string {
@@ -127,9 +129,8 @@ func (p *Pool) CheckBackend(i int32, be *mysql.Backend, retiring bool) error {
 	if retiring {
 		a := p.Status.Action
 		if a.BackendID != be.BackendID || a.Endpoint != Endpoint(be) {
-			return fmt.Errorf("retiring backend %d changed during step %d->%d (stage %s): recorded BackendId %s at %s, now BackendId %s at %s. "+
-				"The Operator sends no further SQL for this step. A DBA must check whether the backend registered again (%s) before anything continues",
-				i, a.From, a.To, a.Stage, a.BackendID, a.Endpoint, be.BackendID, Endpoint(be), p.memberLists())
+			return fmt.Errorf("backend %d has registered again: it had BackendId %s at %s when step %d->%d began, and now it has BackendId %s at %s",
+				i, a.BackendID, a.Endpoint, a.From, a.To, be.BackendID, Endpoint(be))
 		}
 	}
 	return nil
@@ -235,14 +236,26 @@ func checkDrain(ctx context.Context, pod *core.Pod, be *mysql.Backend, idle bool
 	return int64(values[loadRequests]), nil
 }
 
+// running reports whether the main container of a Pod runs now.
+func running(pod *core.Pod, key string) bool {
+	return slices.ContainsFunc(pod.Status.ContainerStatuses, func(c core.ContainerStatus) bool {
+		return c.Name == mainContainer(key) && c.State.Running != nil
+	})
+}
+
 // directQuiet is how long a retiring backend must stay idle after work came
 // back to it once it had been idle. FE no longer schedules the backend at that
 // point, so the work may come from a client that writes to it directly.
 const directQuiet = 5 * time.Minute
 
+// Drained reports whether the backend that leaves has no work left.
 func (p *Pool) Drained(ctx context.Context, be *mysql.Backend) (bool, error) {
 	a := p.Status.Action
-	loads, err := checkDrain(ctx, p.Pod(a.Ordinal), be, true)
+	pod := p.Pod(a.Ordinal)
+	if pod == nil || !running(pod, p.Status.Key) {
+		return true, nil // It is down, and no new work comes to it.
+	}
+	loads, err := checkDrain(ctx, pod, be, true)
 	if err == nil && a.IdleSince != nil && a.LoadRequests != nil && loads != *a.LoadRequests {
 		err = Wait("WaitingForDrain", fmt.Errorf("the Stream Load request total changed from %d to %d between two idle checks", *a.LoadRequests, loads))
 	}
@@ -261,7 +274,7 @@ func (p *Pool) Drained(ctx context.Context, be *mysql.Backend) (bool, error) {
 		return false, err
 	}
 	a.LoadRequests = &loads
-	heartbeat := *be.LastHeartbeat
+	heartbeat := ptr.Deref(be.LastHeartbeat, "")
 	if a.IdleSince == nil || heartbeat < a.Heartbeat {
 		a.IdleSince = p.timestamp()
 		a.Heartbeat = heartbeat

@@ -31,11 +31,7 @@ import (
 	core "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"sigs.k8s.io/controller-runtime/pkg/client"
 )
-
-// errNoSamples is a metrics API answer without any series.
-var errNoSamples = errors.New("no metric samples")
 
 // A recommendation can survive its samples. Independently read the metrics
 // API before each step. No stabilization, rates or recommendations live here.
@@ -67,7 +63,7 @@ func (r metricReader) read(ctx context.Context, path string, q url.Values) ([]sa
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusNotFound {
 		// An adapter does not list a metric while it has no series at all.
-		return nil, fmt.Errorf("%w (metrics API %s: %s)", errNoSamples, path, resp.Status)
+		return nil, notYet("there are no metric samples (metrics API %s: %s)", path, resp.Status)
 	}
 	if resp.StatusCode != http.StatusOK {
 		return nil, fmt.Errorf("metrics API %s: %s", path, resp.Status)
@@ -79,7 +75,7 @@ func (r metricReader) read(ctx context.Context, path string, q url.Values) ([]sa
 		return nil, err
 	}
 	if len(out.Items) == 0 {
-		return nil, errNoSamples
+		return nil, notYet("there are no metric samples")
 	}
 	return out.Items, nil
 }
@@ -106,7 +102,7 @@ func (p *Pool) verifyMetrics(ctx context.Context, to int32) error {
 			supported = supported || ratio > 1 || n < p.Policy.MinReplicas
 		} else {
 			if ratio*float64(n) > float64(to) {
-				return unsupportedStep("fresh demand exceeds remaining capacity")
+				return notYet("fresh demand exceeds the capacity that would remain")
 			}
 			supported = true
 		}
@@ -115,41 +111,18 @@ func (p *Pool) verifyMetrics(ctx context.Context, to int32) error {
 		return joinErrors("WaitingForMetrics", failures)
 	}
 	if !supported {
-		return unsupportedStep("fresh samples do not support this step")
+		return notYet("fresh samples do not support this step")
 	}
 	stamp := metav1.NewTime(timestamp)
 	p.Status.LastSample = &stamp
 	return nil
 }
 
-// unsupportedStep reports fresh samples that do not support the step the HPA
-// recommends.
-type unsupportedStep string
-
-func (e unsupportedStep) Error() string { return string(e) }
-
-// hpaHolds returns the HPA's own reason when it keeps a recommendation on
-// purpose, because of its stabilization window or a rate policy, or "" when it
-// does not say so. While the HPA holds a recommendation, fresh samples may not
-// support it yet; that is a normal wait, not a disagreement.
-func (p *Pool) hpaHolds(ctx context.Context) string {
-	if p.Status.HPAName == "" {
-		return ""
-	}
-	var h v2.HorizontalPodAutoscaler
-	if err := p.Client.Get(ctx, client.ObjectKey{Namespace: p.STS.Namespace, Name: p.Status.HPAName}, &h); err != nil {
-		return ""
-	}
-	for _, c := range h.Status.Conditions {
-		if c.Status != core.ConditionTrue {
-			continue
-		}
-		if c.Type == v2.AbleToScale && (c.Reason == "ScaleDownStabilized" || c.Reason == "ScaleUpStabilized") ||
-			c.Type == v2.ScalingLimited && (c.Reason == "ScaleUpLimit" || c.Reason == "ScaleDownLimit") {
-			return c.Reason + ": " + c.Message
-		}
-	}
-	return ""
+// notYet reports samples that do not allow a step at this moment. The HPA reads
+// them at other times, and keeps a recommendation during its stabilization window,
+// under a rate policy and while the load is within its tolerance.
+func notYet(format string, args ...any) error {
+	return Wait("WaitingForMetrics", fmt.Errorf(format, args...))
 }
 
 // restartableInitContainers returns the sidecars of a Pod: init containers
@@ -214,7 +187,7 @@ func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time
 		expected = 1
 	}
 	if n == 0 || len(samples) != expected {
-		return 0, time.Time{}, errors.New("metric samples missing or duplicated")
+		return 0, time.Time{}, notYet("the metrics API has %d samples, but %d are needed", len(samples), expected)
 	}
 	var total, requests float64
 	var oldest time.Time
@@ -222,11 +195,11 @@ func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time
 	for _, s := range samples {
 		ts := s.Timestamp.Time
 		if ts.After(p.now.Add(5*time.Second)) || p.now.Sub(ts) > 90*time.Second {
-			return 0, time.Time{}, fmt.Errorf("metric sample from %s is stale or in the future", ts.UTC().Format(time.RFC3339))
+			return 0, time.Time{}, notYet("the metric sample from %s is older than 90 seconds or in the future", ts.UTC().Format(time.RFC3339))
 		}
 		if p.Status.SampleAfter != nil && !ts.After(p.Status.SampleAfter.Time) {
 			// The policy, the HPA or the workload changed at SampleAfter.
-			return 0, time.Time{}, Wait("WaitingForMetrics", fmt.Errorf("waiting for metric samples newer than %s", p.Status.SampleAfter.UTC().Format(time.RFC3339)))
+			return 0, time.Time{}, notYet("there are no metric samples newer than %s yet", p.Status.SampleAfter.UTC().Format(time.RFC3339))
 		}
 		if oldest.IsZero() || ts.Before(oldest) {
 			oldest = ts
@@ -249,7 +222,7 @@ func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time
 		}
 		pod := p.Pods[s.Metadata.Name]
 		if pod == nil || seen[pod.Name] || s.Metadata.Namespace != "" && s.Metadata.Namespace != ns || pod.Status.StartTime == nil || !ts.After(pod.Status.StartTime.Time) {
-			return 0, oldest, errors.New("duplicate, stale or foreign pod sample")
+			return 0, oldest, notYet("the metric sample of Pod %s is not one of a running member", s.Metadata.Name)
 		}
 		seen[pod.Name] = true
 		if m.Pods != nil {
@@ -281,7 +254,7 @@ func (p *Pool) measure(ctx context.Context, m v2.MetricSpec) (float64, time.Time
 				found = true
 			}
 			if !found {
-				return 0, oldest, errors.New("missing container usage")
+				return 0, oldest, notYet("there is no usage of container %s in Pod %s yet", c.Name, pod.Name)
 			}
 		}
 	}

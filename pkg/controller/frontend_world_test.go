@@ -19,11 +19,9 @@ package controller
 
 import (
 	"context"
-	"encoding/binary"
 	"errors"
 	"fmt"
 	"hash/fnv"
-	"io"
 	"maps"
 	"net"
 	"slices"
@@ -37,6 +35,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	"github.com/apache/doris-operator/pkg/controller/internal/testclient"
+	"github.com/apache/doris-operator/pkg/controller/internal/testmysql"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
 	gomysql "github.com/go-sql-driver/mysql"
 	appsv1 "k8s.io/api/apps/v1"
@@ -111,83 +110,8 @@ func (d *fakeDoris) dial(ctx context.Context, addr string) (net.Conn, error) {
 		return nil, err
 	}
 	operator, doris := net.Pipe()
-	go d.serve(doris, ordinal)
+	go testmysql.Serve(doris, d.denied, func(statement string) ([]map[string]string, error) { return d.answer(statement, ordinal) })
 	return operator, nil
-}
-
-// serve is the FE with this ordinal.
-func (d *fakeDoris) serve(c net.Conn, ordinal int) {
-	defer c.Close()
-	send := func(seq byte, body []byte) {
-		n := len(body)
-		_, _ = c.Write(append([]byte{byte(n), byte(n >> 8), byte(n >> 16), seq}, body...))
-	}
-	read := func() []byte {
-		head := make([]byte, 4)
-		if _, err := io.ReadFull(c, head); err != nil {
-			return nil
-		}
-		body := make([]byte, int(head[0])|int(head[1])<<8|int(head[2])<<16)
-		if _, err := io.ReadFull(c, body); err != nil {
-			return nil
-		}
-		return body
-	}
-	fail := func(seq byte, code uint16, message string) {
-		send(seq, append(binary.LittleEndian.AppendUint16([]byte{0xff}, code), "#HY000"+message...))
-	}
-	text := func(s string) []byte { return append([]byte{0xfc, byte(len(s)), byte(len(s) >> 8)}, s...) }
-	ok := []byte{0, 0, 0, 2, 0, 0, 0}
-
-	hello := append([]byte{10}, "5.7.99\x00\x01\x00\x00\x00abcdefgh\x00"...)
-	hello = append(hello, 0x09, 0x82, 33, 2, 0, 0x08, 0, 21)
-	hello = append(hello, make([]byte, 10)...)
-	send(0, append(hello, "ijklmnopqrst\x00mysql_native_password\x00"...))
-	if read() == nil {
-		return
-	}
-	var denied bool
-	if d.do(func() { denied = d.denied }); denied {
-		fail(2, 1045, "Access denied")
-		return
-	}
-	send(2, ok)
-	for {
-		request := read()
-		if len(request) == 0 || request[0] == 1 {
-			return
-		}
-		if request[0] != 3 {
-			send(1, ok)
-			continue
-		}
-		rows, err := d.answer(string(request[1:]), ordinal)
-		if err != nil {
-			fail(1, 1105, err.Error())
-			continue
-		}
-		if len(rows) == 0 {
-			send(1, ok)
-			continue
-		}
-		columns := slices.Sorted(maps.Keys(rows[0]))
-		seq := byte(1)
-		next := func(body []byte) { send(seq, body); seq++ }
-		next([]byte{byte(len(columns))})
-		for _, name := range columns {
-			next(slices.Concat(text("def"), []byte{0, 0, 0}, text(name), []byte{0, 12, 33, 0, 255, 255, 0, 0, 253, 0, 0, 0, 0, 0}))
-		}
-		end := []byte{0xfe, 0, 0, 2, 0}
-		next(end)
-		for _, row := range rows {
-			var body []byte
-			for _, name := range columns {
-				body = append(body, text(row[name])...)
-			}
-			next(body)
-		}
-		next(end)
-	}
 }
 
 func (d *fakeDoris) answer(statement string, ordinal int) (rows []map[string]string, err error) {

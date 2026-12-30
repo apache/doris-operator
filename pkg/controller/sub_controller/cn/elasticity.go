@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"time"
@@ -31,6 +32,7 @@ import (
 	"github.com/apache/doris-operator/pkg/common/utils/resource"
 	scaling "github.com/apache/doris-operator/pkg/controller/autoscaling"
 	sc "github.com/apache/doris-operator/pkg/controller/sub_controller"
+	gomysql "github.com/go-sql-driver/mysql"
 	core "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -67,23 +69,18 @@ func readView(p *scaling.Pool, backends []*mysql.Backend, retiring bool) (cnView
 			if p.Joining(i) {
 				return view, scaling.Wait("WaitingForRegistration", err)
 			}
-			return view, err
+			return view, fmt.Errorf("%w. A CN registers when its container starts, so delete the Pod to add it again", err)
 		}
 		if i == n-1 {
 			view.last = member
 		}
 		if i < n-1 {
-			retained = append(retained, member.BackendID+":"+scaling.Endpoint(member)+":"+string(p.Pod(i).UID)+":"+p.ContainerID(p.Pod(i)))
+			retained = append(retained, member.BackendID+":"+scaling.Endpoint(member))
 		}
 	}
 	for _, be := range backends {
 		if seen[be.BackendID] {
 			continue
-		}
-		if retiring && be.BackendID == p.Status.Action.BackendID {
-			a := p.Status.Action
-			return view, fmt.Errorf("retiring CN %d (BackendId %s, recorded at %s) now appears at %s, outside its Pod. "+
-				"The Operator sends no further SQL for this step. A DBA must check the backend before anything continues", a.Ordinal, be.BackendID, a.Endpoint, scaling.Endpoint(be))
 		}
 		if !be.Alive || be.SystemDecommissioned || be.BackendID == "" {
 			if !be.SystemDecommissioned && be.BackendID != "" && (be.LastHeartbeat == nil || *be.LastHeartbeat == "") {
@@ -98,14 +95,34 @@ func readView(p *scaling.Pool, backends []*mysql.Backend, retiring bool) (cnView
 	}
 	sort.Strings(retained)
 	view.retained = scaling.Digest(retained)
-	if a := p.Status.Action; retiring && view.retained != a.RetainedHash {
-		return view, fmt.Errorf("the retained CN or BE members changed during step %d->%d (stage %s): a BackendId, endpoint, Pod UID or container differs from the recorded set. "+
-			"The Operator sends no further SQL for this step. A DBA must check SHOW BACKENDS and Pod restarts before anything continues", a.From, a.To, a.Stage)
+	if retiring && view.retained != p.Status.Action.RetainedHash {
+		return view, errors.New("another backend took the place of a CN or BE that stays")
 	}
 	return view, nil
 }
 
-func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, retiring bool) (*mysql.DB, []cnView, error) {
+// readViews checks the members as each FE sees them.
+func readViews(p *scaling.Pool, lists [][]*mysql.Backend, retiring bool) ([]cnView, error) {
+	var views []cnView
+	for _, backends := range lists {
+		view, err := readView(p, backends, retiring)
+		if err != nil {
+			return nil, err
+		}
+		views = append(views, view)
+	}
+	for _, view := range views {
+		if views[0].retained != view.retained || !retiring && view.last.BackendID != views[0].last.BackendID {
+			return nil, scaling.Wait("WaitingForFESync", errors.New("the FEs list different backends"))
+		}
+	}
+	return views, nil
+}
+
+// observe reads the backends from every FE, the master first. A step that is
+// being left does not wait for an FE that is down: that FE reads the metadata
+// before it serves again.
+func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, leaving bool) (*mysql.DB, [][]*mysql.Backend, error) {
 	dcr := p.Owner.(*v1.DorisCluster)
 	if dcr.Spec.FeSpec == nil || dcr.Spec.CnSpec == nil || dcr.Spec.CnSpec.FeAddress != nil && len(dcr.Spec.CnSpec.FeAddress.Endpoints.Address) > 0 {
 		return nil, nil, errors.New("expected FE and CN specs")
@@ -139,16 +156,19 @@ func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, retiring boo
 	if err != nil {
 		return nil, nil, err
 	}
-	fail := func(err error) (*mysql.DB, []cnView, error) { master.Close(); return nil, nil, err }
+	fail := func(err error) (*mysql.DB, [][]*mysql.Backend, error) { master.Close(); return nil, nil, err }
 	fes, err := master.ShowFrontends()
 	if err != nil {
 		return fail(err)
 	}
-	var views []cnView
+	var lists [][]*mysql.Backend
 	masters := 0
 	for _, frontend := range fes {
 		if !frontend.Alive {
-			return fail(errors.New("waiting for all registered FEs"))
+			if leaving {
+				continue
+			}
+			return fail(scaling.Wait("WaitingForFESync", fmt.Errorf("FE %s is not alive, so it may not know yet which backends the cluster has", frontend.Host)))
 		}
 		db := master
 		if !frontend.IsMaster {
@@ -168,25 +188,16 @@ func (cn *Controller) observe(ctx context.Context, p *scaling.Pool, retiring boo
 		if queryErr != nil {
 			return fail(queryErr)
 		}
-		view, err := readView(p, backends, retiring)
-		if err != nil {
-			return fail(err)
-		}
 		if frontend.IsMaster {
-			views = append([]cnView{view}, views...)
+			lists = append([][]*mysql.Backend{backends}, lists...)
 		} else {
-			views = append(views, view)
+			lists = append(lists, backends)
 		}
 	}
 	if masters != 1 {
 		return fail(errors.New("cannot verify FE master"))
 	}
-	for _, view := range views {
-		if views[0].retained != view.retained || !retiring && view.last.BackendID != views[0].last.BackendID {
-			return fail(errors.New("FE views disagree about backend identities"))
-		}
-	}
-	return master, views, nil
+	return master, lists, nil
 }
 
 func automaticDrop(db *mysql.DB) error {
@@ -203,11 +214,15 @@ func automaticDrop(db *mysql.DB) error {
 }
 
 func (cn *Controller) Inspect(ctx context.Context, p *scaling.Pool) error {
-	db, views, err := cn.observe(ctx, p, false)
+	db, lists, err := cn.observe(ctx, p, false)
 	if err != nil {
 		return err
 	}
 	defer db.Close()
+	views, err := readViews(p, lists, false)
+	if err != nil {
+		return err
+	}
 	p.Last, p.RetainedHash = views[0].last, views[0].retained
 	p.Status.ServingReplicas = *p.STS.Spec.Replicas
 	if a := p.Status.Action; a != nil && a.Stage == "Verifying" {
@@ -262,56 +277,106 @@ func sendScheduling(ctx context.Context, p *scaling.Pool, db *mysql.DB, disabled
 	return err
 }
 
-func (cn *Controller) Advance(ctx context.Context, p *scaling.Pool, approved bool) error {
+// Registered reports whether an FE lists the CN of the ordinal.
+func (cn *Controller) Registered(ctx context.Context, p *scaling.Pool, ordinal int32) (bool, error) {
+	db, lists, err := cn.observe(ctx, p, false)
+	if err != nil {
+		return false, err
+	}
+	db.Close()
+	for _, backends := range lists {
+		if slices.ContainsFunc(backends, func(be *mysql.Backend) bool { return p.MatchesHost(p.Pod(ordinal), be.Host) }) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// Advance goes on with a scale-in. Until FE has begun to decommission the CN,
+// anything unexpected ends the step, and the CN gets work again.
+func (cn *Controller) Advance(ctx context.Context, p *scaling.Pool, refusal string) error {
 	a := p.Status.Action
-	db, views, err := cn.observe(ctx, p, true)
+	if a.Stage == "Draining" && refusal != "" {
+		p.Cancel(refusal) // Doris does not know of the step yet.
+		return nil
+	}
+	db, lists, err := cn.observe(ctx, p, refusal != "" || a.Stage == "Restoring")
 	if err != nil {
 		a.AbsentSince = nil
 		a.IdleSince = nil
 		return err
 	}
 	defer db.Close()
-	return advance(ctx, p, db, views, approved)
+	return advance(ctx, p, db, lists, refusal)
 }
 
-// advance takes the master view first, as observe returns it.
-func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView, approved bool) error {
+// advance takes the list of the master first, as observe returns it. Once FE has
+// begun to decommission the CN, only this CN matters.
+func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, lists [][]*mysql.Backend, refusal string) error {
 	a := p.Status.Action
-	last := views[0].last
-	absent, disabled, enabled := true, true, true
-	for _, view := range views {
-		if view.last == nil {
+	last := (*mysql.Backend)(nil)
+	absent, disabled, enabled, retiring := true, true, true, false
+	for i, backends := range lists {
+		var row *mysql.Backend
+		for _, be := range backends {
+			if be.BackendID == a.BackendID {
+				row = be
+			} else if scaling.Endpoint(be) == a.Endpoint {
+				p.Cancel(fmt.Sprintf("CN %d started again after it had left Doris, and has joined anew", a.Ordinal))
+				return nil
+			}
+		}
+		if row == nil {
 			disabled, enabled = false, false
 			continue
 		}
+		if i == 0 {
+			last = row
+		}
 		absent = false
-		s, err := scaling.ReadStatus(view.last)
+		s, err := scaling.ReadStatus(row)
 		if err != nil {
 			return err
 		}
 		disabled = disabled && *s.QueryDisabled && *s.LoadDisabled
 		enabled = enabled && !*s.QueryDisabled && !*s.LoadDisabled
-		if view.last.SystemDecommissioned && a.Stage != "Submitted" && a.Stage != "Decommissioning" {
-			return errors.New("unexpected manual CN retirement")
+		retiring = retiring || row.SystemDecommissioned
+	}
+	p.NoteRestart()
+	if !absent {
+		a.AbsentSince = nil
+	}
+	switch {
+	case retiring || absent && refusal == "" && a.Stage != "Restoring":
+		p.Stage("Decommissioning")
+	case absent:
+		p.Cancel(fmt.Sprintf("CN %d is not in Doris any more", a.Ordinal))
+		return nil
+	case a.Stage == "Submitted" || a.Stage == "Decommissioning":
+		if time.Since(a.LastProgress.Time) < 2*scaling.Poll {
+			return scaling.Wait("WaitingForFESync", fmt.Errorf("FE does not show yet that CN %d is decommissioned", a.Ordinal))
+		}
+		// FE has not taken the statement, or somebody has taken it back.
+		p.Stage("WaitingForDrain")
+		return nil
+	case a.Stage != "Restoring" && refusal == "":
+		if _, err := readViews(p, lists, true); err != nil {
+			refusal = err.Error()
 		}
 	}
 	// Ready Pods can still include the CN that is no longer accepting work.
 	p.Status.ServingReplicas = a.To
-	if enabled && a.Stage != "Submitted" && a.Stage != "Decommissioning" {
+	if enabled && a.Stage != "Decommissioning" {
 		p.Status.ServingReplicas = a.From
-	}
-	if !absent {
-		a.AbsentSince = nil
 	}
 	switch a.Stage {
 	case "Draining":
-		if !approved {
-			p.Status.Action = nil
-			p.Status.Phase = "Cancelled"
-			return nil
+		if refusal == "" && !enabled {
+			refusal = "somebody else has disabled the CN"
 		}
-		if !enabled {
-			return errors.New("CN scheduling flags changed")
+		if refusal != "" {
+			p.Cancel(refusal)
+			return nil
 		}
 		if err := automaticDrop(db); err != nil {
 			return err
@@ -319,8 +384,7 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView,
 		return changeScheduling(ctx, p, db, true)
 	case "Restoring":
 		if enabled {
-			p.Status.Action = nil
-			p.Status.Phase = "Cancelled"
+			p.Cancel(fmt.Sprintf("CN %d gets queries and loads again", a.Ordinal))
 			return nil
 		}
 		// No FE shows the restore yet.
@@ -331,7 +395,8 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView,
 	case "Disabling", "WaitingForDrain":
 		// Decide before waiting for the flags. Otherwise Paused cannot
 		// cancel a disable that never takes effect.
-		if !approved {
+		if refusal != "" {
+			p.Status.Message = refusal
 			return changeScheduling(ctx, p, db, false)
 		}
 		if enabled && a.Stage == "Disabling" {
@@ -342,9 +407,9 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView,
 			return sendScheduling(ctx, p, db, true)
 		}
 		if enabled {
-			// Every FE showed the disable before. Do not override the
-			// change: Paused restores the flags and cancels.
-			return errors.New("CN scheduling flags changed")
+			// Every FE showed the disable before. Do not override the change.
+			p.Cancel(fmt.Sprintf("somebody has enabled CN %d again", a.Ordinal))
+			return nil
 		}
 		if !disabled {
 			return scaling.Wait("WaitingForFESync", errors.New("waiting for disabled CN scheduling on all FEs"))
@@ -357,27 +422,25 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView,
 		if err != nil || !ready {
 			return err
 		}
+		if err := p.Guard(ctx); err != nil {
+			return err
+		}
 		p.Stage("Submitted")
 		if err := p.Save(ctx); err != nil {
 			return err
 		}
-		if err := p.Guard(ctx); err != nil {
-			return err
-		}
 		if err := db.DecommissionBE([]*mysql.Backend{last}); err != nil {
-			return errors.New("SubmissionUnknown: inspect CN retirement on master")
+			var answer *gomysql.MySQLError
+			if errors.As(err, &answer) {
+				p.Stage("WaitingForDrain")
+			}
+			return scaling.Blocked("StatementFailed", fmt.Errorf("FE has not decommissioned CN %d, and is asked again: %w", a.Ordinal, err))
 		}
 		p.Stage("Decommissioning")
 		return p.Save(ctx)
-	case "Submitted":
-		if last == nil || !last.SystemDecommissioned {
-			return errors.New("SubmissionUnknown: no evidence of successful CN retirement")
-		}
-		p.Stage("Decommissioning")
-		return nil
 	case "Decommissioning":
 		if !absent {
-			return nil
+			return automaticDrop(db)
 		}
 		if a.AbsentSince == nil {
 			now := metav1.Now()
@@ -386,9 +449,6 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, views []cnView,
 		}
 		if time.Since(a.AbsentSince.Time) < 2*scaling.Poll {
 			return nil
-		}
-		if err := p.Guard(ctx); err != nil {
-			return err
 		}
 		before := p.STS.DeepCopy()
 		p.STS.Spec.Replicas = &a.To

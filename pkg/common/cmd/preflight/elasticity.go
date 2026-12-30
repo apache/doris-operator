@@ -88,9 +88,6 @@ func (r *report) checkElasticity(obj *unstructured.Unstructured, d discovery.Ser
 				required["metrics.k8s.io/v1beta1"] = []string{"pods"}
 			}
 		}
-		if p.Warmup != nil && p.Warmup.VerifyPerformance {
-			required["external.metrics.k8s.io/v1beta1"] = append(required["external.metrics.k8s.io/v1beta1"], "doris_compute_group_performance_verified")
-		}
 		if missing := missingAPIs(d, required); len(missing) > 0 {
 			r.add(blocked, field, "missing APIs: %s", strings.Join(missing, "; "))
 			return

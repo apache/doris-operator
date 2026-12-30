@@ -70,11 +70,12 @@ var (
 // +kubebuilder:rbac:groups=storage.k8s.io,resources=storageclasses,verbs=get
 type DisaggregatedClusterReconciler struct {
 	client.Client
-	Recorder   record.EventRecorder
-	Scheme     *runtime.Scheme
-	Scs        map[string]sc.DisaggregatedSubController
-	held       heldStates
-	elasticity *scaling.Engine
+	Recorder record.EventRecorder
+	Scheme   *runtime.Scheme
+	Scs      map[string]sc.DisaggregatedSubController
+	held     heldStates
+	// Elasticity does the autoscaling. SetupWithManager creates it.
+	Elasticity *scaling.Engine
 }
 
 func (dc *DisaggregatedClusterReconciler) Init(mgr ctrl.Manager, options *Options) {
@@ -108,14 +109,14 @@ func (dc *DisaggregatedClusterReconciler) SetupWithManager(mgr ctrl.Manager) err
 	for _, sub := range dc.Scs {
 		if executor, ok := sub.(scaling.Executor); ok {
 			var err error
-			dc.elasticity, err = scaling.New(mgr, executor, disaggregatedClusterController)
+			dc.Elasticity, err = scaling.New(mgr, executor, disaggregatedClusterController)
 			if err != nil {
 				return err
 			}
 		}
 	}
 	builder := dc.resourceBuilder(ctrl.NewControllerManagedBy(mgr))
-	builder = dc.elasticity.Watch(builder, true)
+	builder = dc.Elasticity.Watch(builder, true)
 	builder = dc.watchPodBuilder(builder)
 	builder = dc.watchFDBConfigMapBuilder(builder)
 	builder = watchClaimDeletion(builder, disaggregatedClusterOfClaim)
@@ -271,7 +272,7 @@ func (dc *DisaggregatedClusterReconciler) Reconcile(ctx context.Context, req rec
 		return dc.stop(ctx, &ddc, []componentResult{{err: err}})
 	}
 
-	active, err := dc.elasticity.Sync(ctx, &ddc)
+	active, err := dc.Elasticity.Sync(ctx, &ddc)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
