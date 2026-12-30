@@ -1,25 +1,63 @@
-# Controlling reconciliation during an Operator upgrade
+# Upgrade the Operator
 
-The Operator can pause reconciliation for one `DorisCluster` or
-`DorisDisaggregatedCluster`. It then leaves the StatefulSets, Services and other
-objects of that cluster as they are. Deletion cleanup is not paused, and removing
-the annotation triggers reconciliation again.
+The CRDs, the permissions and the image of the Operator belong together. Upgrade all of them
+to the same release. Doris runs on in the meantime.
 
-```shell
-kubectl -n <namespace> annotate doriscluster <name> \
-  apache.org.doris/reconcile-paused=true --overwrite
+1. [Compare the clusters with their resources](#compare-the-clusters-before-the-upgrade), and
+   save which Pods run now:
 
-kubectl -n <namespace> annotate doriscluster <name> \
-  apache.org.doris/reconcile-paused-
-```
+   ```shell
+   kubectl get pods -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid' > pods-before.txt
+   ```
 
-For a storage-compute decoupled cluster, use `dorisdisaggregatedcluster` instead
-of `doriscluster`. The legacy `selectdb.com.doris/reconcile-paused` annotation is
-also accepted.
+2. Update the CRDs. `helm upgrade` does not do this. Apply the whole file, also if you use
+   only one kind of cluster. **Never delete a CRD.** Kubernetes would delete your clusters
+   with it.
 
-Only the value `true` pauses a cluster. A `ReconcilePaused` event confirms the
-pause. Another value, such as `True`, does not pause the cluster and causes an
-`InvalidPauseAnnotation` Warning event.
+   ```shell
+   DORIS_OPERATOR_VERSION=<new release>
+   BASE_URL="https://raw.githubusercontent.com/apache/doris-operator/${DORIS_OPERATOR_VERSION}"
+   kubectl apply --server-side -f "${BASE_URL}/config/crd/bases/crds.yaml"
+   ```
+
+   If this reports a conflict,
+   [see the README of the chart](../../helm-charts/doris-operator/README.md#update-the-crds).
+
+3. Update the Operator:
+
+   - With YAML, apply the whole manifest and do not only change the image. A new release
+     can need other permissions. The manifest removes volumes that you have added to the
+     Deployment, such as [bound credentials](initial_password.md#bind-the-operator-first), so
+     add them again.
+
+     ```shell
+     kubectl apply -f "${BASE_URL}/config/operator/operator.yaml"
+     ```
+
+     The webhooks of 26.0.1 stay registered, although nothing uses them any more.
+     [Remove them](operator_rbac.md#upgrade-an-existing-installation).
+
+   - With Helm, use `helm upgrade`. If your values set `dorisOperator.image.tag`, change it to
+     the new release. Helm keeps the previous image otherwise.
+
+4. Check the result. The new Operator takes over after about 30 seconds.
+
+   ```shell
+   kubectl -n doris rollout status deployment/doris-operator
+   kubectl -n doris get deployment doris-operator -o wide
+   kubectl get pods -A -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,UID:.metadata.uid' | diff pods-before.txt -
+   kubectl get dorisclusters,dorisdisaggregatedclusters -A \
+     -o custom-columns='NAMESPACE:.metadata.namespace,NAME:.metadata.name,RECONCILED:.status.conditions[?(@.type=="Reconciled")].status,MESSAGE:.status.conditions[?(@.type=="Reconciled")].message'
+   kubectl get events -A --field-selector type=Warning | grep -iE 'doris(disaggregated)?cluster/'
+   ```
+
+   The image of the Operator should be that of the new release. Apart from the Operator itself
+   and its short-lived `doris-image-user-*` Pods, only the Pods that the
+   [next section](#what-an-upgrade-of-the-operator-changes) names may be new. If `RECONCILED` is
+   `False`, the message says what to change in the cluster resource. The Operator goes on as
+   soon as it is correct.
+
+You can also [return to Operator 26.0.1](operator_rollback.md).
 
 ## What an upgrade of the Operator changes
 
@@ -41,7 +79,9 @@ somebody edited the objects by hand, the Operator corrects it at once:
 | Doris has retired a BE that its compute group needs, after a scale-in with [`enableDecommission: true`](scale_up_down.md#after-an-upgrade-from-operator-2601) | Removes the BE from Doris and restarts its Pod, so that it joins again | `RetiredBackendRejoins` |
 | The earlier release has not applied a change of the resource yet | Applies the change | |
 
-Before the upgrade, compare the StatefulSets of each cluster with its resource:
+### Compare the clusters before the upgrade
+
+Compare the StatefulSets of each cluster with its resource:
 
 - If `feSpec` is missing, the upgrade deletes the FE. An FE without a persistent
   volume loses the metadata of the whole cluster. Add the section back if the FE
@@ -157,6 +197,29 @@ the new template. You can continue in one of these ways:
 An FE image change [waits for BE](upgrade_order.md), and so for a halted update
 of BE. The Operator does not keep a strategy that you change by hand after the
 upgrade.
+
+## Pause a cluster
+
+The Operator can pause reconciliation for one `DorisCluster` or
+`DorisDisaggregatedCluster`. It then leaves the StatefulSets, Services and other
+objects of that cluster as they are. Deletion cleanup is not paused, and removing
+the annotation triggers reconciliation again.
+
+```shell
+kubectl -n <namespace> annotate doriscluster <name> \
+  apache.org.doris/reconcile-paused=true --overwrite
+
+kubectl -n <namespace> annotate doriscluster <name> \
+  apache.org.doris/reconcile-paused-
+```
+
+For a storage-compute decoupled cluster, use `dorisdisaggregatedcluster` instead
+of `doriscluster`. The legacy `selectdb.com.doris/reconcile-paused` annotation is
+also accepted.
+
+Only the value `true` pauses a cluster. A `ReconcilePaused` event confirms the
+pause. Another value, such as `True`, does not pause the cluster and causes an
+`InvalidPauseAnnotation` Warning event.
 
 ## Leader election ID
 

@@ -323,7 +323,7 @@ good, it takes longer: FE 4.1.5 waits three minutes for it each time it checks
 the decommission, and it moves some of the tablets of a compute group between
 two checks.
 
-## Stop autoscaling, remove a pool or downgrade
+## Stop autoscaling or remove a pool
 
 Remove `elasticity` to stop autoscaling. The Operator removes the HPA, the
 target and the `autoscaling.doris.apache.org/managed-pool` annotation of the
@@ -337,6 +337,7 @@ If you remove the CNs or a compute group from the cluster definition, the
 Operator deletes them together with their HPA and target. This also works
 during a step.
 
-Before you downgrade to an Operator without autoscaling, remove `elasticity`
-from every pool. Verify that the HPAs, the targets and the `managed-pool`
-annotations have disappeared. Then change the binary.
+If you [return to Operator 26.0.1](operator_rollback.md), set `replicas` to the live
+count while no Operator runs. 26.0.1 does not know `elasticity` and would remove the
+other members at once. The policy, the HPA and the target can stay. They have no
+effect until the next upgrade.

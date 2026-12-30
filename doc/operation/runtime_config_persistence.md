@@ -33,7 +33,8 @@ Pods one after another.
   the ConfigMap. The files stay on the volumes, but nothing reads them. If you switch it
   on again, the values that the Pods have at that time replace them.
 
-Before you go back to Operator 26.0.1, switch it off and wait for the end of the update.
+If you [return to Operator 26.0.1](operator_rollback.md), FE and BE lose the values that were
+changed online. Write those that you need to the ConfigMaps.
 
 An Operator that was built from `master` after release 26.0.1 kept the values of a new
 cluster without the field. Such a cluster goes on with this until you set the field.

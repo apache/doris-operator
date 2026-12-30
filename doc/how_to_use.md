@@ -32,7 +32,8 @@
 
 - [Permissions and optional admission validation](operation/operator_rbac.md)
 - [Leader election](operation/operator_leader_election.md)
-- [Control reconciliation during an Operator upgrade](operation/operator_upgrade_control.md)
+- [Upgrade the Operator](operation/operator_upgrade_control.md)
+- [Return to Operator 26.0.1](operation/operator_rollback.md)
 
 ## Reference
 

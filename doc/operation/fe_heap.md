@@ -67,7 +67,8 @@ memory limit, the entry has the 80% settings above. Without a limit, it has the
 previous 8192 MiB. Upgrading this chart can therefore change the heap on the next
 FE start even for a legacy cluster. Plan the change during a maintenance window
 and check the effective JVM flags. With `heapMemory`, the Operator replaces the
-heap in this entry. An older Operator ignores the field.
+heap in this entry. [Operator 26.0.1](operator_rollback.md#what-is-different-with-2601)
+ignores the field.
 
 ## User configuration
 

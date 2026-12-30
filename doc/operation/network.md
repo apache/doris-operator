@@ -247,7 +247,8 @@ MySQL clients connect to the `query_port` of FE. To change it from 9030 to 9130,
 change the `targetPort` of its entry in `servicePorts` (`portMaps` in a
 `DorisDisaggregatedCluster`) to 9130. A `DorisCluster` applies the change at once if
 [`enableRestartWhenConfigChange`](runtime_config_persistence.md#roll-out-changes-to-startup-configuration)
-is set.
+is set. For a `DorisDisaggregatedCluster`, set an annotation as for the
+[port of the meta service](#change-the-port-of-the-meta-service).
 
 The Service then has the port 9130 and no longer 9030, so switch the clients at the same
 time. The FEs restart one after another. Until the last one has, the Service sends a
@@ -259,9 +260,16 @@ connections can fail while the master FE restarts.
 FE and the compute nodes of a `DorisDisaggregatedCluster` connect to the meta service
 through its Service. To change its port from 5000 to 5100, set `brpc_listen_port = 5100` in
 the `doris_cloud.conf` of the ConfigMap. If you have chosen the node port, also change the
-`targetPort` of its entry in `portMaps`. The Operator restarts the Pods of the meta service
-one after another. The other Pods keep running. If the meta service has only one Pod, writes
-fail until it is ready again.
+`targetPort` of its entry in `portMaps`. The Operator does not watch this ConfigMap. It
+applies the change when it next looks at the cluster. To do this at once, set any annotation
+on the cluster resource:
+
+```shell
+kubectl annotate dorisdisaggregatedcluster <name> config-version=2 --overwrite
+```
+
+The Operator then restarts the Pods of the meta service one after another. The other Pods
+keep running. If the meta service has only one Pod, writes fail until it is ready again.
 
 The Service then has two ports: 5100, and 5000 with the name `former-brpc-port`. FE and the
 compute nodes go on using 5000, also after a restart. A compute node only accepts the
@@ -272,9 +280,9 @@ Operator 26.0.1 gave FE the new address and did not restart the meta service, an
 cluster stopped working. If this has happened to a cluster, upgrade the Operator, then
 delete the Pods of the meta service, and after them those of the compute nodes.
 
-Before you go back to Operator 26.0.1, change the port back to 5000 and wait for the end of
-the update. 26.0.1 removes the port that FE and the compute nodes use, and the cluster would
-stop working in the same way.
+If you [return to Operator 26.0.1](operator_rollback.md), change the port back to 5000 in the
+step that changes the cluster resources. 26.0.1 removes the port that FE and the compute nodes
+use, and the cluster would stop working in the same way.
 
 ## Doris data exchange
 
