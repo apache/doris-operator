@@ -58,8 +58,7 @@ jobs:
           cache-dependency-path: go.sum
 
       # The first check, so a missing license header skips the slower steps.
-      # license-eye v0.8.0 builds with the Go version in go.mod; v0.9.0 needs
-      # Go 1.25.
+      # license-eye builds with the Go version in go.mod.
       - name: Check license headers
         env:
           LICENSE_EYE_VERSION: v0.8.0
