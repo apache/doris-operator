@@ -221,9 +221,9 @@ databases, tables and users. The new Pod has to copy them from the master. If `f
 find a master within 30 seconds, it starts a new, empty cluster, and clients that reach it
 miss all databases. The operator therefore does not replace an FE that runs without a
 volume, also if it is the only one, and `Reconciled` has the reason `FERolloutBlocked`. Do
-not delete such Pods without the steps below. Undo the change before you go back to
-Operator 26.0.1, which replaces the Pods at once. An FE that has never started has no
-metadata, and the operator replaces it as usual.
+not delete such Pods without the steps below, and do not
+[return to Operator 26.0.1](operator_rollback.md), which can replace all of them. An FE that
+has never started has no metadata, and the operator replaces it as usual.
 
 We recommend a volume in test and production environments alike. Kubernetes cannot add
 one to the FEs of an existing cluster. Create a new cluster with `persistentVolume`, copy

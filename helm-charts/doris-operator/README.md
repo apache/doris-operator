@@ -42,6 +42,10 @@ manifests set it to `"true"`. A source deployment with `make deploy` leaves it u
 so only the integrated cluster controller runs unless you enable it.
 
 [Update the CRDs](#update-the-crds) before you run `helm upgrade`.
+[Upgrade the Operator](https://github.com/apache/doris-operator/blob/master/doc/operation/operator_upgrade_control.md) describes what an
+upgrade changes in your clusters.
+`helm rollback` alone is not enough to
+[return to Operator 26.0.1](https://github.com/apache/doris-operator/blob/master/doc/operation/operator_rollback.md).
 
 At startup
 the Operator checks that it can list and watch each enabled cluster resource in its

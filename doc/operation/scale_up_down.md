@@ -282,7 +282,7 @@ yourself, the procedure has a step for it.
 
 #### More than half of the voting FEs remain
 
-1. [Pause](operator_upgrade_control.md) the cluster, and reduce the StatefulSet. This
+1. [Pause](operator_upgrade_control.md#pause-a-cluster) the cluster, and reduce the StatefulSet. This
    example goes from five voting FEs to three.
 
    ```sh

@@ -15,7 +15,8 @@ Admission validation can reject some mistakes earlier, before a CR is stored.
 
 Use the image and manifests from the same version. The following steps apply
 to versions that include this change. Older releases such as 26.0.1 still
-ship the previous permissions.
+ship the previous permissions. To go back to 26.0.1, see
+[Return to Operator 26.0.1](operator_rollback.md).
 
 - **Helm** removes the previous release's unused Service and certificate
   Secret on upgrade. If you customized those objects, migrate their consumers
