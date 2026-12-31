@@ -10,14 +10,14 @@
 [![docs](https://img.shields.io/website?url=https%3A%2F%2Fdoris.apache.org%2Fdocs%2F4.x%2Finstall%2Fdeploy-on-kubernetes%2Fintegrated-storage-compute%2Finstall-config-cluster%2F&label=docs&color=7FFF00)](https://doris.apache.org/docs/4.x/install/deploy-on-kubernetes/integrated-storage-compute/install-config-cluster/)
 
 The chart needs Kubernetes 1.23 or later and Helm 3.11.3 or later.
-Use the Helm repository URL and chart version from the Apache Doris release
-instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
-`CHART_VERSION` to the published version.
+The Helm repository of Apache Doris has the charts from 27.0.0 on. Charts up to 25.8.0 came
+from another repository. If you have added that one as `doris`, `--force-update` replaces it.
 
 ```bash
-helm repo add doris "$DORIS_HELM_REPO"
+helm repo add doris https://doris.apache.org/charts --force-update
 helm repo update doris
 helm search repo doris/ --versions
+CHART_VERSION=27.0.0  # or a later version from the list
 helm install operator doris/doris-operator --version "$CHART_VERSION" -n doris --create-namespace
 ```
 

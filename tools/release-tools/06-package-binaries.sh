@@ -22,9 +22,8 @@ source "${HERE}/lib/release-common.sh"
 
 usage() {
   cat <<USAGE
-Usage: $0 TAG --url HTTPS_BASE (--initial | --merge INDEX_FILE) [--output-dir DIR] [--sign]
-Generate four chart archives, SHA-512 checksums and index.yaml locally.
-HTTPS_BASE is the public directory containing this version's .tgz files.
+Usage: $0 TAG (--initial | --merge INDEX_FILE) [--sign]
+Package the four charts and dorisctl with SHA-512 checksums and create index.yaml.
 --initial starts a new repository. For updates, supply the current website index.
 --sign adds detached OpenPGP signatures. No files are uploaded.
 USAGE
@@ -35,8 +34,6 @@ DORIS_RELEASE_TAG="$1"
 shift
 source "${HERE}/release.env"
 validate_release_config
-output="$REPO_DIR/bin/release/$VERSION/helm"
-url=""
 merge=""
 initial=0
 sign=0
@@ -44,23 +41,17 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --initial) initial=1 ;;
     --sign) sign=1 ;;
-    --url|--merge|--output-dir)
+    --merge)
       [[ -n "${2:-}" && "$2" != --* ]] || die "missing value for $1"
-      case "$1" in
-        --url) url="${2%/}" ;;
-        --merge) merge="$2" ;;
-        --output-dir) output="${2%/}" ;;
-      esac
+      merge="$2"
       shift ;;
     *) die "unknown argument: $1" ;;
   esac
   shift
 done
 
-[[ "$url" =~ ^https://[a-zA-Z0-9.-]+(:[0-9]+)?(/[a-zA-Z0-9._~%/-]*)?$ ]] ||
-  die "--url must be a public HTTPS directory without credentials, query or fragment"
 charts=(doris doris-operator doris-disaggregated doris-foundationdb)
-index_args=(--url "$url")
+index_args=(--url "$GITHUB_DOWNLOAD_URL")
 if [[ "$initial" == 1 ]]; then
   [[ -z "$merge" ]] || die "choose either --initial or --merge"
 else
@@ -73,18 +64,19 @@ else
   done
   index_args+=(--merge "$merge")
 fi
-[[ -n "$output" && ! -e "$output" && ! -L "$output" ]] || die "choose a new output directory: $output"
-require_tools git tar helm sha512sum || die "missing tools"
+[[ ! -e "$BINARY_DIR" ]] || die "$BINARY_DIR already exists, remove it to package again"
+require_tools git tar helm go sha512sum || die "missing tools"
 verify_tag_consistency
 if [[ "$sign" == 1 ]]; then
   require_tools gpg || die "install GnuPG"
   require_configured_signing_key
+  export GPG_TTY="$(tty 2>/dev/null || true)"
   signer="$(resolve_signing_key)"
 fi
 
 # Stage on the same filesystem so a failed release never leaves a partial index.
-mkdir -p "$(dirname "$output")"
-stage="$(mktemp -d "$(dirname "$output")/.doris-charts.XXXXXX")"
+mkdir -p "$(dirname "$BINARY_DIR")"
+stage="$(mktemp -d "$(dirname "$BINARY_DIR")/.doris-release.XXXXXX")"
 trap 'rm -rf "$stage"' EXIT
 src="$stage/src"
 packages="$stage/packages"
@@ -111,14 +103,16 @@ for chart in "${charts[@]}"; do
     awk -v image="$DOCKER_IMAGE" '$1 == "image:" && $2 == image {found=1} END {exit !found}' "$stage/rendered.yaml" ||
       die "packaged operator must use $DOCKER_IMAGE"
   fi
+done
+(cd "$src" && bash hack/package-dorisctl.sh "$VERSION" "$TAG_COMMIT" "$packages")
+for archive in "$packages"/*.tgz "$packages"/*.tar.gz; do
   checksum_and_verify "$archive"
   if [[ "$sign" == 1 ]]; then sign_and_verify "$archive" "$signer"; fi
 done
 helm repo index "$packages" "${index_args[@]}"
 for archive in "$packages"/*.tgz; do
-  grep -Fq "$url/${archive##*/}" "$packages/index.yaml" ||
+  grep -Fq "$GITHUB_DOWNLOAD_URL/${archive##*/}" "$packages/index.yaml" ||
     die "missing download URL for ${archive##*/}"
 done
-mv "$packages" "$output"
-ok "local artifacts: $output"
-printf 'After approval, upload the archives and sidecars to %s/ and verify downloads before publishing index.yaml.\n' "$url"
+mv "$packages" "$BINARY_DIR"
+ok "packaged files: $BINARY_DIR"

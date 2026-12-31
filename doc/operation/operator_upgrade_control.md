@@ -37,8 +37,15 @@ to the same release. Doris runs on in the meantime.
      The webhooks of 26.0.1 stay registered, although nothing uses them any more.
      [Remove them](operator_rbac.md#upgrade-an-existing-installation).
 
-   - With Helm, use `helm upgrade`. If your values set `dorisOperator.image.tag`, change it to
-     the new release. Helm keeps the previous image otherwise.
+   - With Helm, [add the repository](../../helm-charts/doris-operator/README.md) and run
+     `helm upgrade` with the release name and namespace of your installation. If your values set
+     `dorisOperator.image.tag`, change it to the new release. Helm keeps the previous image
+     otherwise.
+
+     ```shell
+     helm list -A | grep doris-operator
+     helm -n <namespace> upgrade <release name> doris/doris-operator --version "${DORIS_OPERATOR_VERSION}"
+     ```
 
 4. Check the result. The new Operator takes over after about 30 seconds.
 

@@ -66,6 +66,8 @@ VERIFY_GUIDE_URL="https://doris.example.test/release-verify"
 DOWNLOAD_PAGE_URL="https://github.example.test/apache/doris-operator/releases/tag/\${TAG}"
 DOCKER_IMAGE="apache/doris:operator-\${VERSION}"
 DOCKER_IMAGE_URL="https://hub.example.test/r/apache/doris/tags?name=operator-\${VERSION}"
+HELM_REPO_URL="https://doris.example.test/charts"
+BINARY_DIR="${tmp}/binaries"
 VOTE_TO="dev@example.test"
 ANNOUNCE_TO="announce@example.test"
 WORK_DIR="${tmp}/work"
@@ -74,7 +76,7 @@ EOF
 export FAKE_GPG_LOG="${tmp}/gpg.log"
 export FAKE_SVN_LOG="${tmp}/svn.log"
 export FAKE_GH_LOG="${tmp}/gh.log"
-export FAKE_GH_RELEASE="${tmp}/gh-release-body"
+export FAKE_GH_RELEASE="${tmp}/gh-release-is-draft"
 : > "$FAKE_GPG_LOG"
 : > "$FAKE_SVN_LOG"
 : > "$FAKE_GH_LOG"
@@ -134,29 +136,14 @@ cat > "${fake_bin}/gh" <<'EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 printf '%s\n' "$*" >> "$FAKE_GH_LOG"
-all_args=" $* "
 [[ "${1:-}" != "auth" ]] || exit 0
-[[ "${1:-}" == "release" ]] || exit 1
-action="${2:-}"
-notes=""
-while [[ "$#" -gt 0 ]]; do
-  [[ "$1" != "--notes-file" ]] || notes="$2"
-  shift
-done
-case "$action" in
-  view)
-    [[ -f "$FAKE_GH_RELEASE" ]] || exit 1
-    [[ "$all_args" != *" --json "* ]] || cat "$FAKE_GH_RELEASE"
+[[ -z "${FAKE_GH_ERROR:-}" ]] || { echo "$FAKE_GH_ERROR" >&2; exit 1; }
+case "${1:-} ${2:-}" in
+  'release view')
+    [[ -f "$FAKE_GH_RELEASE" ]] || { echo 'release not found' >&2; exit 1; }
+    cat "$FAKE_GH_RELEASE"
     ;;
-  create)
-    [[ "$all_args" == *" --verify-tag "* ]] || exit 1
-    [[ -n "$notes" ]] || exit 1
-    cp "$notes" "$FAKE_GH_RELEASE"
-    ;;
-  edit)
-    [[ -n "$notes" ]] || exit 1
-    cp "$notes" "$FAKE_GH_RELEASE"
-    ;;
+  'release create') printf 'false\n' > "$FAKE_GH_RELEASE" ;;
   *) exit 1 ;;
 esac
 EOF
@@ -181,11 +168,39 @@ assert_exists "${staged_dev}/apache-doris-operator-9.9.9-src.tar.gz.sha512"
 staged_dev_count="$(find "$staged_dev" -maxdepth 1 -type f | wc -l | tr -d ' ')"
 assert_eq "3" "$staged_dev_count"
 
+complete="${tool_copy}/07-release-complete.sh"
+binaries="${tmp}/binaries"
+package_binaries() {
+  local name
+  mkdir -p "$binaries"
+  printf 'index\n' > "${binaries}/index.yaml"
+  for name in doris-9.9.9.tgz dorisctl-9.9.9-linux-amd64.tar.gz; do
+    printf '%s\n' "$name" > "${binaries}/${name}"
+    (cd "$binaries" && sha512sum "$name" > "${name}.sha512")
+    printf 'fake signature\n' > "${binaries}/${name}.asc"
+  done
+}
+# Runs step 07 where it must stop, and checks the reason and that no page appeared.
+assert_no_page() {
+  local reason="$1" answer="${2:-y}"
+  if printf '%s\n' "$answer" | PATH="$test_path" "$complete" 9.9.9 --push > "${tmp}/no-page" 2>&1; then
+    fail "published the release page although: ${reason}"
+  fi
+  assert_file_contains "${tmp}/no-page" "$reason"
+  assert_file_not_contains "$FAKE_GH_LOG" "release create"
+  assert_not_exists "$FAKE_GH_RELEASE"
+}
+
+# The page must not appear before the vote ended and the source was published.
+package_binaries
+assert_no_page "cannot find the source release at https://dist.example.test/release/doris/doris-operator/9.9.9/"
+rm -r "$binaries"
+
 : > "$FAKE_SVN_LOG"
 : > "$FAKE_GPG_LOG"
-if ! printf 'y\ny\ny\n' | PATH="$test_path" "${tool_copy}/04-release-complete.sh" > "${tmp}/release-output" 2>&1; then
+if ! printf 'y\ny\n' | PATH="$test_path" "${tool_copy}/04-publish-source.sh" > "${tmp}/release-output" 2>&1; then
   cat "${tmp}/release-output" >&2
-  fail "formal release workflow failed"
+  fail "formal source release failed"
 fi
 assert_file_contains "$FAKE_SVN_LOG" "https://dist.example.test/release/doris/doris-operator/9.9.9"
 assert_file_not_contains "$FAKE_SVN_LOG" "https://dist.example.test/dev/doris/doris-operator"
@@ -193,24 +208,10 @@ assert_file_contains "$FAKE_GPG_LOG" "apache-doris-operator-9.9.9-src.tar.gz"
 staged_release="${tmp}/work/release-svn/9.9.9"
 staged_release_count="$(find "$staged_release" -maxdepth 1 -type f | wc -l | tr -d ' ')"
 assert_eq "3" "$staged_release_count"
-assert_exists "${tmp}/work/announce-email.txt"
-assert_exists "${tmp}/work/announce-email.eml"
 
-notes_file="${tmp}/work/github-release-notes.md"
-assert_exists "$notes_file"
-assert_file_contains "$notes_file" "https://github.example.test/apache/doris-operator/issues/512"
-assert_file_contains "$notes_file" "docker pull apache/doris:operator-9.9.9"
-assert_file_contains "$notes_file" "https://hub.example.test/r/apache/doris/tags?name=operator-9.9.9"
-assert_file_contains "$notes_file" "https://dist.example.test/release/doris/doris-operator/9.9.9/apache-doris-operator-9.9.9-src.tar.gz"
-assert_file_contains "$FAKE_GH_LOG" "release create 9.9.9 --repo apache-test/doris-operator --verify-tag"
-assert_exists "$FAKE_GH_RELEASE"
-
-# A repeated run of a finished release must not repackage, re-upload, or
-# rewrite the GitHub release.
+# A repeated run of a finished source release must not repackage or upload again.
 : > "$FAKE_SVN_LOG"
 : > "$FAKE_GPG_LOG"
-: > "$FAKE_GH_LOG"
-rm -f "${tmp}/work/announce-email.txt" "${tmp}/work/announce-email.eml"
 release_listing="${tmp}/release-listing"
 printf '%s\n' \
   'apache-doris-operator-9.9.9-src.tar.gz' \
@@ -218,34 +219,66 @@ printf '%s\n' \
   'apache-doris-operator-9.9.9-src.tar.gz.sha512' > "$release_listing"
 export FAKE_SVN_LS_FILE="$release_listing"
 export FAKE_EXISTING_URL="https://dist.example.test/release/doris/doris-operator/9.9.9"
-if ! printf 'y\ny\ny\n' | PATH="$test_path" "${tool_copy}/04-release-complete.sh" > "${tmp}/rerun-output" 2>&1; then
+if ! printf 'y\ny\n' | PATH="$test_path" "${tool_copy}/04-publish-source.sh" > "${tmp}/rerun-output" 2>&1; then
   cat "${tmp}/rerun-output" >&2
-  fail "repeated formal release run was not idempotent"
+  fail "repeated source release run was not idempotent"
 fi
 assert_file_contains "${tmp}/rerun-output" "release files already published"
-assert_file_contains "${tmp}/rerun-output" "is already published: https://github.example.test/apache/doris-operator/releases/tag/9.9.9"
 assert_file_not_contains "$FAKE_SVN_LOG" "checkout"
 assert_file_not_contains "$FAKE_SVN_LOG" "commit"
-assert_file_not_contains "$FAKE_GH_LOG" "release create"
-assert_file_not_contains "$FAKE_GH_LOG" "release edit"
-[[ ! -s "$FAKE_GPG_LOG" ]] || fail "repeated formal release run signed the artifacts again"
+[[ ! -s "$FAKE_GPG_LOG" ]] || fail "repeated source release run signed the artifacts again"
+
+# The page needs every file of step 06, intact and signed.
+assert_no_page "06-package-binaries.sh"
+package_binaries
+printf 'changed\n' >> "${binaries}/doris-9.9.9.tgz"
+assert_no_page "does not match its checksum"
+package_binaries
+rm "${binaries}/dorisctl-9.9.9-linux-amd64.tar.gz.asc"
+assert_no_page "has no valid signature"
+package_binaries
+assert_no_page "stopped before creating" n
+FAKE_GH_ERROR='error connecting to api.github.com' assert_no_page "error connecting to api.github.com"
+
+: > "$FAKE_GH_LOG"
+if ! printf 'y\n' | PATH="$test_path" "$complete" 9.9.9 --push > "${tmp}/page-output" 2>&1; then
+  cat "${tmp}/page-output" >&2
+  fail "publishing the release page failed"
+fi
+notes_file="${tmp}/work/github-release-notes.md"
+assert_file_contains "$notes_file" "https://github.example.test/apache/doris-operator/issues/512"
+assert_file_contains "$notes_file" "docker pull apache/doris:operator-9.9.9"
+assert_file_contains "$notes_file" "https://hub.example.test/r/apache/doris/tags?name=operator-9.9.9"
+assert_file_contains "$notes_file" "https://dist.example.test/release/doris/doris-operator/9.9.9/apache-doris-operator-9.9.9-src.tar.gz"
+assert_file_contains "$notes_file" "helm repo add doris https://doris.example.test/charts"
+created="$(grep -F "release create 9.9.9 --repo apache-test/doris-operator --verify-tag" "$FAKE_GH_LOG")"
+for name in doris-9.9.9.tgz dorisctl-9.9.9-linux-amd64.tar.gz; do
+  for suffix in '' .asc .sha512; do
+    [[ " $created " == *" ${binaries}/${name}${suffix} "* ]] || fail "did not attach ${name}${suffix}"
+  done
+done
+[[ "$created" != *index.yaml* ]] || fail "attached the index, which belongs on the website"
 assert_exists "${tmp}/work/announce-email.txt"
 assert_exists "${tmp}/work/announce-email.eml"
 
-: > "$FAKE_SVN_LOG"
+# A published page stays as it is, and a draft is not a published page.
 : > "$FAKE_GH_LOG"
-if ! printf 'y\n' | PATH="$test_path" "${tool_copy}/04-release-complete.sh" --github-only > "${tmp}/github-only-output" 2>&1; then
-  cat "${tmp}/github-only-output" >&2
-  fail "github-only mode failed"
+if ! printf 'y\n' | PATH="$test_path" "$complete" 9.9.9 --push > "${tmp}/page-rerun" 2>&1; then
+  cat "${tmp}/page-rerun" >&2
+  fail "repeated release page run was not idempotent"
 fi
-assert_file_contains "${tmp}/github-only-output" "github-only mode"
-assert_file_contains "$FAKE_GH_LOG" "release view 9.9.9"
-[[ ! -s "$FAKE_SVN_LOG" ]] || fail "github-only mode invoked svn"
+assert_file_contains "${tmp}/page-rerun" "is already published: https://github.example.test/apache/doris-operator/releases/tag/9.9.9"
+printf 'true\n' > "$FAKE_GH_RELEASE"
+if printf 'y\n' | PATH="$test_path" "$complete" 9.9.9 --push > "${tmp}/page-draft" 2>&1; then
+  fail "took a draft for the published release page"
+fi
+assert_file_contains "${tmp}/page-draft" "is a draft"
+if grep -E 'release (create|edit|delete|upload)' "$FAKE_GH_LOG"; then fail "changed an existing release page"; fi
 
 : > "$FAKE_SVN_LOG"
 printf '%s\n' 'apache-doris-operator-9.9.9-src.tar.gz' > "$release_listing"
-if printf 'y\ny\ny\n' | PATH="$test_path" "${tool_copy}/04-release-complete.sh" > "${tmp}/partial-output" 2>&1; then
-  fail "formal release workflow accepted an incomplete release directory"
+if printf 'y\ny\n' | PATH="$test_path" "${tool_copy}/04-publish-source.sh" > "${tmp}/partial-output" 2>&1; then
+  fail "formal source release accepted an incomplete release directory"
 fi
 assert_file_contains "${tmp}/partial-output" "incomplete release directory"
 assert_file_not_contains "$FAKE_SVN_LOG" "checkout"

@@ -19,10 +19,9 @@ under the License.
 
 # Preflight checks for non-root Doris on Kubernetes
 
-Run the preflight command from the Operator source or release you intend to install. It runs before the Doris cluster exists and uses the local Kubernetes configuration.
+[Install `dorisctl`](dorisctl_usage.md#install) from the Operator release you intend to install. Preflight runs before the Doris cluster exists and uses the local Kubernetes configuration.
 
 ```bash
-go install ./cmd/dorisctl
 dorisctl preflight -f cluster.yaml --operator-namespace doris-operator --interactive
 dorisctl preflight -f cluster.yaml --operator-namespace doris-operator --probe
 ```
@@ -191,8 +190,9 @@ for pending results as well as blockers.
 
 ## Existing clusters
 
-Run Preflight before you upgrade the Operator. Build `dorisctl` from the release
-that you will install, and check the current resource of each cluster:
+Run Preflight before you upgrade the Operator. Use the
+[`dorisctl`](dorisctl_usage.md#install) of the release that you will install, and
+check the current resource of each cluster:
 
 ```bash
 kubectl -n doris get doriscluster <name> -o yaml > cluster.yaml
@@ -221,8 +221,9 @@ When switching an existing BE to `systemInitMode: NodePrepared` or the historica
 
 ## Standalone CLI archives
 
-Run `make release-cli VERSION=<version>` from the candidate Git checkout.
-It builds Linux and macOS archives for amd64 and arm64 and writes SHA-512
-checksums under `bin/release-cli`. Each archive includes `dorisctl`,
-`LICENSE`, and `NOTICE`. Verify the checksum, then run `dorisctl --version`
-to compare the CLI version and Git commit with the candidate you are testing.
+Each release has these archives attached. To test a candidate, run
+`make release-cli VERSION=<version>` from its Git checkout. It builds Linux and
+macOS archives for amd64 and arm64 and writes SHA-512 checksums under
+`bin/release-cli`. Each archive includes `dorisctl`, `LICENSE`, and `NOTICE`.
+Verify the checksum, then run `dorisctl --version` to compare the CLI version and
+Git commit with the candidate you are testing.

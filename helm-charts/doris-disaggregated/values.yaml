@@ -20,8 +20,8 @@ clusterName: "test-cluster"
 # config the labels for select.
 Labels: {}
 
-# specify the initial user and password for management cluster. if config, operator will create it, and use it to add or remove fe or be node from cluster.
-# notice `admin` and `root` not supported to create password by operator.
+# The account that the Operator and the nodes use to add and remove nodes. The Operator does not
+# create it. Create it in Doris first and grant it NODE_PRIV, or use root. `admin` is not supported.
 adminUser: {}
 # name: doris
 # password: 123456
@@ -122,21 +122,25 @@ feSpec:
       cpu: 4
       memory: 8Gi
 
-  # config the service resource, default is clusterIP mode. NodePort example as follows:
+  # config the service resource, default is clusterIP mode.
   service: {}
-  # type: NodePort
-  # portMaps:
-  # - nodePort: 19030
-  #   targetPort: 9030
-  # - nodePort: 19010
-  #   targetPort: 9010
-  # - nodePort: 19020
-  #   targetPort: 9020
-  # - nodePort: 18030
-  #   targetPort: 8030
+  # NodePort example. The ports must be in the NodePort range of the Kubernetes cluster,
+  # which is 30000-32767 by default:
+  # service:
+  #   type: NodePort
+  #   portMaps:
+  #   - nodePort: 31001
+  #     targetPort: 8030
+  #   - nodePort: 31002
+  #     targetPort: 9020
+  #   - nodePort: 31003
+  #     targetPort: 9030
+  #   - nodePort: 31004
+  #     targetPort: 9010
 
-  # use LoadBalancer
-  # type: LoadBalancer
+  # LoadBalancer example:
+  # service:
+  #   type: LoadBalancer
 
   persistentVolumes:
   - persistentVolumeClaimSpec:
