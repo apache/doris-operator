@@ -43,7 +43,9 @@ jobs:
   pr-gate:
     name: PR Gate
     runs-on: ubuntu-24.04
-    timeout-minutes: 7
+    # Without the Go caches, for example after a change of go.sum, a run takes
+    # about two minutes longer. A run that reaches the limit saves no caches.
+    timeout-minutes: 10
     steps:
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
@@ -120,7 +122,7 @@ jobs:
       - name: Run Go tests and vet
         env:
           KUBEBUILDER_ASSETS: ${{ runner.temp }}/envtest
-        run: go test -mod=readonly -count=1 -vet=all -timeout=3m ./...
+        run: go test -mod=readonly -count=1 -vet=all -timeout=5m ./...
 
       - name: Build executables
         run: go build -mod=readonly -o "$RUNNER_TEMP/bin/" ./cmd/...
