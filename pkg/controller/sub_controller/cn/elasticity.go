@@ -418,7 +418,7 @@ func advance(ctx context.Context, p *scaling.Pool, db *mysql.DB, lists [][]*mysq
 		if err := automaticDrop(db); err != nil {
 			return err
 		}
-		ready, err := p.Drained(ctx, last)
+		ready, err := p.Drained(ctx, last, time.Time{})
 		if err != nil || !ready {
 			return err
 		}

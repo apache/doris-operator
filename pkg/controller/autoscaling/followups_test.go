@@ -164,14 +164,14 @@ func TestReturningWorkNeedsLongQuietWindow(t *testing.T) {
 		Pods: map[string]*core.Pod{"c-cn-1": {ObjectMeta: metav1.ObjectMeta{Name: "c-cn-1"}, Status: core.PodStatus{PodIP: host,
 			ContainerStatuses: []core.ContainerStatus{{Name: "cn", State: core.ContainerState{Running: &core.ContainerStateRunning{}}}}}}},
 		Status: &api.PoolStatus{Key: "cn", Action: &api.Action{From: 2, To: 1, Ordinal: 1, Endpoint: "c-cn-1:9050"}}}
-	beat := 0
+	beat, limit := 0, time.Duration(0)
 	check := func(after time.Duration) (bool, error) {
 		t.Helper()
 		beat++
 		p.now = start.Add(after)
 		be := &mysql.Backend{HttpPort: port, BrpcPort: port, LastHeartbeat: ptr.To(fmt.Sprintf("2026-12-20 00:00:%02d", beat)),
 			Status: fmt.Sprintf(`{"currentFragmentNum":%d,"isLoadDisabled":true,"isQueryDisabled":true}`, fragments.Load())}
-		return p.Drained(context.Background(), be)
+		return p.Drained(context.Background(), be, start.Add(limit))
 	}
 	if ok, err := check(0); ok || err != nil {
 		t.Fatal("first idle sample", ok, err)
@@ -223,6 +223,28 @@ func TestReturningWorkNeedsLongQuietWindow(t *testing.T) {
 	loads.Add(5)
 	if ok, err := check(15 * time.Minute); ok || err != nil || p.Status.Action.LoadRequests == nil || *p.Status.Action.LoadRequests != 6 {
 		t.Fatalf("first idle check: %v %v %+v", ok, err, p.Status.Action)
+	}
+	// FE keeps sending the node of a compute group fragments that read no
+	// tablets. They delay the step, but only up to its limit.
+	p.Group, limit = &dd.ComputeGroup{}, 25*time.Minute
+	p.Status.Action = &api.Action{From: 2, To: 1, Ordinal: 1, Endpoint: "c-cn-1:9050"}
+	for after := 20 * time.Minute; after < limit; after += 10 * time.Second {
+		fragments.Store(int64(after/(10*time.Second)) % 3)
+		if fragments.Load() == 0 {
+			fragments.Store(1)
+		}
+		ok, err := check(after)
+		if w, wait := waiting(err); ok || !wait || w.reason != "WaitingForDrain" || p.Status.Action.TrafficAt != nil {
+			t.Fatalf("fragments at %s: %v %v %+v", after, ok, err, p.Status.Action)
+		}
+	}
+	if ok, err := check(limit); !ok || err != nil {
+		t.Fatalf("fragments still delay the step after its limit: %v %v", ok, err)
+	}
+	// They do not hide a load that comes past FE.
+	loads.Add(1)
+	if ok, err := check(limit + 5*time.Second); ok || !errors.As(err, &b) || b.reason != "DirectTrafficSuspected" {
+		t.Fatalf("a load next to fragments: %v %v", ok, err)
 	}
 }
 

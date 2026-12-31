@@ -411,6 +411,26 @@ func TestPoolComesBack(t *testing.T) {
 	}
 }
 
+// An account that must not read the configuration of FE stops the pool before anything
+// changes, and the pool goes on as soon as the account may.
+func TestMissingAdminPrivilege(t *testing.T) {
+	w := newWorld(t, "a")
+	w.edit(func(cluster client.Object) {
+		cluster.(*ddcv1.DorisDisaggregatedCluster).Spec.ComputeGroups[0].Elasticity = nil
+	})
+	w.steps(minute)
+	w.doris.nodeOnly = true
+	w.demand(5)
+	w.edit(func(cluster client.Object) {
+		cluster.(*ddcv1.DorisDisaggregatedCluster).Spec.ComputeGroups[0].Elasticity = policy("a")
+	})
+	w.steps(5 * minute)
+	w.expect(3)
+	w.expectState("Blocked", "SafetyCheckFailed", "ADMIN")
+	w.doris.nodeOnly = false
+	w.until("the pool grows", func() bool { return w.nodes() > 3 })
+}
+
 // Somebody has deleted the StatefulSet. The Operator creates it again with the number of
 // nodes that it had, and goes on to scale it. It adds a backend that Doris has just removed
 // again only with enableDecommission, because an administrator can also remove one.

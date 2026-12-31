@@ -29,7 +29,19 @@ Read these sections first if they concern you:
    If this reports a conflict,
    [see the README of the chart](../../helm-charts/doris-operator/README.md#update-the-crds).
 
-3. Update the Operator:
+3. Stop the Operator that runs now, and go on when its Pod is gone. Doris runs on without it.
+   If a GitOps tool manages the Operator, suspend the tool first.
+
+   ```shell
+   kubectl -n doris scale deployment/doris-operator --replicas=0
+   kubectl -n doris wait --for=delete pod -l control-plane=doris-operator --timeout=120s
+   ```
+
+   Operator 26.0.1 usually has no permission to delete Pods, so it can have left the
+   replacement of a compute node unfinished. If it still ran in the next step, it would get this
+   permission and restart that node.
+
+4. Update the Operator. This also starts it again:
 
    - With YAML, apply the whole manifest and do not only change the image. A new release
      can need other permissions. The manifest removes volumes that you have added to the
@@ -53,7 +65,7 @@ Read these sections first if they concern you:
      helm -n <namespace> upgrade <release name> doris/doris-operator --version "${DORIS_OPERATOR_VERSION}"
      ```
 
-4. Check the result. The new Operator takes over after about 30 seconds.
+5. Check the result. The new Operator takes over after about 30 seconds.
 
    ```shell
    kubectl -n doris rollout status deployment/doris-operator
@@ -177,6 +189,10 @@ Compare the StatefulSets of each cluster with its resource:
 - If a PVC has the status `Terminating`, it was deleted while its Pod runs, and the
   data on it are lost when this Pod stops. The Operator does not update this component
   until you have [replaced the volume](persistent_volume.md#replace-the-volume-of-a-pod).
+- If a resource has both spellings of a [compute group](scale_up_down.md#spelling-of-a-compute-group-id),
+  such as `cg-1` and `cg_1`, change this only after the upgrade. With 26.0.1, the running
+  nodes would leave Doris. After the upgrade, the `Reconciled` condition names the group that
+  the running StatefulSet belongs to. Remove the other one.
 
 ### Nodes that were added by hand
 

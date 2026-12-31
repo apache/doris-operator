@@ -41,9 +41,9 @@ The equivalent environment variable is `START_DISAGGREGATED_OPERATOR`. The stand
 manifests set it to `"true"`. A source deployment with `make deploy` leaves it unset,
 so only the integrated cluster controller runs unless you enable it.
 
-[Update the CRDs](#update-the-crds) before you run `helm upgrade`.
-[Upgrade the Operator](https://github.com/apache/doris-operator/blob/master/doc/operation/operator_upgrade_control.md) describes what an
-upgrade changes in your clusters.
+Before you run `helm upgrade`, [update the CRDs](#update-the-crds) and stop the Operator that runs now.
+[Upgrade the Operator](https://github.com/apache/doris-operator/blob/master/doc/operation/operator_upgrade_control.md) lists all steps
+and describes what an upgrade changes in your clusters.
 `helm rollback` alone is not enough to
 [return to Operator 26.0.1](https://github.com/apache/doris-operator/blob/master/doc/operation/operator_rollback.md).
 

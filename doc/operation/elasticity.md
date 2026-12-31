@@ -242,14 +242,20 @@ Confirm spare capacity, failure domains and query completion independently.
 The Operator checks registration, advancing heartbeats, fragments, load
 channels, Stream Load and WAL. It cannot follow a complete client request
 across distributed query stages or prove that an external router drained.
-Keep scale-in off if these conditions cannot be verified. If work comes
-back to a retiring backend after it was idle, FE no longer schedules that
-backend, so a client may be writing to it directly. This includes a Stream
-Load that starts and ends between two checks: the Operator compares the
-backend's `streaming_load_requests_total`. The pool then reports
-`DirectTrafficSuspected` and continues only after five minutes without any
-work. Stop such clients. Detection is only a safety net: it sees work
+Keep scale-in off if these conditions cannot be verified. FE sends no loads
+to a retiring backend, and no queries to a retiring CN. If such work comes
+back after the backend was idle, a client may be sending it directly. This
+includes a Stream Load that starts and ends between two checks: the Operator
+compares the backend's `streaming_load_requests_total`. The pool then reports
+`DirectTrafficSuspected` and continues only after five minutes without such
+work. Stop these clients. Detection is only a safety net: it sees work
 that arrives while the Operator watches the drain.
+
+In a compute group, FE goes on sending query fragments that read no tablets
+to a retiring backend, for example those of `INSERT INTO ... VALUES`. The
+Operator waits up to five minutes for running fragments. It then removes the
+backend from Doris, so that it gets no new ones. The BE finishes the others
+when it stops, by default within two minutes. Queries that take longer fail.
 
 A decommission that someone submits by hand cannot be cancelled on a
 compute group: Doris in shared-storage mode rejects `CANCEL DECOMMISSION`.

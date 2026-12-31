@@ -81,7 +81,7 @@ Nothing happens to the Pods yet, because no Operator runs.
 | `elasticity` or `autoScalingPolicy` | Set `replicas` of the CNs or the compute group to the number that `kubectl get statefulsets -A` shows now. 26.0.1 would stop the other Pods at once. |
 | `systemInitMode: NodePrepared` | Replace it with `skipDefaultSystemInit: true`. |
 | `${DORIS_HOME}` in the `mountPath` of a shared PVC | Write `$DORIS_HOME`. |
-| Another [port of the meta service](network.md#change-the-port-of-the-meta-service), set after the upgrade | Write the former `brpc_listen_port` to `doris_cloud.conf` again. |
+| Another [port of the meta service](network.md#change-the-port-of-the-meta-service), set after the upgrade | If the Service `<name>-ms` has a port with the name `former-brpc-port`, write its number to `brpc_listen_port` in `doris_cloud.conf`. Otherwise keep the port. |
 | Several ConfigMaps with `fe.conf`, `be.conf` or `apache_hdfs_broker.conf` for one component | Remove [those that Doris does not read](persistent_volume.md#several-copies-of-a-configuration-file). |
 | A line in these files, or in `doris_cloud.conf`, that [refers to itself](persistent_volume.md#lines-that-the-operator-cannot-read), together with other ports or directories than the default ones | Write the line without the reference. |
 

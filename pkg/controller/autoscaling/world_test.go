@@ -123,6 +123,7 @@ type doris struct {
 	lose       int  // this many get lost on their way to FE
 	feDown     bool // the second FE does not run
 	unbalanced bool // the balancer does not run
+	nodeOnly   bool // the account has only the NODE privilege
 	newTablets int  // per minute
 }
 
@@ -170,6 +171,8 @@ func (d *doris) answer(statement string) (rows []map[string]string, err error) {
 				"SystemDecommissioned": strconv.FormatBool(gone), "TabletNum": strconv.Itoa(b.tablets), "Tag": tag, "NodeRole": role,
 				"Status": fmt.Sprintf(`{"isQueryDisabled":%t,"isLoadDisabled":%t,"currentFragmentNum":0,"isActive":false}`, b.idle, b.idle)})
 		}
+	case d.nodeOnly && strings.HasPrefix(query, "admin "):
+		return nil, errors.New("errCode = 2, detailMessage = Access denied; you need (at least one of) the (ADMIN) privilege(s) for this operation")
 	case strings.HasPrefix(query, "admin show frontend config"):
 		for name, value := range map[string]string{"cloud_rebalance_number_threshold": "2", "cloud_rebalance_percent_threshold": "0.05",
 			"drop_backend_after_decommission": "true", "cloud_cluster_check_interval_second": "10"} {
