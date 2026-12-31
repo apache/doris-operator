@@ -66,6 +66,10 @@ type templateRecord struct {
 	Paused string `json:"paused,omitempty"`
 }
 
+// GracefulRuntimeVolume is the volume in which the Operator notes that the BE of a
+// compute group shuts down.
+const GracefulRuntimeVolume = "doris-graceful-runtime"
+
 // portsPath is the path of the ports of the component container in Kept.
 const portsPath = "spec.containers.ports"
 
@@ -251,6 +255,7 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 		foundPod[grace], kept["spec."+grace] = value, value
 	}
 	acceptMissingPort(asked, found, record, kept)
+	acceptEarlierRelease(asked, found, record, kept)
 	have = corev1.PodTemplateSpec{}
 	convertJSON(found, &have)
 	return kept, equality.Semantic.DeepEqual(want, have) && len(RemovedPodLabels(desired, live)) == 0
@@ -314,6 +319,71 @@ func acceptMissingPort(asked, found map[string]any, record *templateRecord, kept
 			container["ports"], kept[path] = component["ports"], component["ports"]
 		}
 	}
+}
+
+// acceptEarlierRelease accepts what releases before 26.0.0 wrote differently for
+// the same cluster. The running Pods work without it:
+//   - the variables that this Operator adds for the lookup of the hostname and for
+//     the address mode, and the volume for the shutdown of a compute group,
+//   - the 360 seconds that a component has at least to start, which were 300,
+//   - the lookup of the hostname in the readiness probe.
+func acceptEarlierRelease(asked, found map[string]any, record *templateRecord, kept map[string]any) {
+	askedPod, foundPod := asked["spec"].(map[string]any), found["spec"].(map[string]any)
+	containers, _ := askedPod["containers"].([]any)
+	if len(containers) == 0 {
+		return
+	}
+	next := containers[0].(map[string]any)
+	live := listEntry(foundPod, "containers", next["name"].(string))
+	if live == nil {
+		return
+	}
+	const container = "spec.containers."
+	variables := map[string]any{DNS_READY_TIMEOUT: DEFAULT_DNS_READY_TIMEOUT, DNS_READY_INTERVAL: DEFAULT_DNS_READY_INTERVAL, HOST_TYPE: START_MODEL_FQDN}
+	acceptMissing := func(next, live map[string]any, path, list string) {
+		wanted, _ := next[list].([]any)
+		for i, entry := range wanted {
+			entry := entry.(map[string]any)
+			name := entry["name"].(string)
+			// The user can set the same variables.
+			if value, ok := variables[name]; name != GracefulRuntimeVolume && (!ok || value != entry["value"]) {
+				continue
+			}
+			current, _ := live[list].([]any)
+			if i > len(current) || i < len(current) && reflect.DeepEqual(current[i], wanted[i]) || !record.accepts(path+list+"."+name, wanted[i]) {
+				continue
+			}
+			live[list], kept[path+list+"."+name] = slices.Insert(slices.Clone(current), i, wanted[i]), wanted[i]
+		}
+	}
+	acceptMissing(askedPod, foundPod, "spec.", "volumes")
+	acceptMissing(next, live, container, "volumeMounts")
+	acceptMissing(next, live, container, "env")
+
+	acceptProbe := func(name string, update func(*corev1.Probe)) {
+		var probe *corev1.Probe
+		convertJSON(live[name], &probe)
+		if probe == nil || reflect.DeepEqual(live[name], next[name]) || !record.accepts(container+name, next[name]) {
+			return
+		}
+		update(probe)
+		var updated map[string]any
+		convertJSON(probe, &updated)
+		if reflect.DeepEqual(updated, next[name]) {
+			live[name], kept[container+name] = next[name], next[name]
+		}
+	}
+	acceptProbe("startupProbe", func(probe *corev1.Probe) {
+		// The probe runs every 5 seconds.
+		if probe.FailureThreshold >= 300/5 {
+			probe.FailureThreshold = max(probe.FailureThreshold, 360/5)
+		}
+	})
+	acceptProbe("readinessProbe", func(probe *corev1.Probe) {
+		if get := probe.HTTPGet; get != nil {
+			probe.ProbeHandler = buildFQDNReadinessExecProbe("", nil, get.Port.IntVal, get.Path).ProbeHandler
+		}
+	})
 }
 
 // listEntry returns the entry with a name from a list of a container, or nil.

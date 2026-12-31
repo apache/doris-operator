@@ -34,7 +34,7 @@ const (
 	basic_auth_path  = "/etc/basic_auth"
 	auth_volume_name = "basic-auth"
 
-	gracefulRuntimeVolumeName = "doris-graceful-runtime"
+	gracefulRuntimeVolumeName = resource.GracefulRuntimeVolume
 	gracefulRuntimeMountPath  = "/var/run/doris-operator"
 )
 

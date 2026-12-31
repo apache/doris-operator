@@ -18,6 +18,7 @@
 package resource
 
 import (
+	"cmp"
 	"encoding/json"
 	"slices"
 	"strings"
@@ -167,6 +168,10 @@ func normalizeContainers(containers []corev1.Container) {
 				c.Ports[j].Protocol = corev1.ProtocolTCP
 			}
 		}
+		// The order of the mounts has no effect. Releases before 26.0.0 used another one.
+		slices.SortFunc(c.VolumeMounts, func(a, b corev1.VolumeMount) int {
+			return cmp.Or(strings.Compare(a.Name, b.Name), strings.Compare(a.MountPath, b.MountPath))
+		})
 		for j := range c.Env {
 			if c.Env[j].ValueFrom != nil {
 				if ref := c.Env[j].ValueFrom.FieldRef; ref != nil && ref.APIVersion == "" {

@@ -3,6 +3,12 @@
 The CRDs, the permissions and the image of the Operator belong together. Upgrade all of them
 to the same release. Doris runs on in the meantime.
 
+Read these sections first if they concern you:
+
+- [Upgrade from 25.8.0](#upgrade-from-2580)
+- [Compute nodes of Doris 4.0 that crash after a restart](#compute-nodes-of-doris-40-that-crash-after-a-restart),
+  for storage-compute decoupled clusters from a chart up to 25.8.0
+
 1. [Compare the clusters with their resources](#compare-the-clusters-before-the-upgrade), and
    save which Pods run now:
 
@@ -65,6 +71,66 @@ to the same release. Doris runs on in the meantime.
    soon as it is correct.
 
 You can also [return to Operator 26.0.1](operator_rollback.md).
+
+## Upgrade from 25.8.0
+
+Upgrade directly to the new release, as described above. The Pods of your clusters stay, and
+get [a few new settings](#what-stays-until-the-next-change) with the next change of the cluster.
+
+Do not restart the Operator before the upgrade. The chart and the manifest of 25.8.0 use the
+image tag `operator-latest`, which has been Operator 26.0.1 since August 2026. A restart
+therefore starts 26.0.1, which replaces every Pod of your clusters once. If this has happened
+already, you can still upgrade in the same way.
+
+## Compute nodes of Doris 4.0 that crash after a restart
+
+This concerns storage-compute decoupled clusters that run Doris 4.0 and were installed with a
+`doris-disaggregated` chart up to 25.8.0. These charts set `storage_root_path` and
+`file_cache_path` to the same directory. BE creates the directory `wal` in it at its first
+start. At the next start, Doris 4.0 mistakes `wal` for a part of the file cache and exits, so
+the Pod ends in `CrashLoopBackOff`. The upgrade of the Operator restarts no compute node, but
+every later restart has this effect, even if you only delete the Pod.
+
+The following command shows the two settings:
+
+```shell
+kubectl -n <namespace> get configmap be-configmap -o yaml | grep -E 'storage_root_path|file_cache_path'
+```
+
+If both name `/opt/apache-doris/be/file_cache`, use one of these ways before a compute node
+restarts. They also repair compute nodes that already crash.
+
+- Upgrade Doris to 4.1, which ignores the directory. Set the new images in the values of the
+  cluster chart.
+- To stay on Doris 4.0, separate the two directories:
+
+  1. Upgrade the Operator. Then upgrade the cluster chart to the same release with your values,
+     which keep the image tags. This sets `storage_root_path` to `/opt/apache-doris/be/storage`
+     and restarts no Pod.
+  2. Wait until every compute node has the new file, which can take two minutes:
+
+     ```shell
+     kubectl -n <namespace> exec <pod> -c compute -- grep storage_root_path /etc/doris/be.conf
+     ```
+
+  3. Look for files in `wal` on every compute node. They belong to group commit loads that Doris
+     has not finished. If there are any, upgrade to Doris 4.1 instead.
+
+     ```shell
+     kubectl -n <namespace> exec <pod> -c compute -- find /opt/apache-doris/be/file_cache/wal -type f
+     ```
+
+  4. Remove the directory and restart the compute node. Go on with the next one when
+     `SHOW BACKENDS` shows this one alive again and its Pod has been ready for 30 seconds.
+
+     ```shell
+     kubectl -n <namespace> exec <pod> -c compute -- rm -rf /opt/apache-doris/be/file_cache/wal
+     kubectl -n <namespace> delete pod <pod>
+     ```
+
+  On a compute node that already crashes, `exec` works only in the few seconds while its container
+  runs, and Kubernetes waits up to five minutes before it starts the container again. Delete the
+  Pod after step 1, so that it starts at once, and repeat each command until it succeeds.
 
 ## What an upgrade of the Operator changes
 
@@ -167,6 +233,10 @@ once and brings in everything that was kept until then.
 - Earlier releases computed another
   [grace period for BE, CN and compute groups](delete_cluster.md#check-be-settings-before-upgrading-the-operator).
   This difference alone does not replace Pods.
+- Operator 25.8.0 wrote a few settings differently that this Operator chooses itself:
+  the readiness probe of FE, BE and CN, the time that a component has at least to start, some
+  environment variables, and a volume for the shutdown of compute groups. The Pods work
+  without these changes.
 - If earlier releases [could not read the configuration file](persistent_volume.md#lines-that-the-operator-cannot-read),
   the Pods of FE, BE and CN do not declare the Arrow Flight port. They work without
   this declaration, and the Services get the port at once.

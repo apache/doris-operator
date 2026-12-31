@@ -19,17 +19,27 @@ helm search repo doris/ --versions
 CHART_VERSION=27.0.0  # or a later version from the list
 ```
 
+If a cluster was installed with a chart up to 25.8.0 and runs Doris 4.0, first see
+[Compute nodes of Doris 4.0 that crash after a restart](../../doc/operation/operator_upgrade_control.md#compute-nodes-of-doris-40-that-crash-after-a-restart).
+
 ### Install the doris storage-compute decoupled cluster
+The commands install Doris 4.1.6. Without the image tags, the chart installs Doris 3.0.5. This
+default stays, so that an upgrade of the chart does not change the version of a running cluster.
+
 #### Use default config
 - fdb deployed on kubernetes
     ```Bash
-    helm install doris-disaggregated doris/doris-disaggregated --version "$CHART_VERSION" --set  msSpec.fdb.namespace={namespace} --set msSpec.fdb.fdbClusterName={fdbClusterName}
+    helm install doris-disaggregated doris/doris-disaggregated --version "$CHART_VERSION" \
+      --set msSpec.image.tag=ms-4.1.6 --set feSpec.image.tag=fe-4.1.6 --set computeSpec.image.tag=be-4.1.6 \
+      --set msSpec.fdb.namespace={namespace} --set msSpec.fdb.fdbClusterName={fdbClusterName}
     ```
     please use the real namespace replace the {namespace} as the foundationdb deployed namespace, if you use the [fdb-kubernetes-operator](https://github.com/FoundationDB/fdb-kubernetes-operator) or [doris-foundationdb](../doris-foundationdb/README.md) deploy foundationdb.
     {fdbClusterName} is the `FoundationDBCluster` resource's name. 
 - fdb deployed on machine
     ```Bash
-    helm install doris-disaggregated doris/doris-disaggregated --version "$CHART_VERSION" --set msSpec.fdb.address={address}
+    helm install doris-disaggregated doris/doris-disaggregated --version "$CHART_VERSION" \
+      --set msSpec.image.tag=ms-4.1.6 --set feSpec.image.tag=fe-4.1.6 --set computeSpec.image.tag=be-4.1.6 \
+      --set msSpec.fdb.address={address}
     ```
   {address} is the address of fdb accessed, it is content of [fdb.cluster file](https://apple.github.io/foundationdb/administration.html#cluster-files).
 
@@ -40,7 +50,7 @@ CHART_VERSION=27.0.0  # or a later version from the list
     ```
 
 2. helm install doris storage-compute decoupled cluster
-    when you want to specify resources or different deployment type, please custom the [`values.yaml`](./values.yaml) and use next command for deploying.
+    when you want to specify resources or different deployment type, please custom the [`values.yaml`](./values.yaml) and use next command for deploying. Set `image.tag` of `msSpec`, `feSpec` and `computeSpec` there as well.
     ```Bash
     helm install doris-disaggregated -f values.yaml ./doris-disaggregated
     ```
