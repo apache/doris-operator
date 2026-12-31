@@ -7,8 +7,8 @@ running Doris cluster.
 ## Install
 
 Each [release](https://github.com/apache/doris-operator/releases) from 27.0.0 on has
-`dorisctl` for Linux and macOS. Use the version of your Operator, or of the Operator
-that you are going to install.
+`dorisctl` for Linux and for macOS 13 or later. Use the version of your Operator, or of
+the Operator that you are going to install.
 
 ```sh
 VERSION=27.0.0
