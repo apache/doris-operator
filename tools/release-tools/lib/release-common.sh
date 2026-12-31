@@ -295,6 +295,11 @@ svn_version_dir_state() {
   printf 'complete\n'
 }
 
+# The state of the formal source release, see svn_version_dir_state.
+source_release_state() {
+  svn_version_dir_state "$RELEASE_SVN_DIR" "$PKG_BASE".tar.gz{,.asc,.sha512}
+}
+
 stage_and_commit_version_dir() {
   local svn_base="$1" svn_dir="$2" stage_name="$3" commit_message="$4"
   shift 4

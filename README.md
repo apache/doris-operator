@@ -53,7 +53,7 @@ curl -fsSL "${BASE_URL}/config/operator/operator.yaml" \
 kubectl -n doris rollout status deployment/doris-operator --timeout=180s
 ```
 
-**3. Create the sample cluster** in your current namespace. The sample keeps the FE metadata, the BE data and the log files on persistent volumes, which we recommend in test and production environments alike. The Kubernetes cluster needs a default StorageClass. The other samples up to 26.0.1 have no volumes, so a replaced Pod loses its data.
+**3. Create the sample cluster** in your current namespace. The samples are for new clusters. The sample of another release has the same cluster name, so applying it can change the Doris version of a cluster that you created before. The sample keeps the FE metadata, the BE data and the log files on persistent volumes, which we recommend in test and production environments alike. The Kubernetes cluster needs a default StorageClass. The other samples up to 26.0.1 have no volumes, so a replaced Pod loses its data.
 
 ```sh
 kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample-storageclass.yaml"

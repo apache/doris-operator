@@ -33,13 +33,11 @@ for text in \
   './01-check-env.sh' \
   './02-package-sign-upload.sh' \
   './03-vote-mail.sh' \
-  './04-release-complete.sh' \
+  './04-publish-source.sh' \
   './05-publish-images.sh' \
-  './06-package-charts.sh' \
-  '--mail-only' \
-  '--github-only' \
+  './06-package-binaries.sh' \
+  './07-release-complete.sh' \
   '--verify-tag' \
-  'The whole run is idempotent' \
   'apache/doris:operator-' \
   'Never move `operator-latest`' \
   'Subject:' \

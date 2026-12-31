@@ -179,9 +179,53 @@ func main() {
     fmt.Println("*"+tes)
 }
 ```
-Set `initial_root_password` on the first FE to the result. Protect access
-to the configuration file because the hash is sensitive. Nodes and the
-Operator need the original login password that matches the hash.
+Put the result into the `fe.conf` of the new cluster. Your file replaces the one of the
+image, so it also needs `enable_fqdn_mode = true`. The Operator rejects a new cluster
+without it. This example has the hash of `123456`:
+
+```shell
+cat > fe.conf <<'EOF'
+enable_fqdn_mode = true
+initial_root_password = *6BB4837EB74329105EE4568DDA7DC67ED2CA2AD9
+EOF
+kubectl -n <namespace> create configmap fe-configmap --from-file=fe.conf
+```
+
+Reference the ConfigMap in the cluster resource, and supply the matching login as the
+[next section](#supply-the-first-login) shows. For a `DorisCluster`:
+
+```yaml
+spec:
+  authSecret: doris-root-login
+  feSpec:
+    limits:
+      memory: 8Gi
+    configMapInfo:
+      configMapName: fe-configmap
+      resolveKey: fe.conf
+```
+
+For a `DorisDisaggregatedCluster`:
+
+```yaml
+spec:
+  authSecret: doris-root-login
+  feSpec:
+    limits:
+      memory: 8Gi
+    configMaps:
+    - name: fe-configmap
+      mountPath: /etc/doris
+```
+
+**Keep the memory limit.** With it, the Operator adds the
+[Java options](fe_heap.md) that your `fe.conf` leaves out. Without it, FE stops with
+`JAVA_OPTS_FOR_JDK_17 is not set in fe.conf`. Copy this option from the `fe.conf` of the
+image in that case.
+
+The setting works only while the first FE creates the database. It does not change the
+password of an existing cluster. Protect access to the ConfigMap because the hash is
+sensitive. Nodes and the Operator need the original password that matches the hash.
 
 ### Supply the first login
 
@@ -198,6 +242,14 @@ spec:
 For the `doris` Helm chart, use `dorisCluster.authSecretName` in values.
 For CSI, bind both mounts as described above. Verify the FE accepts the
 login and the expected nodes appear in `SHOW FRONTENDS;` and `SHOW BACKENDS;`.
+
+**Set a password for `admin` too.** Doris creates this account with all permissions and
+without a password, also when you give `root` an initial password. Anyone who can reach the
+FE can use it.
+
+```sql
+SET PASSWORD FOR 'admin' = PASSWORD('<generated-password>');
+```
 
 ## Switch to a dedicated management account
 
@@ -237,6 +289,23 @@ login and the expected nodes appear in `SHOW FRONTENDS;` and `SHOW BACKENDS;`.
    credentials. If you see `ManagementLoginFailed` or MySQL 1045, restore
    the last verified reference and check the username, password and grants.
    Keep credentials still mounted by initializers or other components.
+
+5. **Set passwords for `root` and `admin`** if they have none. Doris creates both accounts
+   without a password, unless the cluster started with an initial root password. That one
+   does not apply to `admin`.
+
+   Before you change the password of the previous login, make sure that every FE, BE, CN and
+   Broker Pod mounts the new Secret. A Pod with the previous login does not become ready
+   again after a restart.
+
+   ```shell
+   kubectl -n <namespace> get pods -o custom-columns='NAME:.metadata.name,SECRETS:.spec.volumes[*].secret.secretName'
+   ```
+
+   ```sql
+   SET PASSWORD FOR 'root' = PASSWORD('<generated-password>');
+   SET PASSWORD FOR 'admin' = PASSWORD('<generated-password>');
+   ```
 
 See [CREATE USER](https://doris.apache.org/docs/dev/sql-manual/sql-statements/account-management/CREATE-USER/)
 and [GRANT](https://doris.apache.org/docs/dev/sql-manual/sql-statements/account-management/GRANT-TO/).

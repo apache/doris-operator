@@ -24,6 +24,7 @@ usage() {
   cat <<USAGE
 Usage: $0 TAG [--push]
 Preview the two multi-platform builds by default. --push requires confirmation.
+An image that is already published stays as it is.
 USAGE
 }
 if [[ "${1:-}" == --help ]]; then usage; exit 0; fi
@@ -50,8 +51,20 @@ for file in Dockerfile Dockerfile_doris_debug; do
   [[ -f "$stage/$file" ]] || die "missing $file in tag $TAG"
 done
 
+# Only a clear "not found" allows a push.
+image_published() {
+  local output
+  if output="$(docker buildx imagetools inspect "$1" 2>&1)"; then return 0; fi
+  [[ "$output" == *"not found"* ]] || die "cannot check whether $1 exists: $output"
+  return 1
+}
+
 build_image() {
   local file="$1" image="$2"
+  if [[ "$push" == 1 ]] && image_published "$image"; then
+    ok "$image is already published, left unchanged"
+    return 0
+  fi
   local args=(buildx build --build-arg "VERSION=$VERSION" --build-arg "COMMIT=$TAG_COMMIT"
     --label "org.opencontainers.image.version=$VERSION" --label "org.opencontainers.image.revision=$TAG_COMMIT"
     --platform "linux/amd64,linux/arm64" --file "$file" --tag "$image" --push .)

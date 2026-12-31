@@ -3,20 +3,20 @@
 
 ## Prepare
 1. install doris operator
-    Deploy the doris operator in your kubernetes cluster. deploy doris operator have two methods: [directly yaml](https://github.com/apache/doris-operator); [doris operator helm chart](https://artifacthub.io/packages/helm/doris/doris-operator).
+    Deploy the doris operator in your kubernetes cluster. deploy doris operator have two methods: [directly yaml](https://github.com/apache/doris-operator); [doris operator helm chart](../doris-operator/README.md).
 2. install foundationDB
-    Doris storage-compute decoupled cluster use the FoundationDB as meta storage component, please prepare a foundationdb cluster before deploy doris storage-compute decoupled cluster. please refer the [foundationdb official doc site](https://apple.github.io/foundationdb/administration.html#starting-and-stopping) to deploy on machine, or you can use the [fdb-kubernetes-operator](https://github.com/FoundationDB/fdb-kubernetes-operator) to deploy on kubernetes. doris operator provide a sample [helm chart](https://artifacthub.io/packages/helm/doris/doris-foundationdb) that integrate the official fdb-kubernetes-operator chart to deploy foundationdb on kubernetes. 
+    Doris storage-compute decoupled cluster use the FoundationDB as meta storage component, please prepare a foundationdb cluster before deploy doris storage-compute decoupled cluster. please refer the [foundationdb official doc site](https://apple.github.io/foundationdb/administration.html#starting-and-stopping) to deploy on machine, or you can use the [fdb-kubernetes-operator](https://github.com/FoundationDB/fdb-kubernetes-operator) to deploy on kubernetes. doris operator provide a sample [helm chart](../doris-foundationdb/README.md) that integrate the official fdb-kubernetes-operator chart to deploy foundationdb on kubernetes.
 
 ## Install
 The chart needs Kubernetes 1.23 or later and Helm 3.11.3 or later.
-Use the Helm repository URL and chart version from the Apache Doris release
-instructions. Set `DORIS_HELM_REPO` to the directory serving `index.yaml` and
-`CHART_VERSION` to the published version.
+The Helm repository of Apache Doris has the charts from 27.0.0 on. Charts up to 25.8.0 came
+from another repository. If you have added that one as `doris`, `--force-update` replaces it.
 
 ```bash
-helm repo add doris "$DORIS_HELM_REPO"
+helm repo add doris https://doris.apache.org/charts --force-update
 helm repo update doris
 helm search repo doris/ --versions
+CHART_VERSION=27.0.0  # or a later version from the list
 ```
 
 ### Install the doris storage-compute decoupled cluster
@@ -25,7 +25,7 @@ helm search repo doris/ --versions
     ```Bash
     helm install doris-disaggregated doris/doris-disaggregated --version "$CHART_VERSION" --set  msSpec.fdb.namespace={namespace} --set msSpec.fdb.fdbClusterName={fdbClusterName}
     ```
-    please use the real namespace replace the {namespace} as the foundationdb deployed namespace, if you use the [fdb-kubernetes-operator](https://github.com/FoundationDB/fdb-kubernetes-operator) or [doris-foundationdb](https://artifacthub.io/packages/helm/doris/doris-foundationdb) deploy foundationdb.
+    please use the real namespace replace the {namespace} as the foundationdb deployed namespace, if you use the [fdb-kubernetes-operator](https://github.com/FoundationDB/fdb-kubernetes-operator) or [doris-foundationdb](../doris-foundationdb/README.md) deploy foundationdb.
     {fdbClusterName} is the `FoundationDBCluster` resource's name. 
 - fdb deployed on machine
     ```Bash

@@ -29,7 +29,7 @@ mkdir -p "${tmp}/repo" "${tmp}/fake-bin"
 cat > "${tool_copy}/release.env" <<EOF
 ROOT="${tool_copy}"
 REPO_DIR="${tmp}/repo"
-VERSION="9.9.9"
+VERSION="\${DORIS_RELEASE_TAG:-9.9.9}"
 TAG="\${VERSION}"
 GIT_REMOTE="test-remote"
 PKG_BASE="apache-doris-operator-\${VERSION}-src"
@@ -52,6 +52,8 @@ VERIFY_GUIDE_URL="https://doris.example.test/release-verify"
 DOWNLOAD_PAGE_URL="https://github.example.test/apache/doris-operator/releases/tag/\${TAG}"
 DOCKER_IMAGE="apache/doris:operator-\${VERSION}"
 DOCKER_IMAGE_URL="https://hub.example.test/r/apache/doris/tags?name=operator-\${VERSION}"
+HELM_REPO_URL="https://doris.example.test/charts"
+BINARY_DIR="${tmp}/binaries"
 VOTE_TO="dev@example.test"
 ANNOUNCE_TO="announce@example.test"
 WORK_DIR="${tmp}/work"
@@ -88,7 +90,11 @@ assert_file_contains "${tmp}/vote-output" "Subject: [VOTE] Release Apache Doris 
 assert_file_contains "${tmp}/vote-output" "No email was sent."
 
 : > "$COMMAND_LOG"
-PATH="${tmp}/fake-bin:${PATH}" "${tool_copy}/04-release-complete.sh" --mail-only > "${tmp}/announce-output"
+for tool in svn gh git; do
+  printf '#!/usr/bin/env bash\nprintf "%s %%s\\n" "$*" >> "$COMMAND_LOG"\n' "$tool" > "${tmp}/fake-bin/${tool}"
+  chmod +x "${tmp}/fake-bin/${tool}"
+done
+PATH="${tmp}/fake-bin:${PATH}" "${tool_copy}/07-release-complete.sh" 9.9.9 > "${tmp}/announce-output" 2>&1
 announce_body="${tmp}/work/announce-email.txt"
 announce_eml="${tmp}/work/announce-email.eml"
 assert_exists "$announce_body"
@@ -100,17 +106,15 @@ assert_file_contains "${tmp}/announce-output" "Subject: [ANNOUNCE] Apache Doris 
 assert_file_contains "$announce_body" "automates the deployment and management"
 assert_file_contains "$announce_body" "https://dist.example.test/release/doris/doris-operator/9.9.9/apache-doris-operator-9.9.9-src.tar.gz"
 assert_file_contains "$announce_body" "Thank you to everyone"
-assert_file_contains "${tmp}/announce-output" "mail-only mode: skipping tag, package, signing, SVN, and GitHub operations"
-assert_not_exists "${tmp}/work/github-release-notes.md"
-[[ ! -s "$COMMAND_LOG" ]] || fail "--mail-only invoked an external release command"
+assert_exists "${tmp}/work/github-release-notes.md"
+assert_file_contains "${tmp}/announce-output" "preview only"
+[[ ! -s "$COMMAND_LOG" ]] || fail "the preview invoked an external release command"
 
-if PATH="${tmp}/fake-bin:${PATH}" "${tool_copy}/04-release-complete.sh" --unknown >/dev/null 2>&1; then
-  fail "04-release-complete.sh accepted an unknown argument"
-fi
-
-if PATH="${tmp}/fake-bin:${PATH}" "${tool_copy}/04-release-complete.sh" \
-  --mail-only --github-only >/dev/null 2>&1; then
-  fail "04-release-complete.sh accepted --mail-only together with --github-only"
-fi
+for args in '' '9.9.9 --mail-only' '9.9.9 --github-only' '9.9.9 --unknown' '9.9.9-rc1'; do
+  # shellcheck disable=SC2086
+  if PATH="${tmp}/fake-bin:${PATH}" "${tool_copy}/07-release-complete.sh" $args >/dev/null 2>&1; then
+    fail "07-release-complete.sh accepted invalid arguments: ${args}"
+  fi
+done
 
 pass

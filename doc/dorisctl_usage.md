@@ -4,19 +4,30 @@ Use `dorisctl preflight` to check a Kubernetes manifest before deployment.
 Use `dorisctl get node` to inspect a frontend (FE) or backend (BE) in a
 running Doris cluster.
 
-## Build and install
+## Install
 
-From the repository root, build the CLI and add it to your current shell's
-search path.
+Each [release](https://github.com/apache/doris-operator/releases) from 27.0.0 on has
+`dorisctl` for Linux and macOS. Use the version of your Operator, or of the Operator
+that you are going to install.
 
 ```sh
-go build -o bin/dorisctl ./cmd/dorisctl
-export PATH="$PWD/bin:$PATH"
+VERSION=27.0.0
+PLATFORM=linux-amd64  # or linux-arm64, darwin-amd64, darwin-arm64
+ARCHIVE="dorisctl-${VERSION}-${PLATFORM}"
+BASE_URL="https://github.com/apache/doris-operator/releases/download/${VERSION}"
+curl -fL -O "${BASE_URL}/${ARCHIVE}.tar.gz" -O "${BASE_URL}/${ARCHIVE}.tar.gz.sha512"
+sha512sum --check "${ARCHIVE}.tar.gz.sha512"  # on older macOS: shasum -a 512 --check
+tar -xzf "${ARCHIVE}.tar.gz"
+export PATH="$PWD/${ARCHIVE}:$PATH"
 dorisctl --version
 ```
 
-Alternatively, `make build` builds `bin/dorisctl` together with the Operator
-and `doris-debug`. Run `dorisctl <command> --help` to list the flags for a command.
+The release also has a signature of each archive. The
+[release verification guide](https://doris.apache.org/community/release-and-verify/release-verify)
+describes how to check it.
+
+To build `dorisctl` from source, run `go build -o bin/dorisctl ./cmd/dorisctl` in the root of
+the repository. Run `dorisctl <command> --help` to list the flags for a command.
 
 ## Preflight
 

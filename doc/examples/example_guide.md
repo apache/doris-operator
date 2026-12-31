@@ -1,10 +1,15 @@
 # Example manifests
 
 [Choose a deployment mode](../operation/multi_deployment.md) and start with
-one example. Several manifests use the same cluster name. Applying them in
-sequence can change an existing cluster. Review image tags, namespaces,
-credentials, storage and placeholders before running
-[`dorisctl preflight`](../dorisctl_usage.md#preflight).
+one example. The examples are for new clusters. Several manifests use the same
+cluster name, and it stays the same from release to release. Applying another
+one changes the existing cluster, including its Doris version. Doris does not
+support every version change, for example not directly from 2.1 to 4.1. To
+upgrade Doris, [change the images](../operation/upgrade_order.md) in the manifest
+of your cluster.
+
+Review image tags, namespaces, credentials, storage and placeholders before
+running [`dorisctl preflight`](../dorisctl_usage.md#preflight).
 
 ## DorisCluster
 
