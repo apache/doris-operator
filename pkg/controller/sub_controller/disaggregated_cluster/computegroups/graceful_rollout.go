@@ -307,8 +307,8 @@ func (dcgs *DisaggregatedComputeGroupsController) detectGracefulAction(
 		}
 	}
 
-	// Recover an already-applied OnDelete update.
-	if est.Status.UpdateRevision != "" && est.Status.UpdateRevision != est.Status.CurrentRevision {
+	// Recover an already-applied OnDelete update, unless somebody halted it by hand.
+	if est.Status.UpdateRevision != "" && est.Status.UpdateRevision != est.Status.CurrentRevision && !resource.RolloutPaused(est) {
 		recoverAction := &dv1.GracefulAction{
 			Type:           dv1.GracefulActionRollingUpdate,
 			Phase:          dv1.GracefulPhaseTriggerDrain,
@@ -617,6 +617,15 @@ func (dcgs *DisaggregatedComputeGroupsController) handleDeletePod(
 	if ga.Type == dv1.GracefulActionRollingUpdate && ga.InitialPodUID != "" && string(pod.UID) != ga.InitialPodUID {
 		klog.Infof("handleDeletePod: pod %s uid=%s has already replaced uid=%s", ga.CurrentPod, string(pod.UID), ga.InitialPodUID)
 		return dcgs.afterPodDeleted(ga, cluster, cg, cgStatus, est)
+	}
+	if ga.Type == dv1.GracefulActionRollingUpdate && ga.TargetRevision != "" && podRevision(pod) == ga.TargetRevision && !ga.SentinelWritten &&
+		isContainerRunning(pod, beMainContainerName) && getContainerID(pod, beMainContainerName) == ga.InitialContainerID {
+		// Operator 26.0.1 could neither stop the BE nor delete the pod. The template
+		// has changed back since, so the pod stays.
+		klog.Infof("handleDeletePod: pod %s uid=%s already has revision %s", ga.CurrentPod, string(pod.UID), ga.TargetRevision)
+		ga.InitialPodUID = ""
+		ga.Phase = dv1.GracefulPhaseWaitPodReady
+		return nil
 	}
 
 	// Delete the pod.

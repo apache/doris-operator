@@ -180,8 +180,14 @@ func checkMembers(p *scaling.Pool, snap *decommissionSnapshot, retire bool) erro
 	return nil
 }
 
+// fragmentLimit is how long the query fragments of a node may delay its removal
+// after Doris has moved its tablets away.
+const fragmentLimit = 5 * time.Minute
+
 func (dcgs *DisaggregatedComputeGroupsController) Inspect(ctx context.Context, p *scaling.Pool) error {
-	var task decommissionAction
+	// Ask every FE, as each step does. A missing privilege then stops the pool
+	// before anything changes.
+	task := decommissionAction{Source: "Auto"}
 	db, snap, err := dcgs.live(p).observe(ctx, p, &task)
 	if err != nil {
 		return err
@@ -324,7 +330,7 @@ func (dcgs *DisaggregatedComputeGroupsController) Advance(ctx context.Context, p
 		return scaling.Wait("WaitingForPods", fmt.Errorf("no backend can take over the work: %w", err))
 	}
 	if node.Status == ms.Decommissioned && t.CompletedAt != nil && be != nil {
-		ready, err := p.Drained(ctx, be)
+		ready, err := p.Drained(ctx, be, t.CompletedAt.Add(fragmentLimit))
 		if err != nil || !ready {
 			p.Status.Reason = "WaitingForDrain"
 			return err

@@ -211,6 +211,14 @@ func CheckDrainSignals(ctx context.Context, pod *core.Pod, be *mysql.Backend) er
 	return err
 }
 
+// fragmentsLeft is the number of query fragments that are the only work of a
+// backend.
+type fragmentsLeft int64
+
+func (n fragmentsLeft) Error() string {
+	return fmt.Sprintf("waiting for %d query fragments to finish", int64(n))
+}
+
 // checkDrain returns the Stream Load request total of an idle backend.
 func checkDrain(ctx context.Context, pod *core.Pod, be *mysql.Backend, idle bool) (int64, error) {
 	s, err := ReadStatus(be)
@@ -220,20 +228,23 @@ func checkDrain(ctx context.Context, pod *core.Pod, be *mysql.Backend, idle bool
 	if *s.Fragments < 0 {
 		return 0, errors.New("invalid query fragment count")
 	}
-	if idle && *s.Fragments != 0 {
-		return 0, Wait("WaitingForDrain", fmt.Errorf("waiting for %d query fragments to finish", *s.Fragments))
-	}
 	values, err := counters(ctx, pod.Status.PodIP, be.HttpPort, "/metrics", idle, "streaming_load_current_processing", "load_channel_count", loadRequests)
 	if err != nil {
 		return 0, err
 	}
 	// BRPC serves HTML to Go clients unless console mode is explicit.
-	for _, key := range []string{"fragment_executing_count", "wal_total_count"} {
-		if _, err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/"+key+"?console=1", idle, key); err != nil {
-			return 0, err
-		}
+	if _, err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/wal_total_count?console=1", idle, "wal_total_count"); err != nil {
+		return 0, err
 	}
-	return int64(values[loadRequests]), nil
+	fragments, err := counters(ctx, pod.Status.PodIP, be.BrpcPort, "/vars/fragment_executing_count?console=1", false, "fragment_executing_count")
+	if err != nil {
+		return 0, err
+	}
+	loads := int64(values[loadRequests])
+	if n := max(*s.Fragments, int64(fragments["fragment_executing_count"])); idle && n != 0 {
+		return loads, Wait("WaitingForDrain", fragmentsLeft(n))
+	}
+	return loads, nil
 }
 
 // running reports whether the main container of a Pod runs now.
@@ -248,14 +259,22 @@ func running(pod *core.Pod, key string) bool {
 // point, so the work may come from a client that writes to it directly.
 const directQuiet = 5 * time.Minute
 
-// Drained reports whether the backend that leaves has no work left.
-func (p *Pool) Drained(ctx context.Context, be *mysql.Backend) (bool, error) {
+// Drained reports whether the backend that leaves has no work left. FE sends no
+// loads to a node of a compute group that it decommissions, but still sends it
+// query fragments that read no tablets, such as those of INSERT INTO ... VALUES.
+// They hold up the step only until the given time. The BE waits for the rest when
+// it stops.
+func (p *Pool) Drained(ctx context.Context, be *mysql.Backend, fragmentsUntil time.Time) (bool, error) {
 	a := p.Status.Action
 	pod := p.Pod(a.Ordinal)
 	if pod == nil || !running(pod, p.Status.Key) {
 		return true, nil // It is down, and no new work comes to it.
 	}
 	loads, err := checkDrain(ctx, pod, be, true)
+	var fragments error
+	if p.Group != nil && errors.As(err, new(fragmentsLeft)) {
+		fragments, err = err, nil
+	}
 	if err == nil && a.IdleSince != nil && a.LoadRequests != nil && loads != *a.LoadRequests {
 		err = Wait("WaitingForDrain", fmt.Errorf("the Stream Load request total changed from %d to %d between two idle checks", *a.LoadRequests, loads))
 	}
@@ -281,19 +300,19 @@ func (p *Pool) Drained(ctx context.Context, be *mysql.Backend) (bool, error) {
 		if a.TrafficAt != nil {
 			return false, p.directTraffic("idle again")
 		}
-		return false, nil
+		return false, fragments
 	}
 	quiet := 2 * Poll
 	if a.TrafficAt != nil {
 		quiet = directQuiet
 	}
-	if heartbeat > a.Heartbeat && p.now.Sub(a.IdleSince.Time) >= quiet {
+	if heartbeat > a.Heartbeat && p.now.Sub(a.IdleSince.Time) >= quiet && (fragments == nil || !p.now.Before(fragmentsUntil)) {
 		return true, nil
 	}
 	if a.TrafficAt != nil {
 		return false, p.directTraffic("idle again")
 	}
-	return false, nil
+	return false, fragments
 }
 
 // directTraffic blocks the drain after work came back to the retiring backend.
@@ -304,6 +323,6 @@ func (p *Pool) directTraffic(now string) error {
 		resume = "at " + a.IdleSince.Add(directQuiet).UTC().Format(time.RFC3339) + " if it stays idle"
 	}
 	return Blocked("DirectTrafficSuspected", fmt.Errorf("work came back to retiring backend %d (%s) at %s after it had been idle (now: %s). "+
-		"FE no longer schedules this backend, so a client may be sending work to it directly; stop such clients. The drain continues %s",
+		"FE no longer sends loads to this backend, so a client may be sending them to it directly; stop such clients. The drain continues %s",
 		a.Ordinal, a.Endpoint, a.TrafficAt.UTC().Format(time.RFC3339), now, resume))
 }

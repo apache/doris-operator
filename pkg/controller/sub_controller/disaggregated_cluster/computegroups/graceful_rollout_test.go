@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/rest"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
@@ -211,11 +212,32 @@ func TestDrainDeadlineFollowsTheConfiguration(t *testing.T) {
 }
 
 func TestHaltedComputeGroupKeepsItsStrategy(t *testing.T) {
-	_, _, _, _, desired, halted := newGracefulScaleDownTestObjects(t)
-	halted.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.OnDeleteStatefulSetStrategyType}
+	dcgs, _, _, cgStatus, desired, halted := newGracefulScaleDownTestObjects(t)
+	desired.Spec.Replicas = halted.Spec.Replicas
+	action := func(st *appv1.StatefulSet) dv1.GracefulActionType {
+		if ga := dcgs.detectGracefulAction(st, halted, cgStatus); ga != nil {
+			return ga.Type
+		}
+		return ""
+	}
 	halted.Status = appv1.StatefulSetStatus{Replicas: 2, UpdatedReplicas: 1, UpdateRevision: "new", CurrentRevision: "old"}
-	if !gracefulStatefulSetControlEqual(desired, halted) {
-		t.Error("restoring the strategy would resume the halted rollout")
+	for _, strategy := range []appv1.StatefulSetUpdateStrategy{{Type: appv1.OnDeleteStatefulSetStrategyType},
+		{Type: appv1.RollingUpdateStatefulSetStrategyType, RollingUpdate: &appv1.RollingUpdateStatefulSetStrategy{Partition: ptr.To(int32(1))}}} {
+		halted.Spec.UpdateStrategy = strategy
+		if got := action(desired); got != "" || !gracefulStatefulSetControlEqual(desired, halted) {
+			t.Errorf("the halted rollout goes on: %q, %+v", got, strategy)
+		}
+	}
+	// It goes on as soon as somebody releases it, and the next image ends it.
+	halted.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.RollingUpdateStatefulSetStrategyType}
+	if got := action(desired); got != dv1.GracefulActionRollingUpdate {
+		t.Errorf("the released rollout does not go on: %q", got)
+	}
+	halted.Spec.UpdateStrategy = appv1.StatefulSetUpdateStrategy{Type: appv1.OnDeleteStatefulSetStrategyType}
+	next := desired.DeepCopy()
+	next.Spec.Template.Spec.Containers = []corev1.Container{{Name: beMainContainerName, Image: "doris:next"}}
+	if got := action(next); got != dv1.GracefulActionRollingUpdate {
+		t.Errorf("the next image does not replace the pods: %q", got)
 	}
 	halted.Status.UpdatedReplicas = 2
 	if gracefulStatefulSetControlEqual(desired, halted) {
@@ -242,6 +264,7 @@ func TestRollingUpdateTellsPodsApart(t *testing.T) {
 		{"template changed since", dv1.GracefulPhaseWaitPodReady, old, updated, "v1", dv1.GracefulPhaseTriggerDrain, false},
 		{"template changed since, waiting for FE", dv1.GracefulPhaseWaitBEAlive, old, updated, "v1", dv1.GracefulPhaseTriggerDrain, false},
 		{"template changed back", dv1.GracefulPhaseTriggerDrain, "", updated, "v2", dv1.GracefulPhaseWaitPodReady, false},
+		{"template changed back, 26.0.1 could not delete the pod", dv1.GracefulPhaseDeletePod, old, old, "v2", dv1.GracefulPhaseWaitPodReady, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dcgs, cluster, cg, cgStatus, desired, existing := newGracefulScaleDownTestObjects(t)

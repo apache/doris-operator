@@ -280,9 +280,10 @@ Operator 26.0.1 gave FE the new address and did not restart the meta service, an
 cluster stopped working. If this has happened to a cluster, upgrade the Operator, then
 delete the Pods of the meta service, and after them those of the compute nodes.
 
-If you [return to Operator 26.0.1](operator_rollback.md), change the port back to 5000 in the
-step that changes the cluster resources. 26.0.1 removes the port that FE and the compute nodes
-use, and the cluster would stop working in the same way.
+If you [return to Operator 26.0.1](operator_rollback.md) while the Service has the port
+`former-brpc-port`, change the port back to this one, here 5000, in the step that changes the
+cluster resources. 26.0.1 removes the port that FE and the compute nodes use, and the cluster
+would stop working in the same way.
 
 ## Doris data exchange
 

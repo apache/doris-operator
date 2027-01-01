@@ -752,6 +752,8 @@ A cluster uses the PVCs of an earlier one with the same name in the same namespa
 - **Size.** A larger size in the definition also enlarges the existing PVCs. This needs no annotation.
 - **Image.** An image with another user can meet files that this user cannot use. See [PVCs from an earlier cluster or a scale-in](../non-root-runtime.md#pvcs-from-an-earlier-cluster-or-a-scale-in).
 
+When all Pods are ready, FE can need up to two more minutes until it reaches the backends at their new addresses.
+
 ### Replace the volume of a Pod
 
 To give a Pod a new, empty volume, for example after a disk failure, delete the PVC and then the Pod. Check in Doris first that other replicas hold the data. For an FE, check that another FE is the master.
