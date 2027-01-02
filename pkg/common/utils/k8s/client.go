@@ -62,6 +62,9 @@ func ApplyService(ctx context.Context, k8sclient client.Client, recorder record.
 	if err != nil && apierrors.IsNotFound(err) {
 		//avoid client version not match k8s version will result resourceVersion is not "" and response "resourceVersion should not set"  failed.
 		svc.ResourceVersion = ""
+		// The comparison also records the hash by which a later one tells a manual
+		// change from a change of the cluster.
+		equal(svc, &esvc)
 		if err = CreateClientObject(ctx, k8sclient, svc); err == nil || apierrors.IsAlreadyExists(err) {
 			return nil
 		}

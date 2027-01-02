@@ -138,6 +138,43 @@ func TestApplyServiceFollowsTheClusterWithoutEvent(t *testing.T) {
 	}
 }
 
+// A Service has the hash from the start. Otherwise the first manual change after the
+// cluster was created looks like one of the cluster, and is reverted without a word.
+func TestApplyServiceReportsTheFirstManualChange(t *testing.T) {
+	for _, key := range []string{v1.ComponentResourceHash, dv1.DisaggregatedSpecHashValueAnnotation} {
+		t.Run(key, func(t *testing.T) {
+			ctx, c, recorder := context.Background(), fake.NewClientBuilder().Build(), record.NewFakeRecorder(10)
+			apply := func() *corev1.Service {
+				t.Helper()
+				service := liveService()
+				if err := k8s.ApplyService(ctx, c, recorder, &v1.DorisCluster{}, service, func(n, o *corev1.Service) bool {
+					return resource.ServiceDeepEqualWithAnnoKey(n, o, key)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(service), service); err != nil {
+					t.Fatal(err)
+				}
+				return service
+			}
+			created := apply()
+			if len(recorder.Events) != 0 {
+				t.Fatalf("event about a new Service: %s", <-recorder.Events)
+			}
+			created.Spec.Ports[0].Port = 19030
+			if err := c.Update(ctx, created); err != nil {
+				t.Fatal(err)
+			}
+			if got := apply(); got.Spec.Ports[0].Port != 9030 || len(recorder.Events) != 1 {
+				t.Fatalf("port %d, %d events about the manual change", got.Spec.Ports[0].Port, len(recorder.Events))
+			}
+			if event := <-recorder.Events; !strings.Contains(event, "ServiceReverted") || !strings.Contains(event, " fe: ports.") {
+				t.Errorf("event about the manual change: %s", event)
+			}
+		})
+	}
+}
+
 func TestServiceDefaultsAndAllocatedPortsAreEqual(t *testing.T) {
 	desired := liveService()
 	old := desired.DeepCopy()

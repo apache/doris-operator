@@ -132,6 +132,11 @@ func TestComputeGroupServiceMigration(t *testing.T) {
 			if tc == "fixed NodePort" && !sharesNodePort(legacy, &access) {
 				t.Fatal("lost fixed NodePort")
 			}
+			for _, service := range []*corev1.Service{&got, &access} {
+				if service.Annotations[dv1.DisaggregatedSpecHashValueAnnotation] == "" {
+					t.Errorf("Service %s has no hash, so its first manual change would not be reported", service.Name)
+				}
+			}
 		})
 	}
 }
