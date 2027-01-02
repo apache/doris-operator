@@ -81,3 +81,36 @@ func TestValidateUpdateWithoutManagedFE(t *testing.T) {
 		t.Fatal("expected the FE election number check to remain active")
 	}
 }
+
+// One or two FEs without electionNumber is a common small cluster. The Operator writes an
+// annotation to every cluster, so a refused update keeps a new one from starting at all.
+func TestValidateUpdateOfFewFEsWithoutElectionNumber(t *testing.T) {
+	ctx := context.Background()
+	size := func(fe, be, voters int32) *DorisCluster {
+		cluster := &DorisCluster{Spec: DorisClusterSpec{FeSpec: &FeSpec{BaseSpec: BaseSpec{Replicas: &fe}}, BeSpec: &BeSpec{BaseSpec: BaseSpec{Replicas: &be}}}}
+		if voters != 0 {
+			cluster.Spec.FeSpec.ElectionNumber = &voters
+		}
+		return cluster
+	}
+	annotated := size(1, 1, 0)
+	annotated.Annotations = map[string]string{"doris.apache.org/fe-heap-policy": "auto"}
+	for name, tc := range map[string]struct {
+		old, next *DorisCluster
+		refused   bool
+	}{
+		"annotation of the Operator": {size(1, 1, 0), annotated, false},
+		"one more BE":                {size(2, 1, 0), size(2, 2, 0), false},
+		"from one FE to three":       {size(1, 1, 0), size(3, 1, 0), false},
+		"electionNumber is added":    {size(1, 1, 0), size(1, 1, 1), false},
+		"from one FE to two":         {size(1, 1, 0), size(2, 1, 0), true},
+		"from three FEs to one":      {size(3, 1, 0), size(1, 1, 0), true},
+		"more voters than FEs":       {size(1, 1, 1), size(1, 1, 3), true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if _, err := tc.old.ValidateUpdate(ctx, tc.old, tc.next); (err != nil) != tc.refused {
+				t.Fatalf("refused: %v, want %v", err, tc.refused)
+			}
+		})
+	}
+}

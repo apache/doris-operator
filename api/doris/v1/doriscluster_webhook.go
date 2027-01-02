@@ -95,9 +95,12 @@ func (r *DorisCluster) ValidateUpdate(ctx context.Context, oldObj, newObj runtim
 	klog.Info("validate update", "name", cluster.Name)
 	var errors []error
 	errors = append(errors, cluster.validateConfiguration()...)
-	// fe FeSpec.Replicas must greater than or equal to FeSpec.ElectionNumber
-	if fe := cluster.Spec.FeSpec; fe != nil && fe.Replicas != nil && *fe.Replicas < cluster.GetElectionNumber() {
-		errors = append(errors, fmt.Errorf("'FeSpec.Replicas' error: the number of FeSpec.Replicas should greater than or equal to FeSpec.ElectionNumber"))
+	// Without electionNumber, a cluster with one or two FEs is below the default. It works,
+	// and the creation accepts it, so later changes of anything else have to pass as well,
+	// such as the annotations that the Operator adds.
+	if fe := cluster.Spec.FeSpec; fe != nil && fe.Replicas != nil && *fe.Replicas < cluster.GetElectionNumber() && !keepsFENumbers(oldObj, cluster) {
+		errors = append(errors, fmt.Errorf("'feSpec.replicas' error: replicas = %d is less than electionNumber = %d, the number of FEs that vote (%d if it is not set). Set electionNumber in feSpec as well",
+			*fe.Replicas, cluster.GetElectionNumber(), DefaultFeElectionNumber))
 	}
 
 	if len(errors) != 0 {
@@ -108,6 +111,13 @@ func (r *DorisCluster) ValidateUpdate(ctx context.Context, oldObj, newObj runtim
 		return admission.Warnings{"Removing spec.feSpec deletes the managed FE StatefulSet and both FE Services. Verify that clients and remaining components can reach another FE."}, nil
 	}
 	return nil, nil
+}
+
+// keepsFENumbers reports whether an update leaves the number of FEs and of those that vote alone.
+func keepsFENumbers(oldObj runtime.Object, cluster *DorisCluster) bool {
+	old, ok := oldObj.(*DorisCluster)
+	return ok && old != nil && old.Spec.FeSpec != nil && old.Spec.FeSpec.Replicas != nil &&
+		*old.Spec.FeSpec.Replicas == *cluster.Spec.FeSpec.Replicas && old.GetElectionNumber() == cluster.GetElectionNumber()
 }
 
 // ValidateDelete implements webhook.Validator so a unnamedwatches will be registered for the type
