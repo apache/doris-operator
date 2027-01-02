@@ -1,0 +1,77 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The cluster with separate storage of the larger tests: three FEs that vote, and two compute groups.
+apiVersion: disaggregated.cluster.doris.com/v1
+kind: DorisDisaggregatedCluster
+metadata:
+  name: ${NAME}
+  namespace: ${NAMESPACE}
+spec:
+  metaService:
+    replicas: 1
+    image: ${DORIS_REPOSITORY}:ms-${DORIS_VERSION}
+    requests: {cpu: 100m, memory: 512Mi}
+    limits: {cpu: "1", memory: 2Gi}
+    serviceAccount: ${SERVICE_ACCOUNT}
+    nodeSelector: ${NODE_SELECTOR}
+    configMaps:
+    - name: ms-conf
+    fdb:
+      address: docker:docker@fdb-0.fdb.${NAMESPACE}.svc.cluster.local:4500
+  feSpec:
+    replicas: 3
+    electionNumber: 3
+    image: ${DORIS_REPOSITORY}:fe-${DORIS_VERSION}
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "2", memory: 3Gi}
+    serviceAccount: ${SERVICE_ACCOUNT}
+    nodeSelector: ${NODE_SELECTOR}
+    service: ${FE_SERVICE}
+    configMaps:
+    - name: fe-conf
+    persistentVolume:
+      persistentVolumeClaimSpec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}
+  computeGroups:
+  - uniqueId: cg1
+    replicas: 2
+    image: ${DORIS_REPOSITORY}:be-${DORIS_VERSION}
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "2", memory: 4Gi}
+    serviceAccount: ${SERVICE_ACCOUNT}
+    nodeSelector: ${NODE_SELECTOR}
+    configMaps:
+    - name: be-conf
+    persistentVolume:
+      persistentVolumeClaimSpec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 20Gi}}
+  - uniqueId: cg2
+    replicas: 1
+    image: ${DORIS_REPOSITORY}:be-${DORIS_VERSION}
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "2", memory: 4Gi}
+    serviceAccount: ${SERVICE_ACCOUNT}
+    nodeSelector: ${NODE_SELECTOR}
+    configMaps:
+    - name: be-conf
+    persistentVolume:
+      persistentVolumeClaimSpec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 20Gi}}

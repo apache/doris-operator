@@ -1,0 +1,49 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A small cluster with integrated storage: one FE, BACKENDS BEs, volumes for both.
+apiVersion: doris.selectdb.com/v1
+kind: DorisCluster
+metadata:
+  name: ${NAME}
+  namespace: ${NAMESPACE}
+spec:
+  feSpec:
+    replicas: 1
+    electionNumber: 1
+    image: ${DORIS_REPOSITORY}:fe-${DORIS_VERSION}
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "2", memory: 3Gi}
+    nodeSelector: ${NODE_SELECTOR}
+    persistentVolumes:
+    - name: fe-meta
+      mountPath: /opt/apache-doris/fe/doris-meta
+      persistentVolumeClaimSpec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}
+  beSpec:
+    replicas: ${BACKENDS}
+    image: ${DORIS_REPOSITORY}:be-${DORIS_VERSION}
+    requests: {cpu: 250m, memory: 1536Mi}
+    limits: {cpu: "2", memory: 4Gi}
+    nodeSelector: ${NODE_SELECTOR}
+    persistentVolumes:
+    - name: be-storage
+      mountPath: /opt/apache-doris/be/storage
+      persistentVolumeClaimSpec:
+        accessModes: [ReadWriteOnce]
+        resources: {requests: {storage: 10Gi}}

@@ -1,0 +1,74 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+# A cluster with separate storage that Argo CD installs from the chart and changes back when somebody else changes it.
+# Each compute group has a setting of its own. The Operator scales the group b.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ${NAME}
+  namespace: ${ARGO_NAMESPACE}
+spec:
+  project: default
+  destination: {server: "https://kubernetes.default.svc", namespace: "${NAMESPACE}"}
+  syncPolicy:
+    automated: {prune: true, selfHeal: true}
+    syncOptions: [ServerSideApply=true]
+  source:
+    repoURL: ${CHART_REPOSITORY}
+    chart: doris-disaggregated
+    targetRevision: ${CHART_VERSION}
+    helm:
+      valuesObject:
+        clusterName: ${NAME}
+        msSpec:
+          replicas: 1
+          image: {repository: "${DORIS_REPOSITORY}", tag: "ms-${DORIS_VERSION}"}
+          nodeSelector: ${NODE_SELECTOR}
+          resources: {requests: {cpu: 100m, memory: 512Mi}, limits: {cpu: 1, memory: 2Gi}}
+          fdb: {address: "docker:docker@fdb-0.fdb.${NAMESPACE}.svc.cluster.local:4500"}
+        feSpec:
+          replicas: 1
+          electionNumber: 1
+          image: {repository: "${DORIS_REPOSITORY}", tag: "fe-${DORIS_VERSION}"}
+          nodeSelector: ${NODE_SELECTOR}
+          resources: {requests: {cpu: 250m, memory: 1536Mi}, limits: {cpu: 2, memory: 3Gi}}
+          persistentVolumes:
+          - persistentVolumeClaimSpec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 10Gi}}}
+        computeGroupNames: [a, b]
+        computeSpec:
+          replicas: 1
+          image: {repository: "${DORIS_REPOSITORY}", tag: "be-${DORIS_VERSION}"}
+          nodeSelector: ${NODE_SELECTOR}
+          resources: {requests: {cpu: 500m, memory: 1536Mi}, limits: {cpu: 2, memory: 4Gi}}
+          persistentVolumes:
+          - persistentVolumeClaimSpec: {accessModes: [ReadWriteOnce], resources: {requests: {storage: 20Gi}}}
+        computeGroupOverrides:
+          a: {beConf: {streaming_load_max_mb: "${SETTING_A}"}}
+          b:
+            beConf: {streaming_load_max_mb: "${SETTING_B}"}
+            elasticity:
+              mode: Auto
+              minReplicas: 1
+              maxReplicas: 2
+              cooldown: 1m
+              scaleIn: {enabled: true}
+              metrics:
+              - type: ContainerResource
+                containerResource: {name: cpu, container: compute, target: {type: Utilization, averageUtilization: 65}}
+              behavior:
+                scaleUp: {stabilizationWindowSeconds: 30}
+                scaleDown: {stabilizationWindowSeconds: 60}

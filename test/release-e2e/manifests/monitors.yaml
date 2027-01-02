@@ -1,0 +1,65 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+# What Prometheus collects from the Operator and from a cluster with integrated storage. The Pod of the Operator
+# declares no port for its metrics, so it needs a Service.
+apiVersion: v1
+kind: Service
+metadata:
+  name: release-e2e-metrics
+  namespace: ${OPERATOR_NAMESPACE}
+  labels: {app: release-e2e-metrics}
+spec:
+  selector: {control-plane: doris-operator}
+  ports:
+  - {name: metrics, port: 8080}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: doris-operator
+  namespace: ${NAMESPACE}
+spec:
+  namespaceSelector: {matchNames: ["${OPERATOR_NAMESPACE}"]}
+  selector:
+    matchLabels: {app: release-e2e-metrics}
+  endpoints:
+  - {port: metrics}
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: doris
+  namespace: ${NAMESPACE}
+spec:
+  selector:
+    matchExpressions:
+    - {key: app.kubernetes.io/component, operator: In, values: [fe, be]}
+  podMetricsEndpoints:
+  - {port: http-port, path: /metrics}
+  - {port: webserver-port, path: /metrics}
+---
+# The container of a CN declares no ports, so the Service of the CNs leads to it.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: doris-cn
+  namespace: ${NAMESPACE}
+spec:
+  selector:
+    matchLabels: {app.kubernetes.io/component: cn, app.doris.service/role: access}
+  endpoints:
+  - {port: webserver-port, path: /metrics}

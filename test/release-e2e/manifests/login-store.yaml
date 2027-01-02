@@ -1,0 +1,115 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Vault with its provider for the Secrets Store CSI driver, as the store of logins on kind. It keeps everything in memory.
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: vault, namespace: "${NAMESPACE}"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: "${NAMESPACE}-server"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "system:auth-delegator"}
+subjects:
+- {kind: ServiceAccount, name: vault, namespace: "${NAMESPACE}"}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: vault, namespace: "${NAMESPACE}"}
+spec:
+  selector: {app: vault}
+  ports:
+  - {name: api, port: 8200}
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: vault, namespace: "${NAMESPACE}"}
+spec:
+  selector:
+    matchLabels: {app: vault}
+  template:
+    metadata:
+      labels: {app: vault}
+    spec:
+      serviceAccountName: vault
+      nodeSelector: ${CLIENT_NODE_SELECTOR}
+      containers:
+      - name: vault
+        image: hashicorp/vault:1.21
+        args: [server, -dev]
+        env:
+        - {name: VAULT_DEV_ROOT_TOKEN_ID, value: release-e2e-only}
+        - {name: VAULT_DEV_LISTEN_ADDRESS, value: "0.0.0.0:8200"}
+        - {name: VAULT_ADDR, value: "http://127.0.0.1:8200"}
+        - {name: VAULT_TOKEN, value: release-e2e-only}
+        - {name: SKIP_SETCAP, value: "true"}
+        ports:
+        - {containerPort: 8200}
+        readinessProbe:
+          httpGet: {path: /v1/sys/health, port: 8200}
+          periodSeconds: 2
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata: {name: provider, namespace: "${NAMESPACE}"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata: {name: "${NAMESPACE}-provider"}
+rules:
+- {apiGroups: [""], resources: [serviceaccounts/token], verbs: [create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata: {name: "${NAMESPACE}-provider"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: "${NAMESPACE}-provider"}
+subjects:
+- {kind: ServiceAccount, name: provider, namespace: "${NAMESPACE}"}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata: {name: provider, namespace: "${NAMESPACE}"}
+rules:
+- {apiGroups: [""], resources: [secrets], verbs: [get, create]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata: {name: provider, namespace: "${NAMESPACE}"}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: provider}
+subjects:
+- {kind: ServiceAccount, name: provider, namespace: "${NAMESPACE}"}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: provider, namespace: "${NAMESPACE}"}
+spec:
+  selector:
+    matchLabels: {app: provider}
+  template:
+    metadata:
+      labels: {app: provider}
+    spec:
+      serviceAccountName: provider
+      containers:
+      - name: provider
+        image: hashicorp/vault-csi-provider:1.8.0
+        args: [-endpoint=/provider/vault.sock, "-vault-addr=http://vault.${NAMESPACE}:8200"]
+        volumeMounts:
+        - {name: providers, mountPath: /provider}
+      volumes:
+      - name: providers
+        hostPath: {path: /var/run/secrets-store-csi-providers, type: DirectoryOrCreate}

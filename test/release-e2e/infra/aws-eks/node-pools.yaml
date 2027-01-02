@@ -1,0 +1,145 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# Karpenter node pools. They have no nodes until a Pod asks for one with the node selector and the toleration.
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata: {name: al2023}                 # The image as it is, without kernel settings.
+spec:
+  role: KarpenterNodeRole-${CLUSTER_NAME}
+  amiSelectorTerms: [{alias: al2023@latest}]
+  subnetSelectorTerms: [{tags: {karpenter.sh/discovery: "${CLUSTER_NAME}", kubernetes.io/role/internal-elb: "1"}}]
+  securityGroupSelectorTerms: [{id: "${CLUSTER_SG}"}]
+  blockDeviceMappings:
+  - {deviceName: /dev/xvda, ebs: {volumeType: gp3, volumeSize: 100Gi, encrypted: true, deleteOnTermination: true}}
+  tags: {doris-rt: "${TAG_VALUE}"}
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata: {name: al2023-prepared}        # An administrator has prepared the kernel settings, for permissions.mode NodePrepared.
+spec:
+  role: KarpenterNodeRole-${CLUSTER_NAME}
+  amiSelectorTerms: [{alias: al2023@latest}]
+  subnetSelectorTerms: [{tags: {karpenter.sh/discovery: "${CLUSTER_NAME}", kubernetes.io/role/internal-elb: "1"}}]
+  securityGroupSelectorTerms: [{id: "${CLUSTER_SG}"}]
+  blockDeviceMappings:
+  - {deviceName: /dev/xvda, ebs: {volumeType: gp3, volumeSize: 100Gi, encrypted: true, deleteOnTermination: true}}
+  tags: {doris-rt: "${TAG_VALUE}"}
+  # The image sets 524288 in /etc/sysctl.conf, which "sysctl --system" reads last. So use a name that sorts after
+  # 99-sysctl.conf, for the next boot, and load only this file now.
+  userData: |
+    MIME-Version: 1.0
+    Content-Type: multipart/mixed; boundary="BOUNDARY"
+
+    --BOUNDARY
+    Content-Type: text/x-shellscript; charset="us-ascii"
+
+    #!/bin/bash
+    echo 'vm.max_map_count=2000000' > /etc/sysctl.d/99-zz-doris.conf
+    sysctl -p /etc/sysctl.d/99-zz-doris.conf
+    --BOUNDARY--
+---
+apiVersion: karpenter.k8s.aws/v1
+kind: EC2NodeClass
+metadata: {name: bottlerocket}           # A read-only system with SELinux and without a shell.
+spec:
+  role: KarpenterNodeRole-${CLUSTER_NAME}
+  amiSelectorTerms: [{alias: bottlerocket@latest}]
+  subnetSelectorTerms: [{tags: {karpenter.sh/discovery: "${CLUSTER_NAME}", kubernetes.io/role/internal-elb: "1"}}]
+  securityGroupSelectorTerms: [{id: "${CLUSTER_SG}"}]
+  blockDeviceMappings:
+  - {deviceName: /dev/xvda, ebs: {volumeType: gp3, volumeSize: 4Gi, encrypted: true, deleteOnTermination: true}}
+  - {deviceName: /dev/xvdb, ebs: {volumeType: gp3, volumeSize: 100Gi, encrypted: true, deleteOnTermination: true}}
+  tags: {doris-rt: "${TAG_VALUE}"}
+  # The images for Kubernetes 1.35 and later turn on 1 GiB of zram swap, and BE does not start with swap. 0 turns it off
+  # at the next boot.
+  userData: |
+    [settings.kernel.sysctl]
+    "vm.max_map_count" = "2000000"
+    [settings.kernel.zram]
+    size = "0"
+    [settings.oci-defaults.resource-limits.max-open-files]
+    soft-limit = 65536
+    hard-limit = 1048576
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: {name: elastic}                # For autoscaling, Spot instances first.
+spec:
+  template:
+    metadata: {labels: {doris-rt/pool: elastic}}
+    spec:
+      taints: [{key: doris-rt/pool, value: elastic, effect: NoSchedule}]
+      requirements:
+      - {key: kubernetes.io/arch, operator: In, values: [amd64]}
+      - {key: karpenter.sh/capacity-type, operator: In, values: [spot, on-demand]}
+      - {key: node.kubernetes.io/instance-type, operator: In, values: [m5.xlarge, m6i.xlarge, m6a.xlarge, m7i.xlarge, m7a.xlarge, r6i.xlarge, r6a.xlarge]}
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: al2023}
+      expireAfter: 24h
+  limits: {cpu: "24"}
+  disruption: {consolidationPolicy: WhenEmptyOrUnderutilized, consolidateAfter: 1m}
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: {name: prepared}
+spec:
+  template:
+    metadata: {labels: {doris-rt/pool: prepared}}
+    spec:
+      taints: [{key: doris-rt/pool, value: prepared, effect: NoSchedule}]
+      requirements:
+      - {key: kubernetes.io/arch, operator: In, values: [amd64]}
+      - {key: karpenter.sh/capacity-type, operator: In, values: [on-demand]}
+      - {key: node.kubernetes.io/instance-type, operator: In, values: [m6i.2xlarge, m6a.2xlarge, m7i.2xlarge]}
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: al2023-prepared}
+      expireAfter: 24h
+  limits: {cpu: "24"}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 5m}
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: {name: bottlerocket}
+spec:
+  template:
+    metadata: {labels: {doris-rt/pool: bottlerocket}}
+    spec:
+      taints: [{key: doris-rt/pool, value: bottlerocket, effect: NoSchedule}]
+      requirements:
+      - {key: kubernetes.io/arch, operator: In, values: [amd64]}
+      - {key: karpenter.sh/capacity-type, operator: In, values: [on-demand]}
+      - {key: node.kubernetes.io/instance-type, operator: In, values: [m6i.2xlarge, m6a.2xlarge, m7i.2xlarge]}
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: bottlerocket}
+      expireAfter: 24h
+  limits: {cpu: "24"}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 5m}
+---
+apiVersion: karpenter.sh/v1
+kind: NodePool
+metadata: {name: arm64}                  # Graviton, for clusters on both architectures.
+spec:
+  template:
+    metadata: {labels: {doris-rt/pool: arm64}}
+    spec:
+      taints: [{key: doris-rt/pool, value: arm64, effect: NoSchedule}]
+      requirements:
+      - {key: kubernetes.io/arch, operator: In, values: [arm64]}
+      - {key: karpenter.sh/capacity-type, operator: In, values: [on-demand]}
+      - {key: node.kubernetes.io/instance-type, operator: In, values: [m7g.xlarge, m7g.2xlarge, m8g.xlarge]}
+      nodeClassRef: {group: karpenter.k8s.aws, kind: EC2NodeClass, name: al2023-prepared}
+      expireAfter: 24h
+  limits: {cpu: "16"}
+  disruption: {consolidationPolicy: WhenEmpty, consolidateAfter: 5m}
