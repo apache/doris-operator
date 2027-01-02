@@ -24,6 +24,8 @@ Spread voting FE replicas across failure domains and reserve enough capacity to 
 Prefer a non-preempting class (preemptionPolicy set to Never) when only queue order matters.
 A preempting class can evict lower-priority workloads, including other Doris components. Avoid system-reserved classes.
 
+**Volumes that cannot leave their zone need this most.** A Pod with an EBS volume, for example, can only run in the Availability Zone of the volume. When all nodes start again after a failure or a planned stop, Pods without volumes, such as CNs, the MetaService and the Operator, can fill the only node of this zone first. The Pod with the volume then stays `Pending`, and Kubernetes does not move the others away. Give FE, BE and compute groups, and the storage and log Pods of FoundationDB, a PriorityClass that may preempt and is higher than that of the other Pods. Also leave spare capacity in each zone.
+
 Priority applies to component Pods. Temporary image-identity probes and CLI preflight Pods keep the namespace's normal scheduling policy. Leave at least 10m CPU and 16Mi memory available on an eligible node for the identity probe when the image UID or GID needs discovery.
 
 The Operator dry-runs Pod admission when a nonempty class changes. If admission rejects the new class, correct or remove the field. During a disaggregated FE rollout, keep the class available until replacements are Ready. If a class disappears before a selected Pod can be recreated, restore the class or correct the field to let that ordinal rejoin.

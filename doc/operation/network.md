@@ -124,6 +124,66 @@ External ports corresponding to `EXTERNAL-IP` and `PORT` can be used outside K8s
 ```shell
 mysql -h ac48284932b044251bfac389b453118f-1412731848.us-east-1.elb.amazonaws.com -P 9030 -uroot
 ```
+
+#### Load balancers on AWS
+
+Install the [AWS Load Balancer Controller](https://docs.aws.amazon.com/eks/latest/userguide/aws-load-balancer-controller.html)
+and describe the load balancer with annotations. This example creates a Network Load
+Balancer that only clients in your own network can reach:
+
+```yaml
+spec:
+  feSpec:
+    service:
+      type: LoadBalancer
+      annotations:
+        service.beta.kubernetes.io/aws-load-balancer-type: external
+        service.beta.kubernetes.io/aws-load-balancer-nlb-target-type: ip
+        service.beta.kubernetes.io/aws-load-balancer-scheme: internal
+```
+
+In a `DorisDisaggregatedCluster`, `feSpec` and each compute group have the same field.
+
+After a restart, an FE is Ready about 30 seconds before the load balancer sends requests to
+it. Kubernetes does not know this and can stop the next FE too early. Label the namespace to
+make it wait:
+
+```sh
+kubectl label namespace "$namespace" elbv2.k8s.aws/pod-readiness-gate-inject=enabled
+```
+
+The label applies to Pods that are created later, so it takes effect with the next rolling
+restart. In a test with three FEs, reads of user tables through the load balancer failed for
+up to 39 seconds without the label. With it, none failed, and the restart of each FE took 35
+to 50 seconds longer.
+
+With and without the label, writes stop for about a minute while the master FE changes.
+Queries of `information_schema.tables`, with which dbt lists the tables, for example, fail
+during this time too, because Doris sends them to the master FE.
+
+- Set a connection timeout of 1 to 2 seconds in the clients. The load balancer has one address
+  in each Availability Zone. If the FE of a zone has just stopped, a connection to the address
+  of this zone gets no answer.
+- With the label, do not change the ports of the Service by hand. The Operator reverts the
+  change after a second. But the controller has already replaced the targets of the load
+  balancer, and the FEs are not Ready until it has checked the new ones. In a test, clients
+  inside the cluster could not connect for 30 seconds.
+- After you have removed the load balancer from the cluster resource, the Service can keep the
+  finalizer `service.k8s.aws/resources` for some minutes and show `FailedDeployModel` events
+  with `DependencyViolation`. The load balancer is already gone. The controller is waiting
+  until AWS lets it delete the security group.
+
+#### Before you open Doris to the internet
+
+- Set passwords for `root` and `admin`. In a new cluster, both are empty. See
+  [Management accounts and initial passwords](initial_password.md).
+- Allow only the addresses that need access. On AWS, list them in the annotation
+  `service.beta.kubernetes.io/load-balancer-source-ranges`, for example `203.0.113.0/24`.
+- Use a VPN or another encrypted connection. By default, Doris does not encrypt the
+  connections to the ports 9030, 8030 and 8040. When FE redirects a Stream Load to a BE, the
+  address even contains the user name and the password, and proxies can write it to their
+  logs. Send a [Stream Load](#stream-load) directly to the BE Service.
+
 ### NodePort Mode
 In a private network environment, to access internal services outside K8s, it is recommended to use the `NodePort` mode of K8s. Use the default configuration as a blueprint to configure the `NodePort` access mode in the private network as follows:
 ```yaml
