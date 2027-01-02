@@ -1,0 +1,66 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# FoundationDB with one process. It is enough for the tests of a cluster with separate storage, not for production.
+apiVersion: v1
+kind: Service
+metadata:
+  name: fdb
+  namespace: ${NAMESPACE}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: true
+  selector: {app: fdb}
+  ports:
+  - {name: fdb, port: 4500}
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: fdb
+  namespace: ${NAMESPACE}
+spec:
+  serviceName: fdb
+  replicas: 1
+  selector:
+    matchLabels: {app: fdb}
+  template:
+    metadata:
+      labels: {app: fdb}
+    spec:
+      nodeSelector: ${CLIENT_NODE_SELECTOR} # not a node that the tests take away
+      tolerations: [{key: node-role.kubernetes.io/control-plane, operator: Exists}] # CLIENT_POOL of kind
+      containers:
+      - name: fdb
+        image: ${FDB_IMAGE}
+        env:
+        - {name: FDB_NETWORKING_MODE, value: container}
+        - {name: FDB_PORT, value: "4500"}
+        - {name: FDB_CLUSTER_FILE_CONTENTS, value: "docker:docker@fdb-0.fdb.${NAMESPACE}.svc.cluster.local:4500"}
+        ports:
+        - {containerPort: 4500}
+        resources:
+          requests: {cpu: 100m, memory: 512Mi}
+          limits: {cpu: "1", memory: 2Gi}
+        volumeMounts:
+        - {name: data, mountPath: /var/fdb/data}
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: [ReadWriteOnce]
+      resources: {requests: {storage: 10Gi}}

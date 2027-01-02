@@ -1,0 +1,50 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# A volume that all nodes can mount at the same time, and a Pod that puts one file into it, as an administrator
+# publishes a JDBC driver. The log of the Pod is the checksum of the file.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: ${NAME}
+  namespace: ${NAMESPACE}
+spec:
+  storageClassName: ${STORAGE_CLASS}
+  accessModes: [ReadWriteMany]
+  resources: {requests: {storage: 1Gi}}
+---
+apiVersion: v1
+kind: Pod
+metadata:
+  name: ${NAME}-writer
+  namespace: ${NAMESPACE}
+  labels:
+    release-e2e/load: "true"
+spec:
+  restartPolicy: OnFailure
+  nodeSelector: ${CLIENT_NODE_SELECTOR}
+  containers:
+  - name: writer
+    image: ${DORIS_REPOSITORY}:fe-${DORIS_VERSION}
+    command: [bash, -ec, "cd /shared; head -c 1048576 /dev/urandom > driver.jar; chmod 644 driver.jar; sha256sum driver.jar"]
+    resources:
+      requests: {cpu: 50m, memory: 64Mi}
+    volumeMounts:
+    - {name: shared, mountPath: /shared}
+  volumes:
+  - name: shared
+    persistentVolumeClaim: {claimName: "${NAME}"}

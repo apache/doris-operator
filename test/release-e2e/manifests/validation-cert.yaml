@@ -1,0 +1,48 @@
+# Licensed to the Apache Software Foundation (ASF) under one
+# or more contributor license agreements.  See the NOTICE file
+# distributed with this work for additional information
+# regarding copyright ownership.  The ASF licenses this file
+# to you under the Apache License, Version 2.0 (the
+# "License"); you may not use this file except in compliance
+# with the License.  You may obtain a copy of the License at
+#
+#   http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing,
+# software distributed under the License is distributed on an
+# "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+# KIND, either express or implied.  See the License for the
+# specific language governing permissions and limitations
+# under the License.
+
+# The certificate of the validation webhook, signed by an authority that exists only for the test.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: selfsigned, namespace: ${NAMESPACE}}
+spec: {selfSigned: {}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: validation-ca, namespace: ${NAMESPACE}}
+spec:
+  isCA: true
+  commonName: doris-release-e2e
+  secretName: validation-ca
+  duration: 240h
+  privateKey: {algorithm: ECDSA, size: 256}
+  issuerRef: {name: selfsigned, kind: Issuer}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata: {name: validation, namespace: ${NAMESPACE}}
+spec: {ca: {secretName: validation-ca}}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata: {name: doris-validation-tls, namespace: ${NAMESPACE}}
+spec:
+  secretName: doris-validation-tls
+  dnsNames: [doris-operator-service.${NAMESPACE}.svc]
+  duration: 24h
+  privateKey: {rotationPolicy: Always}
+  issuerRef: {name: validation, kind: Issuer}

@@ -1,0 +1,5 @@
+# Local settings, secrets and results
+release.env
+cloud.aws.env
+evidence/
+reports/
