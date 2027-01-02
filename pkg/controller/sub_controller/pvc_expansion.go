@@ -37,6 +37,8 @@ const (
 	expanded expansionState = iota + 1
 	expanding
 	filesystemPending
+	// expansionRetried is an attempt that failed and that Kubernetes repeats.
+	expansionRetried
 	expansionFailed
 	expansionBlocked
 )
@@ -102,36 +104,54 @@ func firstNames(names []string) string {
 func (r *ExpansionReport) observe(pvc *core.PersistentVolumeClaim, target resource.Quantity) {
 	actual := pvc.Status.Capacity[core.ResourceStorage]
 	msg := fmt.Sprintf("PVC %s requests %s, reported capacity %s", pvc.Name, target.String(), actual.String())
-	state := expanded
+	state, nodeStep := expanded, false
 	if actual.Cmp(target) < 0 || pvc.Status.Phase != core.ClaimBound {
 		state = expanding
 	}
 	switch pvc.Status.AllocatedResourceStatuses[core.ResourceStorage] {
-	case core.PersistentVolumeClaimControllerResizeInfeasible, core.PersistentVolumeClaimNodeResizeInfeasible:
+	case core.PersistentVolumeClaimControllerResizeInfeasible:
 		state = expansionFailed
+	case core.PersistentVolumeClaimNodeResizeInfeasible:
+		state, nodeStep = expansionFailed, true
 	case core.PersistentVolumeClaimNodeResizePending:
-		state = filesystemPending
-	case core.PersistentVolumeClaimControllerResizeInProgress, core.PersistentVolumeClaimNodeResizeInProgress:
+		state, nodeStep = filesystemPending, true
+	case core.PersistentVolumeClaimControllerResizeInProgress:
 		state = expanding
+	case core.PersistentVolumeClaimNodeResizeInProgress:
+		state, nodeStep = expanding, true
 	}
+	// An error condition alone does not mean that the expansion has failed. Kubernetes
+	// repeats the attempt, and marks a size that the driver refuses as infeasible. For
+	// example, a cloud disk cannot grow again for some minutes after an expansion.
+	var problem string
 	for _, c := range pvc.Status.Conditions {
 		if c.Status != core.ConditionTrue {
 			continue
 		}
 		switch c.Type {
-		case core.PersistentVolumeClaimControllerResizeError, core.PersistentVolumeClaimNodeResizeError:
-			state = expansionFailed
+		case core.PersistentVolumeClaimControllerResizeError:
+			// The error of the storage system stays until the node has finished too.
+			if !nodeStep {
+				state, problem = max(state, expansionRetried), c.Message
+			}
+		case core.PersistentVolumeClaimNodeResizeError:
+			state, problem = max(state, expansionRetried), c.Message
 		case core.PersistentVolumeClaimFileSystemResizePending:
 			state = max(state, filesystemPending)
 		case core.PersistentVolumeClaimResizing:
 			state = max(state, expanding)
 		}
 	}
-	if state == filesystemPending {
-		msg += ". Waiting for filesystem expansion. Check whether the driver requires a remount"
+	if problem != "" {
+		problem = ": " + condition.Truncate(problem)
 	}
-	if state == expansionFailed {
-		msg += ". Check PVC events and the CSI driver"
+	switch state {
+	case filesystemPending:
+		msg += ". Waiting for filesystem expansion. Check whether the driver requires a remount"
+	case expansionRetried:
+		msg += ". The last attempt failed, and Kubernetes will try again" + problem
+	case expansionFailed:
+		msg += ". Check PVC events and the CSI driver, which refuses the expansion" + problem
 	}
 	r.record(state, msg)
 }
@@ -161,6 +181,9 @@ func (r *ExpansionReport) Update(conditions *[]metav1.Condition, generation int6
 		c.Reason = "Expanding"
 	case filesystemPending:
 		c.Reason = "FileSystemResizePending"
+	case expansionRetried:
+		// Kubernetes waits longer and longer between its attempts.
+		c.Reason, poll = "Expanding", time.Minute
 	case expansionFailed:
 		c.Reason, poll = "ExpansionFailed", time.Minute
 	case expansionBlocked:

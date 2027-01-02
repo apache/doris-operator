@@ -721,10 +721,10 @@ Check the condition's observed generation against the current resource generatio
 
 | VolumeExpansion reason | What to check |
 |---|---|
-| Expanding | Wait for the PVC capacity to reach the target. |
+| Expanding | Wait for the PVC capacity to reach the target. If the message says that the last attempt failed, Kubernetes tries again by itself. For example, AWS refuses another change of an EBS volume with `in OPTIMIZING state, cannot currently modify` for some minutes after an expansion, and longer for a large volume. If another error stays, correct its cause. |
 | FileSystemResizePending | Check driver instructions. If a remount is necessary, plan a safe rolling restart with sufficient healthy replicas. |
 | ExpansionBlocked | Read the message for an ownership, opt-in, shrink, immutable field or admission problem. |
-| ExpansionFailed | Inspect PVC events and storage driver errors. |
+| ExpansionFailed | The storage driver refuses this size. Read the error in the message, the PVC events and the log of the driver. |
 | ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
 | Expanded | The claims of the current members reached their targets with no pending resize conditions. Retained claims of absent members are listed and grow when their member returns. |
 
