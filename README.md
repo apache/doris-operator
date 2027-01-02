@@ -29,31 +29,30 @@ Use a `DorisCluster` resource for integrated storage and compute, or a
 
 ## Installation
 
-Choose a [release](https://github.com/apache/doris-operator/releases) and run all three steps in the same shell. The example uses 26.0.1. Do not install from `master`. Its manifests name the image of the next release, which does not exist until that release is published.
+Choose a [release](https://github.com/apache/doris-operator/releases) and run all three steps in the same shell. The example uses 27.0.0. For 26.0.1 and earlier, use the README of that release. Do not install from `master`. Its manifests name the image of the next release, which does not exist until that release is published.
 
 **Upgrading an existing installation?** Follow [Upgrade the Operator](doc/operation/operator_upgrade_control.md) instead.
 
-**1. Install both CRDs.** The standard Operator manifest starts both controllers, even if you only create a `DorisCluster`. If the Operator reports `no matches for kind "DorisDisaggregatedCluster"`, repeat this step with the version you run. You can apply the bundle over an existing `DorisCluster` CRD.
+**1. Install the CRDs.** The standard Operator manifest starts the controllers of both cluster types and needs both of their CRDs, even if you only create a `DorisCluster`. The third CRD is for autoscaling. If the Operator reports `no matches for kind "DorisDisaggregatedCluster"`, repeat this step with the version you run. You can apply the bundle over an existing `DorisCluster` CRD.
 
 ```sh
-DORIS_OPERATOR_VERSION=26.0.1
+DORIS_OPERATOR_VERSION=27.0.0
 BASE_URL="https://raw.githubusercontent.com/apache/doris-operator/${DORIS_OPERATOR_VERSION}"
 kubectl apply --server-side -f "${BASE_URL}/config/crd/bases/crds.yaml"
 kubectl wait --for=condition=Established --timeout=60s \
   crd/dorisclusters.doris.selectdb.com \
-  crd/dorisdisaggregatedclusters.disaggregated.cluster.doris.com
+  crd/dorisdisaggregatedclusters.disaggregated.cluster.doris.com \
+  crd/dorisscaletargets.autoscaling.doris.apache.org
 ```
 
-**2. Deploy the Operator in the `doris` namespace.** The image must come from the same release as the manifest. The manifests up to 26.0.1 use the moving tag `operator-latest`, so the `sed` command pins it. Later manifests already name their release, and the command does not change them. If you use another namespace, update the namespace references in the manifest before applying it.
+**2. Deploy the Operator in the `doris` namespace.** The manifest names the Operator image of its release. If you use another namespace, update the namespace references in the manifest before applying it.
 
 ```sh
-curl -fsSL "${BASE_URL}/config/operator/operator.yaml" \
-  | sed "s|apache/doris:operator-latest|apache/doris:operator-${DORIS_OPERATOR_VERSION}|g" \
-  | kubectl apply -f -
+kubectl apply -f "${BASE_URL}/config/operator/operator.yaml"
 kubectl -n doris rollout status deployment/doris-operator --timeout=180s
 ```
 
-**3. Create the sample cluster** in your current namespace. The samples are for new clusters. The sample of another release has the same cluster name, so applying it can change the Doris version of a cluster that you created before. The sample keeps the FE metadata, the BE data and the log files on persistent volumes, which we recommend in test and production environments alike. The Kubernetes cluster needs a default StorageClass. The other samples up to 26.0.1 have no volumes, so a replaced Pod loses its data.
+**3. Create the sample cluster** in your current namespace. The samples are for new clusters. The sample of another release has the same cluster name, so applying it can change the Doris version of a cluster that you created before. The sample keeps the FE metadata, the BE data and the log files on persistent volumes, which we recommend in test and production environments alike. The Kubernetes cluster needs a default StorageClass.
 
 ```sh
 kubectl apply -f "${BASE_URL}/doc/examples/doriscluster-sample-storageclass.yaml"
