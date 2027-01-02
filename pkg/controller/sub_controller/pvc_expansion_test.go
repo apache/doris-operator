@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	v1 "github.com/apache/doris-operator/api/doris/v1"
 	"github.com/apache/doris-operator/pkg/common/utils/condition"
@@ -267,16 +268,31 @@ func TestExpansionProgress(t *testing.T) {
 	size := quantity.MustParse("12Gi")
 	b.Status.Capacity[core.ResourceStorage] = size
 	var conditions []metav1.Condition
+	const controllerError, nodeError = core.PersistentVolumeClaimControllerResizeError, core.PersistentVolumeClaimNodeResizeError
+	// What the EBS driver says for some minutes after an expansion.
+	const optimizing = "volume vol-1 in OPTIMIZING state, cannot currently modify"
+	const retried, refused = "Kubernetes will try again: " + optimizing, "CSI driver, which refuses the expansion: " + optimizing
 	for _, tc := range []struct {
-		kind   core.PersistentVolumeClaimConditionType
-		reason string
+		status  core.ClaimResourceStatus
+		kind    core.PersistentVolumeClaimConditionType
+		reason  string
+		message string
+		delay   time.Duration
 	}{
-		{"", "Expanding"},
-		{core.PersistentVolumeClaimFileSystemResizePending, "FileSystemResizePending"},
-		{core.PersistentVolumeClaimNodeResizeError, "ExpansionFailed"},
-		{"", "Expanded"},
+		{"", "", "Expanding", "reported capacity 10Gi", 10 * time.Second},
+		{core.PersistentVolumeClaimControllerResizeInProgress, core.PersistentVolumeClaimResizing, "Expanding", "reported capacity 10Gi", 10 * time.Second},
+		{core.PersistentVolumeClaimControllerResizeInProgress, controllerError, "Expanding", retried, time.Minute},
+		{core.PersistentVolumeClaimControllerResizeInfeasible, controllerError, "ExpansionFailed", refused, time.Minute},
+		// The error of the storage system is out of date once the node expands the filesystem.
+		{core.PersistentVolumeClaimNodeResizePending, controllerError, "FileSystemResizePending", "Waiting for filesystem expansion", 10 * time.Second},
+		{core.PersistentVolumeClaimNodeResizeInProgress, controllerError, "Expanding", "reported capacity 10Gi", 10 * time.Second},
+		{core.PersistentVolumeClaimNodeResizeInProgress, nodeError, "Expanding", retried, time.Minute},
+		{core.PersistentVolumeClaimNodeResizeInfeasible, nodeError, "ExpansionFailed", refused, time.Minute},
+		{"", core.PersistentVolumeClaimFileSystemResizePending, "FileSystemResizePending", "Waiting for filesystem expansion", 10 * time.Second},
+		{"", "", "Expanded", "reported capacity 12Gi", 0},
 	} {
-		a.Status.Conditions = []core.PersistentVolumeClaimCondition{{Type: tc.kind, Status: core.ConditionTrue}}
+		a.Status.AllocatedResourceStatuses = map[core.ResourceName]core.ClaimResourceStatus{core.ResourceStorage: tc.status}
+		a.Status.Conditions = []core.PersistentVolumeClaimCondition{{Type: tc.kind, Status: core.ConditionTrue, Message: optimizing}}
 		if tc.reason == "Expanded" {
 			a.Status.Capacity[core.ResourceStorage] = size
 		}
@@ -284,8 +300,11 @@ func TestExpansionProgress(t *testing.T) {
 		r.observe(a, size)
 		r.observe(b, size)
 		delay := r.Update(&conditions, 12, &metav1.Condition{Status: metav1.ConditionTrue})
-		if len(conditions) != 1 || conditions[0].Reason != tc.reason || conditions[0].ObservedGeneration != 12 || (delay == 0) != (tc.reason == "Expanded") {
-			t.Fatalf("unexpected report %+v delay=%s", conditions, delay)
+		if len(conditions) != 1 || conditions[0].Reason != tc.reason || conditions[0].ObservedGeneration != 12 || delay != tc.delay {
+			t.Errorf("%s with %s: unexpected report %+v delay=%s", tc.status, tc.kind, conditions, delay)
+		}
+		if message := conditions[0].Message; !strings.Contains(message, tc.message) || strings.Contains(message, optimizing) != strings.Contains(tc.message, optimizing) {
+			t.Errorf("%s with %s: message %q, want %q", tc.status, tc.kind, message, tc.message)
 		}
 	}
 }

@@ -90,6 +90,7 @@ to check a deployment or inspect a running node.
 
 - [Runtime configuration persistence](doc/operation/runtime_config_persistence.md)
 - [Custom init containers and shared volumes](doc/operation/custom_init_containers.md)
+- [Maintenance and failures of Kubernetes nodes](doc/operation/node_maintenance.md)
 
 ### Integrated storage and compute
 

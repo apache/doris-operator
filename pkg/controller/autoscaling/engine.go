@@ -716,7 +716,9 @@ func (p *Pool) reconcile(ctx context.Context) (*api.Action, error) {
 		s.Phase = "WaitingForPods"
 		s.Message = p.waitForPods(ctx)
 		var err error
-		if s.HPAName != "" {
+		// Paused has removed the HPA of a managed pool. Without a new one, a member
+		// that cannot start would hold the pool for good.
+		if s.HPAName != "" || managed {
 			var recommended bool
 			if recommended, err = p.syncTarget(ctx); err == nil && managed {
 				err = p.withdraw(ctx, recommended)

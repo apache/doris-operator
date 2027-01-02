@@ -235,7 +235,7 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 	want := normalizedPodTemplate(desired.Spec.Template, desired.Spec.Template)
 	have := normalizedPodTemplate(live.Spec.Template, desired.Spec.Template)
 	if equality.Semantic.DeepEqual(want, have) {
-		return nil, len(RemovedPodLabels(desired, live)) == 0
+		return nil, !losesPodMetadata(desired, live)
 	}
 	kept, record := map[string]any{}, readTemplateRecord(live)
 	var asked, found map[string]any
@@ -258,7 +258,7 @@ func keptSettings(desired, live *appsv1.StatefulSet) (map[string]any, bool) {
 	acceptEarlierRelease(asked, found, record, kept)
 	have = corev1.PodTemplateSpec{}
 	convertJSON(found, &have)
-	return kept, equality.Semantic.DeepEqual(want, have) && len(RemovedPodLabels(desired, live)) == 0
+	return kept, equality.Semantic.DeepEqual(want, have) && !losesPodMetadata(desired, live)
 }
 
 // acceptConfigured accepts the settings of the component container that depend

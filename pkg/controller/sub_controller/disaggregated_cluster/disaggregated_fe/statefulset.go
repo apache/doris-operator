@@ -85,6 +85,7 @@ func (dfc *DisaggregatedFEController) NewStatefulset(ddc *v1.DorisDisaggregatedC
 	}()
 
 	resource.TrackPodLabels(st)
+	resource.TrackPodAnnotations(st, ddc.Spec.FeSpec.Annotations)
 	return st
 }
 

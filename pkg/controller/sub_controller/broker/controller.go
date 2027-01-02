@@ -106,6 +106,14 @@ func (bk *Controller) Sync(ctx context.Context, dcr *v1.DorisCluster, volumes *s
 	return nil
 }
 
+// CheckSharedMounts implements sub_controller.SharedMountsChecker.
+func (bk *Controller) CheckSharedMounts(ctx context.Context, dcr *v1.DorisCluster) error {
+	if dcr.Spec.BrokerSpec == nil {
+		return nil
+	}
+	return bk.SharedMountConflict(ctx, dcr, &dcr.Spec.BrokerSpec.BaseSpec, v1.Component_Broker, "spec.brokerSpec", bk.buildBKStatefulSet)
+}
+
 // RenderStatefulSet is shared by reconciliation and preflight.
 func (bk *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	st, err := bk.buildBKStatefulSet(dcr, config)

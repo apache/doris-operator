@@ -90,6 +90,7 @@ func (dcgs *DisaggregatedComputeGroupsController) newStatefulset(ddc *dv1.DorisD
 	var err error
 	st.Spec.Template, err = dcgs.newPodTemplateSpec(ddc, matchLabels, cvs, cg)
 	resource.TrackPodLabels(st)
+	resource.TrackPodAnnotations(st, cg.Annotations)
 	if !ptr.Deref(cg.EnableDefaultAffinity, true) {
 		resource.AdoptAffinityPolicy(st)
 	}

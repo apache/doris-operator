@@ -66,7 +66,10 @@ kubectl get pvc
 | StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. If the message names a configuration file, the [volumes followed another configuration file](#volumes-that-followed-another-configuration-file). |
 
 The Operator holds an unsafe component without replacing its StatefulSet or
-creating, resizing or deleting its claims. Submit a corrected spec and configuration
+creating, resizing or deleting its claims. If a shared PVC conflicts with a directory
+or volume of one component, the Operator changes no component at all. The others would
+restart with a path that you still have to correct. `SharedStorageMigrationRequired`
+holds only the component that it names. Submit a corrected spec and configuration
 to resume. If data may already be shared, verify replica health and restore or
 rebuild one replica at a time before changing its mount. Never delete the old
 claim to clear a condition. Operators cannot detect filesystem symlinks or two
@@ -718,10 +721,10 @@ Check the condition's observed generation against the current resource generatio
 
 | VolumeExpansion reason | What to check |
 |---|---|
-| Expanding | Wait for the PVC capacity to reach the target. |
+| Expanding | Wait for the PVC capacity to reach the target. If the message says that the last attempt failed, Kubernetes tries again by itself. For example, AWS refuses another change of an EBS volume with `in OPTIMIZING state, cannot currently modify` for some minutes after an expansion, and longer for a large volume. If another error stays, correct its cause. |
 | FileSystemResizePending | Check driver instructions. If a remount is necessary, plan a safe rolling restart with sufficient healthy replicas. |
 | ExpansionBlocked | Read the message for an ownership, opt-in, shrink, immutable field or admission problem. |
-| ExpansionFailed | Inspect PVC events and storage driver errors. |
+| ExpansionFailed | The storage driver refuses this size. Read the error in the message, the PVC events and the log of the driver. |
 | ObservationIncomplete | A component was skipped. Check Reconciled before relying on the result. |
 | Expanded | The claims of the current members reached their targets with no pending resize conditions. Retained claims of absent members are listed and grow when their member returns. |
 
@@ -797,7 +800,7 @@ An empty component list selects all components. Both `$DORIS_HOME` and
 does not trigger a restart.
 
 Keep the driver directory outside configuration, data and other component
-mounts. Even a read-only mount can hide the underlying files. The Operator
-leaves the existing workload in place on a conflict, and the message says whether
-the shared PVC or the volume of the component has to go. It does not provision,
-resize or remove the shared claim.
+mounts. Even a read-only mount can hide the underlying files. On a conflict with
+one component, the Operator leaves all components as they are, and the message says
+whether the shared PVC or the volume of the component has to go. It does not
+provision, resize or remove the shared claim.

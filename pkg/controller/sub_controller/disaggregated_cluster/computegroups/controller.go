@@ -284,6 +284,8 @@ func (dcgs *DisaggregatedComputeGroupsController) reconcileServices(ctx context.
 	if err := dcgs.K8sclient.Delete(ctx, &old, client.Preconditions{UID: &old.UID, ResourceVersion: &old.ResourceVersion}); err != nil {
 		return err
 	}
+	// As in ApplyService, the comparison records the hash of the new Service.
+	resource.ServiceDeepEqualWithAnnoKey(internal, &old, dv1.DisaggregatedSpecHashValueAnnotation)
 	if err := k8s.CreateClientObject(ctx, dcgs.K8sclient, internal); err != nil {
 		return err
 	}

@@ -194,6 +194,16 @@ func (fc *Controller) Sync(ctx context.Context, cluster *v1.DorisCluster, volume
 	return restart
 }
 
+// CheckSharedMounts implements sub_controller.SharedMountsChecker.
+func (fc *Controller) CheckSharedMounts(ctx context.Context, cluster *v1.DorisCluster) error {
+	if cluster.Spec.FeSpec == nil {
+		return nil
+	}
+	return fc.SharedMountConflict(ctx, cluster, &cluster.Spec.FeSpec.BaseSpec, v1.Component_FE, "spec.feSpec", func(dcr *v1.DorisCluster, config map[string]interface{}) (appv1.StatefulSet, error) {
+		return fc.buildFEStatefulSet(dcr, config), nil
+	})
+}
+
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (fc *Controller) RenderStatefulSet(ctx context.Context, cluster *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	st := fc.buildFEStatefulSet(cluster, config)

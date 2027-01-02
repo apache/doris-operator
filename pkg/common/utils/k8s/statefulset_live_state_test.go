@@ -27,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
+	"reflect"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -223,5 +224,50 @@ func TestAdoptExistingPodLabelsWithoutRollout(t *testing.T) {
 	}
 	if _, ok := got.Spec.Template.Labels["team"]; ok || got.Spec.Template.Labels["external"] != "keep" || !equal(liveSTS(), got) {
 		t.Fatalf("unexpected labels after removal: %v", got.Spec.Template.Labels)
+	}
+}
+
+// An annotation such as karpenter.sh/do-not-disrupt has an effect until it is gone.
+func TestPodsLoseMetadataThatTheClusterGivesUp(t *testing.T) {
+	ctx := context.Background()
+	wanted := func(metadata map[string]string) *appsv1.StatefulSet {
+		dcr := &v1.DorisCluster{ObjectMeta: metav1.ObjectMeta{Namespace: "test", Name: "small"}, Spec: v1.DorisClusterSpec{BeSpec: &v1.BeSpec{}}}
+		dcr.Spec.BeSpec.Replicas, dcr.Spec.BeSpec.Annotations, dcr.Spec.BeSpec.PodLabels = ptr.To[int32](1), metadata, metadata
+		st := resource.NewStatefulSet(dcr, nil, v1.Component_BE)
+		return &st
+	}
+	equal := func(n, o *appsv1.StatefulSet) bool { return resource.StatefulSetDeepEqual(n, o, false) }
+	c := fake.NewClientBuilder().Build()
+	apply := func(st *appsv1.StatefulSet) *appsv1.StatefulSet {
+		t.Helper()
+		if err := k8s.ApplyStatefulSet(ctx, c, st, equal); err != nil {
+			t.Fatal(err)
+		}
+		got := &appsv1.StatefulSet{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(st), got); err != nil {
+			t.Fatal(err)
+		}
+		return got
+	}
+
+	both := map[string]string{"example.com/one": "1", "example.com/two": "2"}
+	live := apply(wanted(both))
+	live.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] = "today"
+	delete(live.Annotations, resource.ManagedPodAnnotationKeys) // as an earlier release writes it
+	delete(live.Annotations, resource.ManagedPodLabelKeys)
+	if err := c.Update(ctx, live); err != nil {
+		t.Fatal(err)
+	}
+	if got := apply(wanted(both)); !reflect.DeepEqual(got.Spec.Template, live.Spec.Template) {
+		t.Fatal("the Pods restart although the cluster asks for the same")
+	}
+	got := apply(wanted(map[string]string{"example.com/one": "1"}))
+	for kind, metadata := range map[string]map[string]string{"annotation": got.Spec.Template.Annotations, "label": got.Spec.Template.Labels} {
+		if _, stays := metadata["example.com/two"]; stays || metadata["example.com/one"] != "1" {
+			t.Errorf("%ss of the Pods: %v", kind, metadata)
+		}
+	}
+	if got.Spec.Template.Annotations["kubectl.kubernetes.io/restartedAt"] != "today" {
+		t.Error("the annotation of another tool is gone")
 	}
 }

@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/tools/record"
 	"k8s.io/utils/ptr"
+	"maps"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/envtest"
@@ -138,6 +139,43 @@ func TestApplyServiceFollowsTheClusterWithoutEvent(t *testing.T) {
 	}
 }
 
+// A Service has the hash from the start. Otherwise the first manual change after the
+// cluster was created looks like one of the cluster, and is reverted without a word.
+func TestApplyServiceReportsTheFirstManualChange(t *testing.T) {
+	for _, key := range []string{v1.ComponentResourceHash, dv1.DisaggregatedSpecHashValueAnnotation} {
+		t.Run(key, func(t *testing.T) {
+			ctx, c, recorder := context.Background(), fake.NewClientBuilder().Build(), record.NewFakeRecorder(10)
+			apply := func() *corev1.Service {
+				t.Helper()
+				service := liveService()
+				if err := k8s.ApplyService(ctx, c, recorder, &v1.DorisCluster{}, service, func(n, o *corev1.Service) bool {
+					return resource.ServiceDeepEqualWithAnnoKey(n, o, key)
+				}); err != nil {
+					t.Fatal(err)
+				}
+				if err := c.Get(ctx, client.ObjectKeyFromObject(service), service); err != nil {
+					t.Fatal(err)
+				}
+				return service
+			}
+			created := apply()
+			if len(recorder.Events) != 0 {
+				t.Fatalf("event about a new Service: %s", <-recorder.Events)
+			}
+			created.Spec.Ports[0].Port = 19030
+			if err := c.Update(ctx, created); err != nil {
+				t.Fatal(err)
+			}
+			if got := apply(); got.Spec.Ports[0].Port != 9030 || len(recorder.Events) != 1 {
+				t.Fatalf("port %d, %d events about the manual change", got.Spec.Ports[0].Port, len(recorder.Events))
+			}
+			if event := <-recorder.Events; !strings.Contains(event, "ServiceReverted") || !strings.Contains(event, " fe: ports.") {
+				t.Errorf("event about the manual change: %s", event)
+			}
+		})
+	}
+}
+
 func TestServiceDefaultsAndAllocatedPortsAreEqual(t *testing.T) {
 	desired := liveService()
 	old := desired.DeepCopy()
@@ -202,5 +240,63 @@ func TestServiceLiveReconcileWithAPIDefaulting(t *testing.T) {
 	}
 	if got.ResourceVersion != rv || len(recorder.Events) != 0 {
 		t.Fatal("unchanged service was patched again")
+	}
+}
+
+// A load balancer that the cluster gives up must not stay open.
+func TestServiceLosesAnnotationsThatTheClusterGivesUp(t *testing.T) {
+	environment := &envtest.Environment{}
+	cfg, err := environment.Start()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := environment.Stop(); err != nil {
+			t.Error(err)
+		}
+	})
+	c, err := client.New(cfg, client.Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := c.Create(ctx, &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: "test"}}); err != nil {
+		t.Fatal(err)
+	}
+	const scheme, ranges, foreign = "service.beta.kubernetes.io/aws-load-balancer-scheme", "service.beta.kubernetes.io/load-balancer-source-ranges", "example.com/note"
+	wanted := func(serviceType corev1.ServiceType, annotations map[string]string) *corev1.Service {
+		service := liveService()
+		service.Spec.Type, service.Spec.LoadBalancerIP, service.Annotations = serviceType, "", annotations
+		return service
+	}
+	recorder := record.NewFakeRecorder(10)
+	apply := func(service *corev1.Service) *corev1.Service {
+		t.Helper()
+		if err := k8s.ApplyService(ctx, c, recorder, &v1.DorisCluster{}, service, resource.ServiceDeepEqual); err != nil {
+			t.Fatal(err)
+		}
+		got := &corev1.Service{}
+		if err := c.Get(ctx, client.ObjectKeyFromObject(service), got); err != nil {
+			t.Fatal(err)
+		}
+		delete(got.Annotations, v1.ComponentResourceHash)
+		return got
+	}
+	expect := func(got *corev1.Service, serviceType corev1.ServiceType, annotations map[string]string) {
+		t.Helper()
+		if got.Spec.Type != serviceType || !maps.Equal(got.Annotations, annotations) {
+			t.Fatalf("type %s, annotations %v; want %s, %v", got.Spec.Type, got.Annotations, serviceType, annotations)
+		}
+	}
+
+	open := apply(wanted(corev1.ServiceTypeLoadBalancer, map[string]string{scheme: "internet-facing", ranges: "203.0.113.7/32"}))
+	if err := client.WithFieldOwner(c, "someone-else").Patch(ctx, open, client.RawPatch(types.MergePatchType, []byte(`{"metadata":{"annotations":{"example.com/note":"keep"}}}`))); err != nil {
+		t.Fatal(err)
+	}
+	expect(apply(wanted(corev1.ServiceTypeLoadBalancer, map[string]string{ranges: "203.0.113.7/32"})), corev1.ServiceTypeLoadBalancer, map[string]string{ranges: "203.0.113.7/32", foreign: "keep"})
+	closed := apply(wanted(corev1.ServiceTypeClusterIP, nil))
+	expect(closed, corev1.ServiceTypeClusterIP, map[string]string{foreign: "keep"})
+	if again := apply(wanted(corev1.ServiceTypeClusterIP, nil)); again.ResourceVersion != closed.ResourceVersion || len(recorder.Events) != 0 {
+		t.Fatal("unchanged service was patched again, or an event reports a change by hand")
 	}
 }

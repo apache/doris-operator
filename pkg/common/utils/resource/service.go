@@ -18,8 +18,11 @@
 package resource
 
 import (
+	"encoding/json"
 	"k8s.io/apimachinery/pkg/api/equality"
 	"maps"
+	"os"
+	"path/filepath"
 	"strings"
 
 	dv1 "github.com/apache/doris-operator/api/disaggregated/v1"
@@ -395,7 +398,38 @@ func ServiceDeepEqualWithAnnoKey(nsvc, osvc *corev1.Service, annoKey string) boo
 			return false
 		}
 	}
-	return true
+	return len(RetiredServiceAnnotations(nsvc, osvc)) == 0
+}
+
+// RetiredServiceAnnotations names the annotations of live that the Operator wrote and
+// that the cluster no longer asks for. Load balancer controllers follow annotations even
+// if the type of the Service is ClusterIP, so one that stays keeps the cluster reachable.
+// Kubernetes records who wrote each annotation, also for older versions of the Operator,
+// which have the same program name. Annotations of others stay.
+func RetiredServiceAnnotations(desired, live *corev1.Service) []string {
+	var retired []string
+	for _, entry := range live.ManagedFields {
+		if entry.Manager != filepath.Base(os.Args[0]) || entry.Operation != metav1.ManagedFieldsOperationUpdate || entry.FieldsV1 == nil {
+			continue
+		}
+		var fields struct {
+			Metadata struct {
+				Annotations map[string]json.RawMessage `json:"f:annotations"`
+			} `json:"f:metadata"`
+		}
+		if err := json.Unmarshal(entry.FieldsV1.Raw, &fields); err != nil {
+			klog.Errorf("read the managed fields of Service %s/%s: %v", live.Namespace, live.Name, err)
+			continue
+		}
+		for field := range fields.Metadata.Annotations {
+			key, isKey := strings.CutPrefix(field, "f:")
+			_, wanted := desired.Annotations[key]
+			if _, present := live.Annotations[key]; isKey && present && !wanted {
+				retired = append(retired, key)
+			}
+		}
+	}
+	return retired
 }
 
 // EditedServiceSettings names the settings of a Service that someone changed by

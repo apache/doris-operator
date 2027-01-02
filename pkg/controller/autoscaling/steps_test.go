@@ -134,6 +134,19 @@ func TestNewNodeCannotStart(t *testing.T) {
 		{"less load", func(w *world) { w.demand(3) }, 3, "CoolingDown"},
 		{"lower maximum", func(w *world) { w.change(func(p part) { (*p.policy).MaxReplicas = 3 }) }, 3, "CoolingDown"},
 		{"no policy", func(w *world) { w.change(func(p part) { *p.policy = nil }) }, 3, ""},
+		{"Paused, and then Auto with less load", func(w *world) {
+			w.pause()
+			w.steps(2)
+			w.expectState(api.Paused, "")
+			w.demand(3)
+			w.change(func(p part) { (*p.policy).Mode = api.Auto })
+		}, 3, "CoolingDown"},
+		{"Paused, and then Auto with a lower maximum", func(w *world) {
+			w.pause()
+			w.steps(2)
+			w.expectState(api.Paused, "")
+			w.change(func(p part) { (*p.policy).Mode, (*p.policy).MaxReplicas = api.Auto, 3 })
+		}, 3, "CoolingDown"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			eachKind(t, func(t *testing.T, w *world) {

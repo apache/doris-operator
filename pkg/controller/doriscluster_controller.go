@@ -166,6 +166,10 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		return r.stop(ctx, dcr, []componentResult{{err: err}})
 	}
 
+	if conflicts := r.sharedMountConflicts(ctx, dcr); len(conflicts) != 0 {
+		return r.stop(ctx, dcr, conflicts)
+	}
+
 	active, err := r.Elasticity.Sync(ctx, dcr)
 	if err != nil {
 		return ctrl.Result{}, err
@@ -259,6 +263,22 @@ func (r *DorisClusterReconciler) Reconcile(ctx context.Context, req ctrl.Request
 		result = requeueSoonest(result, heldWaitRequeue)
 	}
 	return result, nil
+}
+
+// sharedMountConflicts returns the components in which a shared PVC conflicts with a
+// directory or volume. No component may change until all of them are corrected.
+func (r *DorisClusterReconciler) sharedMountConflicts(ctx context.Context, dcr *dorisv1.DorisCluster) []componentResult {
+	var conflicts []componentResult
+	for _, rc := range r.subControllers() {
+		checker, ok := rc.(sub_controller.SharedMountsChecker)
+		if !ok {
+			continue
+		}
+		if err := checker.CheckSharedMounts(ctx, dcr); err != nil {
+			conflicts = append(conflicts, componentResults(rc.GetControllerName(), err)...)
+		}
+	}
+	return conflicts
 }
 
 // stop ends a reconcile that a cluster step stopped before the
