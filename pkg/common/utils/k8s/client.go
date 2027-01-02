@@ -106,6 +106,10 @@ func ApplyService(ctx context.Context, k8sclient client.Client, recorder record.
 	for key, value := range svc.Annotations {
 		updated.Annotations[key] = value
 	}
+	// In the same write as the type: Kubernetes accepts some annotations for load balancers only.
+	for _, key := range resource.RetiredServiceAnnotations(svc, &esvc) {
+		delete(updated.Annotations, key)
+	}
 	if len(svc.OwnerReferences) != 0 {
 		updated.OwnerReferences = svc.OwnerReferences
 	}
