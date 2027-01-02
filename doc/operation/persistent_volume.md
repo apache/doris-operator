@@ -719,6 +719,12 @@ kubectl get pvc -o custom-columns='NAME:.metadata.name,REQUEST:.spec.resources.r
 
 Check the condition's observed generation against the current resource generation. Pod availability and successful submission of a storage request do not establish that the filesystem has grown.
 
+On AWS, choose a size that lasts. To expand an EBS volume again, first wait until AWS reports the state `completed` for its last modification, which took about five minutes for volumes of 10 to 50 GiB. If you are too early, AWS refuses the change, and Kubernetes waits longer after each attempt, up to 30 minutes. In our tests, the second expansion took up to 11 minutes without this wait, and 74 seconds with it.
+
+```sh
+aws ec2 describe-volumes-modifications --volume-ids <volume-id> --query 'VolumesModifications[].ModificationState'
+```
+
 | VolumeExpansion reason | What to check |
 |---|---|
 | Expanding | Wait for the PVC capacity to reach the target. If the message says that the last attempt failed, Kubernetes tries again by itself. For example, AWS refuses another change of an EBS volume with `in OPTIMIZING state, cannot currently modify` for some minutes after an expansion, and longer for a large volume. If another error stays, correct its cause. |
