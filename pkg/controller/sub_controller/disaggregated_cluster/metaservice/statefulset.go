@@ -80,6 +80,7 @@ func (dms *DisaggregatedMSController) newStatefulset(ddc *v1.DorisDisaggregatedC
 	}()
 
 	resource.TrackPodLabels(st)
+	resource.TrackPodAnnotations(st, ddc.Spec.MetaService.Annotations)
 	return st
 }
 

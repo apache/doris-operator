@@ -19,6 +19,7 @@ package resource
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -41,6 +42,9 @@ const (
 // change the Pod template or trigger a rollout.
 const ManagedPodLabelKeys = "doris.disaggregated.cluster/managed-pod-label-keys"
 
+// ManagedPodAnnotationKeys does the same for the annotations of the Pods.
+const ManagedPodAnnotationKeys = "doris.disaggregated.cluster/managed-pod-annotation-keys"
+
 func TrackPodLabels(st *appv1.StatefulSet) {
 	var keys []string
 	for key := range st.Spec.Template.Labels {
@@ -48,30 +52,48 @@ func TrackPodLabels(st *appv1.StatefulSet) {
 			keys = append(keys, key)
 		}
 	}
+	trackKeys(st, ManagedPodLabelKeys, keys)
+}
+
+// TrackPodAnnotations records the annotations that the cluster asks for. Those that
+// the Operator adds itself are not among them.
+func TrackPodAnnotations(st *appv1.StatefulSet, annotations map[string]string) {
+	trackKeys(st, ManagedPodAnnotationKeys, slices.Collect(maps.Keys(annotations)))
+}
+
+func trackKeys(st *appv1.StatefulSet, record string, keys []string) {
 	if len(keys) == 0 {
-		delete(st.Annotations, ManagedPodLabelKeys)
+		delete(st.Annotations, record)
 		return
 	}
 	slices.Sort(keys)
-	// Commas are not valid in Kubernetes label keys.
-	metav1.SetMetaDataAnnotation(&st.ObjectMeta, ManagedPodLabelKeys, strings.Join(keys, ","))
+	// Commas are not valid in the keys of labels and annotations.
+	metav1.SetMetaDataAnnotation(&st.ObjectMeta, record, strings.Join(keys, ","))
 }
 
 // RemovedPodLabels distinguishes deleted user labels from labels injected by
 // other controllers, which are invisible to the normal template comparison.
 func RemovedPodLabels(desired, live *appv1.StatefulSet) []string {
-	var removed []string
-	if keys := live.Annotations[ManagedPodLabelKeys]; keys != "" {
-		for _, key := range strings.Split(keys, ",") {
-			if _, exists := live.Spec.Template.Labels[key]; !exists {
-				continue
-			}
-			if _, keep := desired.Spec.Template.Labels[key]; !keep {
-				removed = append(removed, key)
-			}
-		}
-	}
-	return removed
+	return removedKeys(live.Annotations[ManagedPodLabelKeys], live.Spec.Template.Labels, desired.Spec.Template.Labels)
+}
+
+// RemovedPodAnnotations does the same for annotations.
+func RemovedPodAnnotations(desired, live *appv1.StatefulSet) []string {
+	return removedKeys(live.Annotations[ManagedPodAnnotationKeys], live.Spec.Template.Annotations, desired.Spec.Template.Annotations)
+}
+
+func removedKeys(record string, live, desired map[string]string) []string {
+	return slices.DeleteFunc(strings.Split(record, ","), func(key string) bool {
+		_, exists := live[key]
+		_, keep := desired[key]
+		return !exists || keep
+	})
+}
+
+// losesPodMetadata reports whether the live Pod template still has a label or an
+// annotation that the cluster gave up.
+func losesPodMetadata(desired, live *appv1.StatefulSet) bool {
+	return len(RemovedPodLabels(desired, live))+len(RemovedPodAnnotations(desired, live)) != 0
 }
 
 // NewStatefulSet construct statefulset.
@@ -132,6 +154,8 @@ func NewStatefulSet(dcr *v1.DorisCluster, config map[string]interface{}, compone
 	if !ptr.Deref(bSpec.EnableDefaultAffinity, true) {
 		AdoptAffinityPolicy(&st)
 	}
+	TrackPodLabels(&st)
+	TrackPodAnnotations(&st, bSpec.Annotations)
 	return st
 }
 
