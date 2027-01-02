@@ -195,7 +195,9 @@ func TestDecommissionBlocksUnsafeTransitions(t *testing.T) {
 	}{
 		{name: "unknown MS state", prepare: func(a *decommissionAction, s *decommissionSnapshot) { setMSState(s, "NODE_STATUS_UNKNOWN") }},
 		{name: "MS identity replaced", prepare: func(a *decommissionAction, s *decommissionSnapshot) { a.Targets[0].CloudUniqueID = "old" }},
-		{name: "FE identity replaced", prepare: func(a *decommissionAction, s *decommissionSnapshot) { a.Targets[0].BackendID = "old" }},
+		{name: "FE identity replaced", prepare: func(a *decommissionAction, s *decommissionSnapshot) {
+			a.Targets[0].BackendID, s.Backends[1].Tag = "old", ""
+		}},
 		{name: "FE and MS disagree", prepare: func(a *decommissionAction, s *decommissionSnapshot) {
 			s.Backends[1].Tag = `{"cloud_unique_id":"other"}`
 		}},
@@ -242,6 +244,25 @@ func TestDecommissionBlocksUnsafeTransitions(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The FE read the nodes while MS rewrote this one. It lists the same node under another ID from then on.
+func TestDecommissionContinuesWhenFEListsTheNodeUnderAnotherID(t *testing.T) {
+	action, snapshot := decommissionFixture()
+	sql, save, now := &decommissionSQLRecorder{}, func() error { return nil }, time.Now()
+	if _, err := advanceDecommission(action, snapshot, now, sql, save); err != nil || sql.decommissionCalls != 1 {
+		t.Fatalf("err=%v SQL=%+v", err, sql)
+	}
+	snapshot.Backends[1].BackendID, snapshot.Backends[1].SystemDecommissioned = "102", true
+	setMSState(snapshot, ms.Decommissioned)
+	for _, elapsed := range []time.Duration{30 * time.Second, time.Minute} {
+		if _, err := advanceDecommission(action, snapshot, now.Add(elapsed), sql, save); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sql.decommissionCalls != 1 || sql.dropCalls != 1 || action.Targets[0].BackendID != "102" {
+		t.Fatalf("the scale-in did not continue: SQL=%+v target=%+v", sql, action.Targets[0])
 	}
 }
 

@@ -696,7 +696,10 @@ func bindDecommissionTarget(target *decommissionTarget, snapshot *decommissionSn
 				return errors.New("MS and FE target identities disagree")
 			}
 		}
-		if target.BackendID != "" && target.BackendID != backend.BackendID {
+		// Before 4.2.0, MS changes the state of a node by removing it and adding it again. An FE
+		// that reads the nodes in between lists the same node under another ID afterwards.
+		sameNode := tag.CloudUniqueID != "" && tag.CloudUniqueID == target.CloudUniqueID
+		if target.BackendID != "" && target.BackendID != backend.BackendID && !sameNode {
 			return errors.New("FE target identity changed during decommission")
 		}
 		if target.Host != "" && (target.Host != backend.Host || target.HeartbeatPort != backend.HeartbeatPort) {
