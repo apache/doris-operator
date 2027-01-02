@@ -9,6 +9,11 @@ Do not edit these Services by hand. The Operator reverts the change and records 
 `ServiceReverted` Warning event. If the cluster resource has no field for what you
 need, create a Service of your own with the same selector.
 
+If you remove an annotation from the cluster resource, the Operator removes it from the
+Service too. Annotations that other programs have added stay. Remove the annotations of
+a load balancer together with the type `LoadBalancer`. Some controllers follow them even
+if the type is `ClusterIP`. Then check in your cloud that the load balancer is gone.
+
 ## Access within the Kubernetes cluster
 
 ### ClusterIP mode

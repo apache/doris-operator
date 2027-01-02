@@ -157,12 +157,19 @@ somebody edited the objects by hand, the Operator corrects it at once:
 | The Pod template of a StatefulSet was edited by hand | Reverts the edit. This replaces each Pod once. | |
 | The replicas of a StatefulSet were changed by hand | Restores the number of replicas | |
 | A Service was edited by hand | Reverts the edit | `ServiceReverted` |
+| A Service still has an annotation that was removed from the resource, for example one of a load balancer | Removes the annotation. A load balancer that stayed because of it can go away. | |
 | The ports are from a copy of `fe.conf` or `be.conf` that [Doris does not read](persistent_volume.md#several-copies-of-a-configuration-file) | Uses the ports of the right copy. This replaces each Pod once. | |
 | The ports, the file cache directory or the path of `krb5.conf` are the default ones, because the earlier release [could not read a line](persistent_volume.md#lines-that-the-operator-cannot-read) of the configuration file | Uses the values from the file. This replaces each Pod once. | |
 | The StatefulSets and Services have lost their owner, for example in a restored backup | Manages them again. The Pods stay. | `OwnerRestored` |
 | PVCs with `provisioner: operator` are left of a compute group that was removed | Deletes them. They hold the file cache and the logs of the group. | |
 | Doris has retired a BE that its compute group needs, after a scale-in with [`enableDecommission: true`](scale_up_down.md#after-an-upgrade-from-operator-2601) | Removes the BE from Doris and restarts its Pod, so that it joins again | `RetiredBackendRejoins` |
 | The earlier release has not applied a change of the resource yet | Applies the change | |
+
+An annotation or a label of the Pods that was removed from the resource under an earlier
+release stays, because the Operator cannot tell it from those of other programs. To
+remove it, add it to the resource with the same value, wait until the `Reconciled`
+condition is `True` for this change, and remove it again. The Pods restart one after
+another at the second step.
 
 ### Compare the clusters before the upgrade
 

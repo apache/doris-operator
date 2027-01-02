@@ -25,6 +25,7 @@
 - [Scale out and safely remove nodes](operation/scale_up_down.md)
 - [Configure experimental autoscaling](operation/elasticity.md)
 - [Upgrade Doris images](operation/upgrade_order.md)
+- [Maintenance and failures of Kubernetes nodes](operation/node_maintenance.md)
 - [Debug a Pod in CrashLoopBackOff](operation/doris_debug_crashloopbackoff.md)
 - [Delete a cluster](operation/delete_cluster.md)
 
