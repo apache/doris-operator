@@ -66,7 +66,10 @@ kubectl get pvc
 | StorageMigrationRequired | An older Operator truncated a dotted path. Verify the old directory and claim before migrating or explicitly retaining its mountPath. If the message names a configuration file, the [volumes followed another configuration file](#volumes-that-followed-another-configuration-file). |
 
 The Operator holds an unsafe component without replacing its StatefulSet or
-creating, resizing or deleting its claims. Submit a corrected spec and configuration
+creating, resizing or deleting its claims. If a shared PVC conflicts with a directory
+or volume of one component, the Operator changes no component at all. The others would
+restart with a path that you still have to correct. `SharedStorageMigrationRequired`
+holds only the component that it names. Submit a corrected spec and configuration
 to resume. If data may already be shared, verify replica health and restore or
 rebuild one replica at a time before changing its mount. Never delete the old
 claim to clear a condition. Operators cannot detect filesystem symlinks or two
@@ -797,7 +800,7 @@ An empty component list selects all components. Both `$DORIS_HOME` and
 does not trigger a restart.
 
 Keep the driver directory outside configuration, data and other component
-mounts. Even a read-only mount can hide the underlying files. The Operator
-leaves the existing workload in place on a conflict, and the message says whether
-the shared PVC or the volume of the component has to go. It does not provision,
-resize or remove the shared claim.
+mounts. Even a read-only mount can hide the underlying files. On a conflict with
+one component, the Operator leaves all components as they are, and the message says
+whether the shared PVC or the volume of the component has to go. It does not
+provision, resize or remove the shared claim.

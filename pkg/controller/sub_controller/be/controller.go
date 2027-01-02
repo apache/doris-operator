@@ -149,6 +149,14 @@ func (be *Controller) ClearResources(ctx context.Context, dcr *v1.DorisCluster) 
 	return true, nil
 }
 
+// CheckSharedMounts implements sub_controller.SharedMountsChecker.
+func (be *Controller) CheckSharedMounts(ctx context.Context, dcr *v1.DorisCluster) error {
+	if dcr.Spec.BeSpec == nil {
+		return nil
+	}
+	return be.SharedMountConflict(ctx, dcr, &dcr.Spec.BeSpec.BaseSpec, v1.Component_BE, "spec.beSpec", be.buildBEStatefulSet)
+}
+
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (be *Controller) RenderStatefulSet(ctx context.Context, dcr *v1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	beSpec := dcr.Spec.BeSpec

@@ -38,6 +38,60 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
 
+// reasonSharedStorageMigration holds a component whose Pods already have an overlap.
+const reasonSharedStorageMigration = "SharedStorageMigrationRequired"
+
+// SharedMountsChecker is the sub-controller of a component that can mount shared PVCs.
+type SharedMountsChecker interface {
+	CheckSharedMounts(ctx context.Context, dc *v1.DorisCluster) error
+}
+
+// SharedMountConflict reports a shared PVC that conflicts with a directory or volume of one
+// component. All components are checked before one of them changes: an entry of
+// sharedPersistentVolumeClaims is often for several, and the others would restart with a
+// path that has to be corrected anyway.
+//
+// What concerns only this component is left to it: a configuration that cannot be read,
+// and an overlap that its Pods already have.
+func (d *SubDefaultController) SharedMountConflict(ctx context.Context, dc *v1.DorisCluster, spec *v1.BaseSpec, component v1.ComponentType, field string,
+	build func(*v1.DorisCluster, map[string]interface{}) (apps.StatefulSet, error)) error {
+	if !resource.HasSharedVolume(dc, component) {
+		return nil
+	}
+	config, _, err := k8s.GetConfigWithSource(ctx, d.K8sclient, spec, dc.Namespace, component)
+	if err != nil {
+		return nil
+	}
+	// A template shares maps and slices with the cluster that it is built from.
+	st, err := build(dc.DeepCopy(), config)
+	if err != nil {
+		return nil
+	}
+	plan := resource.PlanSharedStorage(dc, component, config)
+	if err := plan.Validate(&st); err != nil {
+		err = d.storageConflict(ctx, &st, plan, err)
+		if held, ok := condition.From(err); ok && held.Reason == reasonSharedStorageMigration {
+			return nil
+		}
+		return err
+	}
+	_, conflict := plan.Finish(&st, &spec.PodExtensions, field)
+	if conflict == nil {
+		return nil
+	}
+	// The volumes that the user adds to a component can be wrong on their own. Then the
+	// error stays without the shared PVCs.
+	without := dc.DeepCopy()
+	without.Spec.SharedPersistentVolumeClaims = nil
+	if st, err = build(without, config); err != nil {
+		return nil
+	}
+	if _, err := resource.WithPodExtensions(&st, &spec.PodExtensions, field); err != nil {
+		return nil
+	}
+	return conflict
+}
+
 // CheckStorage runs on the unmodified component template, before any helper
 // can select a shared mount as a migration target or config store.
 func (d *SubDefaultController) CheckStorage(ctx context.Context, dc *v1.DorisCluster, st *apps.StatefulSet, plan resource.SharedStorage) error {
@@ -135,7 +189,7 @@ func (d *SubDefaultController) storageConflict(ctx context.Context, st *apps.Sta
 		return err
 	}
 	if err == nil && k8s.ValidateResourceOwnership(st, &live) == nil && plan.LegacyOverlap(st, &live) {
-		return condition.Block("SharedStorageMigrationRequired", fmt.Errorf("%s: existing mount conflict: %w. Workload held. Back up the data and migrate shared files to a separate directory before rolling or scaling", st.Name, conflict))
+		return condition.Block(reasonSharedStorageMigration, fmt.Errorf("%s: existing mount conflict: %w. Workload held. Back up the data and migrate shared files to a separate directory before rolling or scaling", st.Name, conflict))
 	}
 	return condition.Block(condition.ReasonInvalidConfiguration, fmt.Errorf("%s: %w. %s. No workload changes applied", st.Name, conflict, correction(st, &live, plan, conflict)))
 }

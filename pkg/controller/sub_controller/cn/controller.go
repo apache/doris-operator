@@ -302,6 +302,14 @@ func (cn *Controller) getFeConfig(ctx context.Context, spec *dorisv1.BaseSpec, n
 	return k8s.GetConfig(ctx, cn.K8sclient, spec, namespace, dorisv1.Component_FE)
 }
 
+// CheckSharedMounts implements sub_controller.SharedMountsChecker.
+func (cn *Controller) CheckSharedMounts(ctx context.Context, dcr *dorisv1.DorisCluster) error {
+	if dcr.Spec.CnSpec == nil {
+		return nil
+	}
+	return cn.SharedMountConflict(ctx, dcr, &dcr.Spec.CnSpec.BaseSpec, dorisv1.Component_CN, "spec.cnSpec", cn.buildCnStatefulSet)
+}
+
 // RenderStatefulSet prepares the Pod template used by reconciliation and Preflight.
 func (cn *Controller) RenderStatefulSet(ctx context.Context, dcr *dorisv1.DorisCluster, config map[string]interface{}) (*appv1.StatefulSet, error) {
 	cnSpec := dcr.Spec.CnSpec
